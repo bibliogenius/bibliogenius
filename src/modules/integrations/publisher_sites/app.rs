@@ -270,6 +270,7 @@ mod tests {
                         template: "https://editions.example/livre/{slug}-{isbn}".into(),
                         apostrophe: Apostrophe::Drop,
                         slug_ignored: false,
+                        isbn_unstated: false,
                     }),
                     search: None,
                     sitemap: None,

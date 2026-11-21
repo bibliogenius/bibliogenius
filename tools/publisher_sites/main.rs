@@ -453,10 +453,15 @@ fn summary(p: &SiteProbe) -> String {
     ];
     if let Some(c) = &p.product {
         parts.push(format!(
-            "product {}{}",
+            "product {}{}{}",
             c.recipe.template,
             if c.recipe.slug_ignored {
                 " (slug ignored)"
+            } else {
+                ""
+            },
+            if c.recipe.isbn_unstated {
+                " (ISBN unstated)"
             } else {
                 ""
             }

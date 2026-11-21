@@ -2,7 +2,10 @@
 //! what the app will run, and what `publisher_sites measure` measures.
 //!
 //! A page is the book's only when it shows the book's ISBN: a title match is
-//! never enough to take a cover automatically.
+//! never enough to take a cover automatically. The one exception is written
+//! by hand, site by site: a product recipe marked `isbn_unstated`, for a site
+//! whose pages state no ISBN, takes the page its template gives when the
+//! page names the book's title and author (see [`is_product_page`]).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -13,10 +16,12 @@ use tokio::time::Instant;
 use url::Url;
 
 use super::fetch::{FetchError, Page, SiteFetcher};
-use super::page::{PageMatch, page_matches, result_links, sitemap_book_links, sitemap_locs};
+use super::page::{
+    PageMatch, page_matches, product_page_matches, result_links, sitemap_book_links, sitemap_locs,
+};
 use super::progress::{LookupStep, report};
 use super::recipes::{MAX_SITEMAP_CANDIDATES, product_urls, redirected_to_book, run_search};
-use super::table::{PublisherTable, RecipeKind, SiteRecipes};
+use super::table::{ProductRecipe, PublisherTable, RecipeKind, SiteRecipes};
 use super::text::find_isbns;
 use crate::modules::integrations::web_cover::{CoverCandidates, cover_candidates};
 use crate::utils::isbn::{to_isbn10, to_isbn13};
@@ -237,7 +242,9 @@ async fn on_site(
                 of,
             });
             let Ok(url) = Url::parse(&raw) else { continue };
-            if let Some(page) = book_page(fetcher, &mut state, &url, &book.isbn).await? {
+            let (recipe, wanted) = (recipe.clone(), book.clone());
+            let is_book = move |page: &Page| is_product_page(page, &recipe, &wanted);
+            if let Some(page) = book_page(fetcher, &mut state, &url, is_book).await? {
                 return Ok(Some((RecipeKind::Product, page)));
             }
         }
@@ -283,7 +290,8 @@ async fn on_site(
                         attempt: count(i + 1),
                         of,
                     });
-                    if let Some(found) = book_page(fetcher, &mut state, &link, &book.isbn).await? {
+                    let found = book_page(fetcher, &mut state, &link, showing(&book.isbn)).await?;
+                    if let Some(found) = found {
                         return Ok(Some((RecipeKind::Search, found)));
                     }
                 }
@@ -309,7 +317,8 @@ async fn on_site(
             .into_iter()
             .take(MAX_SITEMAP_CANDIDATES)
         {
-            if let Some(found) = book_page(fetcher, &mut state, &link, &book.isbn).await? {
+            let found = book_page(fetcher, &mut state, &link, showing(&book.isbn)).await?;
+            if let Some(found) = found {
                 return Ok(Some((RecipeKind::Sitemap, found)));
             }
         }
@@ -322,24 +331,21 @@ fn count(n: usize) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
 }
 
-/// The page at `url` when it shows `isbn`. A missing page, an address
+/// The page at `url` when it `is_book`'s. A missing page, an address
 /// robots.txt forbids, or a timeout on a site that answers only rule this
 /// address out.
 async fn book_page(
     fetcher: &dyn SiteFetcher,
     state: &mut SiteState<'_>,
     url: &Url,
-    isbn: &str,
+    is_book: impl FnOnce(&Page) -> bool + Send + 'static,
 ) -> Result<Option<Page>, FetchError> {
     match fetcher.get(url).await {
         Ok(page) => {
             state.answered = true;
-            let isbn = isbn.to_owned();
-            Ok(
-                off_runtime(move || shows_isbn(&page, &isbn).then_some(page))
-                    .await
-                    .flatten(),
-            )
+            Ok(off_runtime(move || is_book(&page).then_some(page))
+                .await
+                .flatten())
         }
         Err(e) => {
             state.tolerate(fetcher, e).await?;
@@ -351,6 +357,23 @@ async fn book_page(
 /// Whether the page shows `isbn`: the only proof a page is the book's.
 pub fn shows_isbn(page: &Page, isbn: &str) -> bool {
     page_matches(&page.html, isbn, "") == Some(PageMatch::Isbn)
+}
+
+/// [`shows_isbn`] for `isbn`, as [`book_page`] takes it.
+fn showing(isbn: &str) -> impl FnOnce(&Page) -> bool + Send + 'static {
+    let isbn = isbn.to_owned();
+    move |page| shows_isbn(page, &isbn)
+}
+
+/// Whether `page`, reached by `recipe`'s template, is `book`'s: it shows the
+/// ISBN, or, on a site whose pages state none (`isbn_unstated`), it names the
+/// book's title and one of its authors. Shared with the check, which judges
+/// a recipe the way the app uses it.
+pub fn is_product_page(page: &Page, recipe: &ProductRecipe, book: &BookQuery) -> bool {
+    let named = recipe
+        .isbn_unstated
+        .then_some((book.title.as_str(), book.authors.as_str()));
+    product_page_matches(&page.html, &book.isbn, named)
 }
 
 /// Run `f`, which parses a page or a site map of up to 2 MB, on the blocking
@@ -520,6 +543,7 @@ mod tests {
                 template: template.into(),
                 apostrophe: Apostrophe::Drop,
                 slug_ignored: false,
+                isbn_unstated: false,
             }),
             search: None,
             sitemap: None,
@@ -547,6 +571,87 @@ mod tests {
         assert!(matches!(
             find_book_page(&site, &t, &other, &SitemapCache::default()).await,
             Lookup::NoSite
+        ));
+    }
+
+    /// A page as a shop that states no ISBN writes it: a JSON-LD `Product`
+    /// with the author among its properties, other products' EANs in its text.
+    fn unstated_page(title: &str, author: &str) -> String {
+        format!(
+            r#"<html><head><script type="application/ld+json">{{"@graph":[{{"@type":"Product","name":"{title}","additionalProperty":[{{"@type":"PropertyValue","name":"author","value":"{author}"}}]}}]}}</script></head><body><h1>{title}</h1><p>Carnet. EAN : 9782000000990</p></body></html>"#
+        )
+    }
+
+    #[tokio::test]
+    async fn a_site_that_states_no_isbn_is_trusted_on_title_and_author_when_marked() {
+        let book = "https://editions.example/livres/le-grand-voyage";
+        let site = FakeSite::default().page(book, &unstated_page("Le Grand Voyage", "Anne Auteur"));
+        let recipes = |isbn_unstated| {
+            let mut r = product("https://editions.example/livres/{slug}");
+            r.product.as_mut().unwrap().isbn_unstated = isbn_unstated;
+            table(r)
+        };
+        let by = |authors: &str| BookQuery {
+            authors: authors.into(),
+            ..query()
+        };
+        let found = |t: PublisherTable, q: BookQuery| {
+            let site = &site;
+            async move {
+                matches!(
+                    find_book_page(site, &t, &q, &SitemapCache::default()).await,
+                    Lookup::Found {
+                        kind: RecipeKind::Product,
+                        ..
+                    }
+                )
+            }
+        };
+        assert!(found(recipes(true), by("Anne Auteur")).await);
+        assert!(found(recipes(true), by("Auteur, Anne")).await);
+        // Not on a site that is not marked: the ISBN alone decides there.
+        assert!(!found(recipes(false), by("Anne Auteur")).await);
+        // Another author's book of the same title, or an unknown author.
+        assert!(!found(recipes(true), by("Jean Autre")).await);
+        assert!(!found(recipes(true), by("")).await);
+    }
+
+    #[tokio::test]
+    async fn a_marked_site_still_needs_the_isbn_off_its_product_template() {
+        // The site map leads to a page that names the book: only the page
+        // the template gives is trusted on a name.
+        let map = "https://editions.example/sitemap.xml";
+        let listed = "https://editions.example/catalogue/recits/le-grand-voyage/";
+        let recipes = || {
+            let mut r = product("https://editions.example/livres/{slug}");
+            r.product.as_mut().unwrap().isbn_unstated = true;
+            r.sitemap = Some(SitemapRecipe { url: map.into() });
+            table(r)
+        };
+        let site = |html: &str| {
+            FakeSite::default()
+                .page(
+                    map,
+                    &format!("<urlset><url><loc>{listed}</loc></url></urlset>"),
+                )
+                .page(listed, html)
+        };
+        let asked = BookQuery {
+            authors: "Anne Auteur".into(),
+            ..query()
+        };
+        let named = site(&unstated_page("Le Grand Voyage", "Anne Auteur"));
+        assert!(matches!(
+            find_book_page(&named, &recipes(), &asked, &SitemapCache::default()).await,
+            Lookup::NotFound { .. }
+        ));
+        let stated = site(&book_page(ISBN, "Le Grand Voyage"));
+        assert!(matches!(
+            find_book_page(&stated, &recipes(), &asked, &SitemapCache::default()).await,
+            Lookup::Found {
+                kind: RecipeKind::Sitemap,
+                ..
+            }
         ));
     }
 

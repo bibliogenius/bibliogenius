@@ -351,6 +351,9 @@ fn recipe_text(site: &SiteRecipes, kind: RecipeKind) -> Option<String> {
             if p.slug_ignored {
                 s.push_str(" (slug ignored)");
             }
+            if p.isbn_unstated {
+                s.push_str(" (ISBN unstated: title and author decide)");
+            }
             s
         }),
         RecipeKind::Search => site.search.as_ref().map(|s| {
@@ -382,6 +385,7 @@ mod tests {
                 template: t.into(),
                 apostrophe: Apostrophe::Drop,
                 slug_ignored: false,
+                isbn_unstated: false,
             }),
             search: None,
             sitemap: None,
@@ -659,5 +663,19 @@ mod tests {
             "kept empty, not dropped"
         );
         assert!(diff(&old, &old.clone()).is_empty());
+        // A product recipe that comes to accept pages on their title and
+        // author changes what the app takes: it shows.
+        let mut marked = old.clone();
+        let recipe = marked.sites.get_mut("a.example").unwrap();
+        recipe.product.as_mut().unwrap().isbn_unstated = true;
+        let d = diff(&old, &marked);
+        assert_eq!(d.changed_recipes.len(), 1);
+        assert!(
+            d.changed_recipes[0]
+                .3
+                .as_deref()
+                .unwrap()
+                .contains("ISBN unstated")
+        );
     }
 }

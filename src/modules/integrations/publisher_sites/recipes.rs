@@ -133,6 +133,7 @@ mod tests {
             template: "https://e.example/{slug}-{author}-{isbn}".into(),
             apostrophe: Apostrophe::Dash,
             slug_ignored: false,
+            isbn_unstated: false,
         };
         let urls = product_urls(
             &recipe,
@@ -220,6 +221,7 @@ mod tests {
             template: "https://e.example/livre/{slug}".into(),
             apostrophe: Apostrophe::Drop,
             slug_ignored: false,
+            isbn_unstated: false,
         };
         let tried = |title: &str| {
             let urls = product_urls(&recipe, "9782000000011", title, "Joëlle Zask");
@@ -248,6 +250,7 @@ mod tests {
             template: template.into(),
             apostrophe: Apostrophe::Drop,
             slug_ignored: false,
+            isbn_unstated: false,
         };
         assert_eq!(
             product_urls(
@@ -275,6 +278,7 @@ mod tests {
             template: "https://e.example/index.php?spec=livre&ISBN={isbn_hyphens}".into(),
             apostrophe: Apostrophe::Drop,
             slug_ignored: false,
+            isbn_unstated: false,
         };
         assert_eq!(
             product_urls(&recipe, "9782818055113", "Finale Fantaisie", ""),

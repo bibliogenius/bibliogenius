@@ -419,6 +419,7 @@ mod tests {
                     template: template.into(),
                     apostrophe: Apostrophe::Drop,
                     slug_ignored: true,
+                    isbn_unstated: false,
                 },
                 checked_on: 3,
                 mismatches: 0,
@@ -543,6 +544,7 @@ mod tests {
                             template: "https://www.livredepoche.com/livre/{slug}-{isbn}/".into(),
                             apostrophe: Apostrophe::Drop,
                             slug_ignored: false,
+                            isbn_unstated: false,
                         }),
                         ..SiteOverride::default()
                     },
@@ -730,6 +732,7 @@ mod tests {
                         template: "https://parent.example/by-hand/{isbn}".into(),
                         apostrophe: Apostrophe::Drop,
                         slug_ignored: true,
+                        isbn_unstated: false,
                     }),
                     ..SiteOverride::default()
                 },

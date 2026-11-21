@@ -821,7 +821,7 @@
 "editionsdemortagne.com": {"checked_at":"2026-11-15","status":"no_witness","note":"new witnesses could not be read"},
 "fluideglacial.com": {"checked_at":"2026-12-06","status":"works","tested_product":{"template":"https://www.fluideglacial.com/bd/{isbn}","apostrophe":"drop"}},
 "gallimard.fr": {"checked_at":"2026-11-13","status":"works","tested_product":{"template":"https://www.gallimard.fr/catalogue/{slug}/{isbn}","apostrophe":"dash"}},
-"gallmeister.fr": {"checked_at":"2026-11-13","status":"works","tested_search":{"url":"https://gallmeister.fr/recherche?q={q}"}},
+"gallmeister.fr": {"checked_at":"2026-11-21","status":"works","tested_product":{"template":"https://gallmeister.fr/livres/{slug}","apostrophe":"drop","isbn_unstated":true},"tested_search":{"url":"https://gallmeister.fr/recherche?q={q}"}},
 "lamontagnesecrete.com": {"checked_at":"2026-11-15","status":"works","tested_product":{"template":"https://www.lamontagnesecrete.com/portfolio/{slug}/","apostrophe":"drop"},"tested_search":{"url":"https://www.lamontagnesecrete.com/?s={q}","by_isbn":true}},
 "lisez.com": {"checked_at":"2026-11-14","status":"reprobed","note":"search recipe failed; probed again: ok","failed":["search"],"tested_product":{"template":"https://www.lisez.com/livres/{slug}/{isbn}","apostrophe":"drop"},"tested_search":{"url":"https://www.lisez.com/search/commerce_product?search={q}","by_isbn":true}},
 "livredepoche.com": {"checked_at":"2026-11-13","status":"works","tested_product":{"template":"https://www.livredepoche.com/livre/{slug}-{isbn}/","apostrophe":"drop"}},

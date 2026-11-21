@@ -191,6 +191,31 @@ its hyphens (`978-2-8180-5511-3`), for a site that wants it so (P.O.L). The
 probe never finds such a template itself, and it only works for the books of
 the French-language groups.
 
+A site whose book pages state no ISBN at all gets `"isbn_unstated": true` in
+its hand-written product recipe (the report page has a box for it). The page
+the template gives is then the book's when it declares no ISBN and its main
+JSON-LD `Book` or `Product` has the book's exact, whole title (series first
+or last, never the series or the title alone: that is another volume's page
+as often as not) and one of its authors (`author`, or an
+`additionalProperty` named "author"), compared across case, accents and
+punctuation. A book without a known author is never found this way, and the
+search and site map recipes of the site still ask for the ISBN. Give such a
+site witnesses with their authors: the check judges the recipe on them the
+same way. First case, Gallmeister (November 2026): a Shopify shop whose
+JSON-LD has no `gtin`, whose visible text prints the EANs of two notebooks
+on every page, and whose script data holds the page's EAN among the 699 of
+the catalogue. What the mark costs: the proof is a name, not a number. One
+page serves every edition of a work there, so a first edition gets the
+paperback's cover; mark a site only after looking at its pages, and ask the
+publisher for a `gtin13` in its JSON-LD, which makes the mark useless.
+
+Before marking a site, tell why the app does not find its books: the probe
+reads a witness's ISBN anywhere in the page, scripts included, and keeps the
+most frequent one, while the app only takes the ISBN a page declares or
+prints. A recipe can therefore pass the probe and never find a book
+(Gallmeister's witnesses carried the e-book's ISBN, read four times in the
+script data). `measure` on one book of the site settles it.
+
 When several publishers share a prefix, `sites_for` gives their sites, the
 one whose name matches the book's publisher field first, three at most, for
 the caller to try in turn.
@@ -223,7 +248,8 @@ A page shows the ISBN as its book's when its main JSON-LD item (a `Book` or
 `Product` at the top of a script, in its `@graph`, or as a page's
 `mainEntity`, read from its ISBN fields only) or its ISBN metadata give it,
 among six ISBNs at most; a page whose main item gives other ISBNs only is
-another edition's, whatever its text says. An `ItemList`, a work's
+another edition's, whatever its text says (on a site marked `isbn_unstated`
+too, see "Improving the table"). An `ItemList`, a work's
 `workExample` editions, or an address that holds the ISBN prove nothing.
 Without such metadata, the visible text must print it, and never as a
 search's echo: search words ("résultat", "cherché", "aucun", "nothing

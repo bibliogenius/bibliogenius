@@ -10,7 +10,7 @@ use scraper::{ElementRef, Html, Selector};
 use serde_json::Value;
 use url::Url;
 
-use super::text::{find_isbns, fold, strip_isbn_separators, title_words};
+use super::text::{find_isbns, fold, strip_isbn_separators, title_variants, title_words};
 use crate::utils::isbn::{to_isbn10, to_isbn13};
 
 /// Deepest JSON-LD nesting walked; deeper values are ignored.
@@ -573,6 +573,116 @@ fn states_isbn(evidence: &IsbnEvidence, isbn: &str) -> bool {
     }
     let mut ours = printed.iter().filter(|p| p.isbn == isbn).peekable();
     ours.peek().is_some() && ours.all(|p| !echoes_search(&evidence.shown, p))
+}
+
+/// Whether a page reached by a product template is the book's: it states
+/// `isbn` (see [`states_isbn`]) or, when `named` gives the book's title and
+/// authors (a recipe marked `isbn_unstated`), it declares no ISBN of its own
+/// and its main JSON-LD item names the book (see [`names_book`]). A page that
+/// declares ISBNs is judged by them alone, on such a site too.
+pub fn product_page_matches(html: &str, isbn: &str, named: Option<(&str, &str)>) -> bool {
+    let doc = Html::parse_document(html);
+    let evidence = isbn_evidence(&doc);
+    if !isbn.is_empty() && states_isbn(&evidence, isbn) {
+        return true;
+    }
+    named.is_some_and(|(title, authors)| {
+        evidence.declared.is_empty() && names_book(&doc, title, authors)
+    })
+}
+
+/// Whether a main `Book` or `Product` of the page's JSON-LD (see
+/// [`main_ld_items`]) is named exactly as the book and gives one of the
+/// book's authors. Both are compared across case, accents and punctuation,
+/// every word counting: "Le Grand Voyage" is not "Le Grand Voyage, tome 2".
+/// The title is the whole title, series first or last: the series alone
+/// ("Saga" for "Saga : L'Aube") is another volume's page as often as not.
+/// A book without a known author is never named: a title alone is shared by
+/// too many books.
+fn names_book(doc: &Html, title: &str, authors: &str) -> bool {
+    // The first two of `title_variants`: as given, then title before series.
+    let titles: Vec<String> = title_variants(title)
+        .iter()
+        .take(2)
+        .map(|t| fold_name(t))
+        .filter(|t| !t.is_empty())
+        .collect();
+    let wanted = person_names(authors);
+    if titles.is_empty() || wanted.is_empty() {
+        return false;
+    }
+    main_ld_items(doc).iter().any(|item| {
+        let named = item
+            .get("name")
+            .and_then(Value::as_str)
+            .is_some_and(|name| titles.contains(&fold_name(name)));
+        named
+            && ld_authors(item)
+                .iter()
+                .flat_map(|a| person_names(a))
+                .any(|a| wanted.contains(&a))
+    })
+}
+
+/// [`fold`] for a title or a person's name, the typographic apostrophe read
+/// as the plain one: [`fold`] drops it, and `"L’Île"` would give `"lile"`.
+fn fold_name(s: &str) -> String {
+    fold(&s.replace('\u{2019}', "'"))
+}
+
+/// The names a list of authors holds, each as its sorted words (see
+/// [`fold`]): `"Hugo Victor"` is `"Victor Hugo"`. The list is read as names
+/// separated by commas and as one name, for `"Hugo, Victor"`: a single word
+/// between commas may be half of such a name, and is not kept as a name of
+/// its own.
+fn person_names(authors: &str) -> Vec<Vec<String>> {
+    let words = |name: &str| -> Vec<String> {
+        let mut words: Vec<String> = fold_name(name).split(' ').map(str::to_owned).collect();
+        words.retain(|w| !w.is_empty());
+        words.sort();
+        words
+    };
+    let mut out: Vec<Vec<String>> = authors.split([',', ';']).map(words).collect();
+    if out.len() > 1 {
+        out.retain(|w| w.len() > 1);
+    }
+    out.push(words(authors));
+    out.retain(|w| !w.is_empty());
+    out.dedup();
+    out
+}
+
+/// The authors a JSON-LD item gives: its `author` (a name, an object with a
+/// `name`, or a list of them), and the `additionalProperty` values named
+/// "author", where a `Product` that is a book keeps them (Shopify shops).
+fn ld_authors(item: &serde_json::Map<String, Value>) -> Vec<String> {
+    fn list(v: Option<&Value>) -> Vec<&Value> {
+        match v {
+            Some(Value::Array(items)) => items.iter().collect(),
+            Some(v) => vec![v],
+            None => Vec::new(),
+        }
+    }
+    let mut out = Vec::new();
+    for a in list(item.get("author")) {
+        match a {
+            Value::String(s) => out.push(s.clone()),
+            Value::Object(m) => {
+                out.extend(m.get("name").and_then(Value::as_str).map(str::to_owned))
+            }
+            _ => {}
+        }
+    }
+    for p in list(item.get("additionalProperty")) {
+        let is_author = p
+            .get("name")
+            .and_then(Value::as_str)
+            .is_some_and(|n| matches!(fold(n).as_str(), "author" | "auteur"));
+        if let (true, Some(value)) = (is_author, p.get("value").and_then(Value::as_str)) {
+            out.push(value.to_owned());
+        }
+    }
+    out
 }
 
 /// An ISBN printed in a text: its ISBN-13 form, and the bytes it spans.
@@ -1327,6 +1437,86 @@ mod tests {
             page_title(&doc, &page).as_deref(),
             Some("Les Fiancés de l'hiver")
         );
+    }
+
+    #[test]
+    fn a_product_page_without_isbn_is_the_book_by_title_and_author() {
+        let isbn = "9782070123452";
+        let ld = |json: &str| format!(r#"<script type="application/ld+json">{json}</script>"#);
+        let named = Some(("L'Île des âmes", "Piergiorgio Pulixi"));
+        let shop = ld(
+            r#"{"@graph":[{"@type":"WebPage","name":"L'île des âmes"},{"@type":"Product","name":"L’île des Âmes","additionalProperty":[{"@type":"PropertyValue","name":"author","value":"Piergiorgio Pulixi"}]}]}"#,
+        );
+        assert!(product_page_matches(&shop, isbn, named));
+        // Only when asked to: the ISBN is the rule.
+        assert!(!product_page_matches(&shop, isbn, None));
+        // `author` as schema.org writes it, names in either order, a list.
+        let book = ld(
+            r#"{"@type":"Book","name":"L'île des âmes","author":[{"@type":"Person","name":"Autre Auteur"},{"name":"Pulixi Piergiorgio"}]}"#,
+        );
+        assert!(product_page_matches(&book, isbn, named));
+        assert!(product_page_matches(
+            &book,
+            isbn,
+            Some(("L'Île des âmes", "Pulixi, Piergiorgio"))
+        ));
+        // The whole title, series first or last; never one part of it, which
+        // may be another volume's page.
+        let volume = ld(r#"{"@type":"Book","name":"L'Aube - Saga","author":"Piergiorgio Pulixi"}"#);
+        let saga = |title| Some((title, "Piergiorgio Pulixi"));
+        assert!(product_page_matches(&volume, isbn, saga("Saga : L'Aube")));
+        assert!(!product_page_matches(
+            &book,
+            isbn,
+            saga("L'Île des âmes : Tome 2")
+        ));
+        assert!(!product_page_matches(
+            &book,
+            isbn,
+            saga("Trilogie : L'Île des âmes")
+        ));
+        // Half of "Pulixi, Piergiorgio" is not the author "Pulixi".
+        let half = ld(r#"{"@type":"Book","name":"L'île des âmes","author":"Pulixi"}"#);
+        assert!(!product_page_matches(
+            &half,
+            isbn,
+            Some(("L'Île des âmes", "Pulixi, Piergiorgio"))
+        ));
+        assert!(product_page_matches(
+            &half,
+            isbn,
+            Some(("L'Île des âmes", "Pulixi"))
+        ));
+        // Another title, another author, no author known, no author given.
+        let collector = ld(
+            r#"{"@type":"Product","name":"L'île des âmes - Édition collector","author":"Piergiorgio Pulixi"}"#,
+        );
+        assert!(!product_page_matches(&collector, isbn, named));
+        assert!(!product_page_matches(
+            &book,
+            isbn,
+            Some(("L'Île des âmes", "Jean Autre"))
+        ));
+        assert!(!product_page_matches(
+            &book,
+            isbn,
+            Some(("L'Île des âmes", ""))
+        ));
+        let anonymous = ld(r#"{"@type":"Product","name":"L'île des âmes"}"#);
+        assert!(!product_page_matches(&anonymous, isbn, named));
+        // A related title deeper in the JSON-LD is not the page's book.
+        let related = ld(
+            r#"{"@type":"ItemList","itemListElement":[{"@type":"Product","name":"L'île des âmes","author":"Piergiorgio Pulixi"}]}"#,
+        );
+        assert!(!product_page_matches(&related, isbn, named));
+        // A page that declares another ISBN is another edition's, whatever
+        // it is named; one that declares ours needs no name.
+        let other = ld(
+            r#"{"@type":"Book","name":"L'île des âmes","author":"Piergiorgio Pulixi","isbn":"9782070999999"}"#,
+        );
+        assert!(!product_page_matches(&other, isbn, named));
+        let ours = ld(&format!(r#"{{"@type":"Book","isbn":"{isbn}"}}"#));
+        assert!(product_page_matches(&ours, isbn, None));
     }
 
     #[test]

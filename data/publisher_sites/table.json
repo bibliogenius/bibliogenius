@@ -10072,7 +10072,8 @@
       "home": "http://www.gallmeister.fr/",
       "product": {
         "template": "https://gallmeister.fr/livres/{slug}",
-        "apostrophe": "drop"
+        "apostrophe": "drop",
+        "isbn_unstated": true
       },
       "search": {
         "url": "https://gallmeister.fr/recherche?q={q}"

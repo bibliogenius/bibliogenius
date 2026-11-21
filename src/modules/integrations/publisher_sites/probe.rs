@@ -679,6 +679,7 @@ fn vote(patterns: &[WitnessPattern]) -> Option<ProductRecipe> {
         template,
         apostrophe,
         slug_ignored: false,
+        isbn_unstated: false,
     })
 }
 

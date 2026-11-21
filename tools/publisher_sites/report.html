@@ -142,7 +142,7 @@ const I18N = {
     in_table: "in table", pending_badge: "pending correction", prefixes_label: "ISBN prefixes",
     product: "Product page", search: "Search", sitemap: "Site map", sitemap_found: "leads to {n} of {m} witnesses", corrected: " (corrected)", note: "Note", correction_note: "Correction note",
     probed: "Probed", last_check: "Last check",
-    rebuilt: "rebuilt {n} witness(es), {m} mismatch(es)", slug_ignored: "slug ignored by the server", apostrophe: "apostrophe {rule}",
+    rebuilt: "rebuilt {n} witness(es), {m} mismatch(es)", slug_ignored: "slug ignored by the server", isbn_unstated: "pages state no ISBN: title and author decide", apostrophe: "apostrophe {rule}",
     found: "found {isbn} by ISBN, {title} by title", unreachable: "unreachable {n} day(s) in a row", failed: "failed: {kinds}",
     witnesses: "Witnesses ({n})", col_title: "Title", col_author: "Author", col_try: "Try",
     link_page: "page", link_product: "product recipe", link_search: "search recipe",
@@ -150,7 +150,7 @@ const I18N = {
     js_results: "JavaScript results", broken: "broken",
     correct: "Correct this site", f_note: "Note (why, source)", f_excluded: "Exclude this site (publisher's request, wrong site)",
     f_home: "Home page to probe instead", f_product_html: "Product page template (<code>{isbn}</code>, <code>{isbn_hyphens}</code>, <code>{slug}</code>, <code>{author}</code>)",
-    f_apostrophe: "Apostrophe", f_drop: "drop (j'ai → jai)", f_dash: "dash (j'ai → j-ai)", f_slug_ignored: "Server ignores the slug",
+    f_apostrophe: "Apostrophe", f_drop: "drop (j'ai → jai)", f_dash: "dash (j'ai → j-ai)", f_slug_ignored: "Server ignores the slug", f_isbn_unstated: "Pages state no ISBN: accept on title and author",
     f_search_html: "Search address (GET, with <code>{q}</code>)", f_post_kept: "POST search kept as is: edit overrides.json to change it",
     f_by_isbn: "Search finds books by ISBN", f_witnesses_html: "Extra witnesses, one per line: <code>ISBN | title | author | page URL</code>",
     f_keep: "Keep correction", f_remove: "Remove my correction",
@@ -177,7 +177,7 @@ const I18N = {
     in_table: "dans la table", pending_badge: "correction en attente", prefixes_label: "Préfixes ISBN",
     product: "Fiche du livre", search: "Recherche", sitemap: "Plan de site", sitemap_found: "mène à {n} témoins sur {m}", corrected: " (corrigée)", note: "Note", correction_note: "Note de correction",
     probed: "Sondé le", last_check: "Dernière vérification",
-    rebuilt: "{n} témoin(s) reconstruit(s), {m} écart(s)", slug_ignored: "slug ignoré par le serveur", apostrophe: "apostrophe : {rule}",
+    rebuilt: "{n} témoin(s) reconstruit(s), {m} écart(s)", slug_ignored: "slug ignoré par le serveur", isbn_unstated: "pages sans ISBN : le titre et l'auteur décident", apostrophe: "apostrophe : {rule}",
     found: "trouvé {isbn} par ISBN, {title} par titre", unreachable: "injoignable {n} jour(s) d'affilée", failed: "en échec : {kinds}",
     witnesses: "Témoins ({n})", col_title: "Titre", col_author: "Auteur", col_try: "Essayer",
     link_page: "page", link_product: "recette de fiche", link_search: "recette de recherche",
@@ -185,7 +185,7 @@ const I18N = {
     js_results: "résultats en JavaScript", broken: "en panne",
     correct: "Corriger ce site", f_note: "Note (raison, source)", f_excluded: "Exclure ce site (demande de l'éditeur, mauvais site)",
     f_home: "Page d'accueil à sonder à la place", f_product_html: "Modèle d'adresse de fiche (<code>{isbn}</code>, <code>{isbn_hyphens}</code>, <code>{slug}</code>, <code>{author}</code>)",
-    f_apostrophe: "Apostrophe", f_drop: "supprimée (j'ai → jai)", f_dash: "tiret (j'ai → j-ai)", f_slug_ignored: "Le serveur ignore le slug",
+    f_apostrophe: "Apostrophe", f_drop: "supprimée (j'ai → jai)", f_dash: "tiret (j'ai → j-ai)", f_slug_ignored: "Le serveur ignore le slug", f_isbn_unstated: "Pages sans ISBN : accepter sur le titre et l'auteur",
     f_search_html: "Adresse de recherche (GET, avec <code>{q}</code>)", f_post_kept: "Recherche POST gardée telle quelle : modifiez overrides.json pour la changer",
     f_by_isbn: "La recherche trouve les livres par ISBN", f_witnesses_html: "Témoins supplémentaires, un par ligne : <code>ISBN | titre | auteur | adresse de la page</code>",
     f_keep: "Garder la correction", f_remove: "Retirer ma correction",
@@ -313,7 +313,7 @@ function recipeBlock(site) {
     const check = p && p.product ? ` <span class="muted">· ${esc(t("rebuilt", { n: p.product.checked_on, m: p.product.mismatches }))}</span>` : "";
     const rule = t(product.apostrophe === "dash" ? "f_dash" : "f_drop");
     rows.push(`<dt>${esc(t("product"))}${c.product ? esc(t("corrected")) : ""}</dt><dd><code>${esc(product.template)}</code>
-      <span class="muted">· ${esc(t("apostrophe", { rule }))}${product.slug_ignored ? " · " + esc(t("slug_ignored")) : ""}</span>${check}</dd>`);
+      <span class="muted">· ${esc(t("apostrophe", { rule }))}${product.slug_ignored ? " · " + esc(t("slug_ignored")) : ""}${product.isbn_unstated ? " · " + esc(t("isbn_unstated")) : ""}</span>${check}</dd>`);
   }
   if (search) {
     const check = p && p.search ? ` <span class="muted">· ${esc(t("found", { isbn: p.search.found_by_isbn, title: p.search.found_by_title }))}</span>` : "";
@@ -381,6 +381,7 @@ function formBlock(site) {
     <div class="row">
       <label>${esc(t("f_apostrophe"))} <select name="apostrophe"><option value="drop" ${pr.apostrophe !== "dash" ? "selected" : ""}>${esc(t("f_drop"))}</option><option value="dash" ${pr.apostrophe === "dash" ? "selected" : ""}>${esc(t("f_dash"))}</option></select></label>
       <label class="check"><input type="checkbox" name="slug_ignored" ${pr.slug_ignored ? "checked" : ""}> ${esc(t("f_slug_ignored"))}</label>
+      <label class="check"><input type="checkbox" name="isbn_unstated" ${pr.isbn_unstated ? "checked" : ""}> ${esc(t("f_isbn_unstated"))}</label>
     </div>
     <label>${t("f_search_html")} <input type="text" name="search" value="${esc(se.post_fields ? "" : se.url)}"
       placeholder="${se.post_fields ? esc(t("f_post_kept")) : ""}"></label>
@@ -446,6 +447,7 @@ function readForm(form, previous) {
   if (text("product")) {
     o.product = { template: text("product"), apostrophe: f.get("apostrophe") || "drop" };
     if (f.get("slug_ignored")) o.product.slug_ignored = true;
+    if (f.get("isbn_unstated")) o.product.isbn_unstated = true;
   }
   if (text("search")) {
     o.search = { url: text("search") };

@@ -67,6 +67,28 @@
       "note": "Wikidata gives Mercure de France's Gallica record as its website; not a publisher site.",
       "excluded": true
     },
+    "gallmeister.fr": {
+      "note": "The book pages state no ISBN (a Shopify shop: only its script data holds the EAN, with the whole catalogue's); the JSON-LD Product gives the title and the author.",
+      "product": {
+        "template": "https://gallmeister.fr/livres/{slug}",
+        "apostrophe": "drop",
+        "isbn_unstated": true
+      },
+      "witnesses": [
+        {
+          "isbn": "9782404081458",
+          "title": "Debout dans la rivière",
+          "authors": "John Gierach",
+          "url": "https://gallmeister.fr/livres/debout-dans-la-riviere"
+        },
+        {
+          "isbn": "9782404081397",
+          "title": "Tout autre nom",
+          "authors": "Craig Johnson",
+          "url": "https://gallmeister.fr/livres/tout-autre-nom"
+        }
+      ]
+    },
     "glenat.com": {
       "note": "The bare host serves an expired certificate; the www one works.",
       "home": "https://www.glenat.com/"

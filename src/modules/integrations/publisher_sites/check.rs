@@ -13,7 +13,7 @@
 use url::Url;
 
 use super::fetch::{FetchError, Page, SiteFetcher};
-use super::lookup::{MAX_PRODUCT_TRIES, MAX_RESULT_LINKS, shows_isbn};
+use super::lookup::{BookQuery, MAX_PRODUCT_TRIES, MAX_RESULT_LINKS, is_product_page, shows_isbn};
 use super::page::{page_matches, result_links, sitemap_book_links, sitemap_locs};
 use super::probe::CONTROL_QUERY;
 use super::recipes::{MAX_SITEMAP_CANDIDATES, product_urls, redirected_to_book, run_search};
@@ -99,8 +99,19 @@ struct Witnessed {
     answered: bool,
 }
 
+/// The witness as the lookup takes a book.
+fn as_book(w: &Witness) -> BookQuery {
+    BookQuery {
+        isbn: w.isbn.clone(),
+        title: w.title.clone(),
+        authors: w.authors.clone(),
+        publisher: None,
+    }
+}
+
 /// Whether the witness is still sold: its page, when known, still shows its
-/// ISBN. A witness given without a page is taken as live, and so is one whose
+/// ISBN, or still names it on a site whose `product` recipe says its pages
+/// state no ISBN. A witness given without a page is taken as live, and so is one whose
 /// page robots.txt now forbids: the refusal says nothing of the book, and
 /// taken as gone it would leave the recipe untried, hence never failing,
 /// when that same path is the recipe's.
@@ -108,6 +119,7 @@ async fn is_live(
     fetcher: &dyn SiteFetcher,
     w: &Witness,
     answered: bool,
+    product: Option<&ProductRecipe>,
 ) -> Result<Witnessed, FetchError> {
     let unseen = |live| Witnessed {
         live,
@@ -118,7 +130,8 @@ async fn is_live(
     };
     match fetcher.get(&url).await {
         Ok(page) => Ok(Witnessed {
-            live: page_matches(&page.html, &w.isbn, "").is_some(),
+            live: page_matches(&page.html, &w.isbn, "").is_some()
+                || product.is_some_and(|r| is_product_page(&page, r, &as_book(w))),
             answered: true,
         }),
         Err(FetchError::Disallowed) => Ok(unseen(true)),
@@ -139,7 +152,7 @@ async fn product_reaches(
     {
         let Ok(url) = Url::parse(&raw) else { continue };
         match fetcher.get(&url).await {
-            Ok(page) if page_matches(&page.html, &w.isbn, "").is_some() => return Ok(true),
+            Ok(page) if is_product_page(&page, recipe, &as_book(w)) => return Ok(true),
             Ok(_) => {}
             Err(e) if gives_up(&e, answered) => return Err(e),
             Err(_) => {}
@@ -271,7 +284,7 @@ pub async fn check_recipes(
         {
             break;
         }
-        let seen = is_live(fetcher, w, answered).await?;
+        let seen = is_live(fetcher, w, answered, recipes.product.as_ref()).await?;
         answered |= seen.answered;
         if !seen.live {
             continue;
@@ -400,6 +413,7 @@ mod tests {
             template: "https://editions.example/livre/{slug}-{isbn}".into(),
             apostrophe: Apostrophe::Drop,
             slug_ignored: false,
+            isbn_unstated: false,
         }
     }
 
@@ -488,6 +502,41 @@ mod tests {
         assert_eq!(r.sitemap_works, Some(false));
         assert_eq!(r.failed(), [RecipeKind::Sitemap]);
         assert!(r.needs_reprobe(None));
+    }
+
+    #[tokio::test]
+    async fn a_recipe_for_pages_without_isbn_is_checked_on_title_and_author() {
+        let page = "https://editions.example/livres/le-grand-voyage";
+        let html = r#"<script type="application/ld+json">{"@type":"Product","name":"Le Grand Voyage","author":"Anne Auteur"}</script>"#;
+        let site = FakeSite::default().page(page, html);
+        let unstated = |isbn_unstated| {
+            recipes(
+                Some(ProductRecipe {
+                    template: "https://editions.example/livres/{slug}".into(),
+                    isbn_unstated,
+                    ..product()
+                }),
+                None,
+            )
+        };
+        let by = |authors: &str| Witness {
+            authors: authors.into(),
+            ..witness(Some(page))
+        };
+        let r = check_recipes(&site, &unstated(true), &[by("Anne Auteur")])
+            .await
+            .unwrap();
+        assert_eq!((r.live_witnesses, r.product_works), (1, Some(true)));
+        // A witness without its author proves nothing there, and neither
+        // does the page on a site that is not marked.
+        let r = check_recipes(&site, &unstated(true), &[by("")])
+            .await
+            .unwrap();
+        assert_eq!(r.live_witnesses, 0);
+        let r = check_recipes(&site, &unstated(false), &[by("Anne Auteur")])
+            .await
+            .unwrap();
+        assert_eq!(r.live_witnesses, 0);
     }
 
     #[tokio::test]

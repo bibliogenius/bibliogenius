@@ -29,6 +29,14 @@ pub struct ProductRecipe {
     /// enough.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub slug_ignored: bool,
+    /// The site's book pages state no ISBN at all (JSON-LD, metadata, text):
+    /// the page the template gives is the book's when its main JSON-LD item
+    /// names the book's title and one of its authors (see
+    /// `page::product_page_matches`). Written by hand only, for a site someone
+    /// looked at: the proof is weaker than the ISBN, and a page that serves
+    /// every edition of a work gives them all the same cover.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub isbn_unstated: bool,
 }
 
 /// How to search a site.
