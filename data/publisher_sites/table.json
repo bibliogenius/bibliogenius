@@ -1,6 +1,6 @@
 {
   "format": 1,
-  "generated": "2026-11-26",
+  "generated": "2026-11-28",
   "prefixes": [
     {
       "prefix": "978201",
@@ -1945,6 +1945,15 @@
         {
           "name": "Éditions Critiques",
           "site": "editionscritiques.fr"
+        }
+      ]
+    },
+    {
+      "prefix": "9782487600",
+      "publishers": [
+        {
+          "name": "Dalva",
+          "site": "editionsdalva.fr"
         }
       ]
     },
@@ -9312,6 +9321,16 @@
       },
       "sitemap": {
         "url": "https://editionscritiques.fr/product-sitemap.xml"
+      }
+    },
+    "editionsdalva.fr": {
+      "home": "https://www.editionsdalva.fr/",
+      "product": {
+        "template": "https://www.editionsdalva.fr/livre/{slug}",
+        "apostrophe": "drop"
+      },
+      "search": {
+        "url": "https://www.editionsdalva.fr/search/results?q={q}"
       }
     },
     "editionsdelasorbonne.fr": {
