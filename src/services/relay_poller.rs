@@ -376,6 +376,10 @@ const LATE_DELIVERY_TYPES: &[&str] = &[
 /// through as it could before.
 const LATE_LOAN_REQUEST_SECS: i64 = 60;
 
+/// Name older versions send in `library_manifest_response` when the library
+/// kept its default name: the seed of their legacy `libraries` table.
+const LEGACY_PLACEHOLDER_LIBRARY_NAME: &str = "My Library";
+
 /// Message types that produce a response payload (request-response pattern).
 const REQUEST_RESPONSE_TYPES: &[&str] = &[
     "book_sync_request",
@@ -549,11 +553,15 @@ async fn process_relay_message(
         // Update peer name if the response includes a library_name that
         // differs from what we have locally (relay peers have no other
         // sync path for name changes).
+        // The legacy placeholder is never a rename: older versions answer
+        // the manifest with the seed of their legacy `libraries` table.
         if let Some(new_name) = clear_message
             .payload
             .get("library_name")
             .and_then(|v| v.as_str())
-            .filter(|n| !n.is_empty() && *n != sender_peer.name)
+            .filter(|n| {
+                !n.is_empty() && *n != sender_peer.name && *n != LEGACY_PLACEHOLDER_LIBRARY_NAME
+            })
         {
             tracing::info!(
                 "Relay poller: peer {} renamed '{}' -> '{}'",
@@ -2057,13 +2065,17 @@ mod ended_pairing_dispatch_tests {
     /// A response carrying a library name renames the sender's row: what
     /// tells a dropped message from a handled one.
     async fn deliver_rename(f: &Fixture) -> String {
+        deliver_name(f, "Renamed").await
+    }
+
+    async fn deliver_name(f: &Fixture, name: &str) -> String {
         let envelope = f
             .theirs
             .seal(
                 &f.our_x25519,
                 &message(
                     "library_manifest_response",
-                    serde_json::json!({ "library_name": "Renamed" }),
+                    serde_json::json!({ "library_name": name }),
                 ),
             )
             .expect("seal");
@@ -2091,6 +2103,15 @@ mod ended_pairing_dispatch_tests {
         let f = fixture().await;
 
         assert_eq!(deliver_rename(&f).await, "Renamed");
+    }
+
+    /// Peers on a version that still answers the manifest from the legacy
+    /// `libraries` table send its hardcoded seed, not their name.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_relay_ignores_the_legacy_placeholder_name() {
+        let f = fixture().await;
+
+        assert_eq!(deliver_name(&f, "My Library").await, "Peer");
     }
 
     #[tokio::test(flavor = "multi_thread")]

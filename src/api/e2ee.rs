@@ -1617,13 +1617,14 @@ pub async fn handle_library_manifest_request(
 
     // Include our library name so the requesting peer can update their
     // local record if we renamed (relay peers have no other sync path).
-    let library_name = crate::models::library::Entity::find_by_id(1)
+    // `library_config` is the authoritative name: the legacy `libraries` row
+    // keeps its hardcoded seed on installs that never edited the name.
+    let library_name: Option<String> = crate::models::library_config::Entity::find_by_id(1)
         .one(db)
         .await
         .ok()
         .flatten()
-        .map(|lib| lib.name)
-        .unwrap_or_default();
+        .map(|c| c.name);
 
     json!({
         "total_books": total_books,
@@ -1907,11 +1908,8 @@ pub async fn handle_request_status_query(
             // If accepted, include loan details so borrower can create the borrowed copy
             if req.status == "accepted" {
                 // Get lender name and due date from the loan
-                let lender_name = match crate::models::library::Entity::find_by_id(1).one(db).await
-                {
-                    Ok(Some(lib)) => lib.name,
-                    _ => "Unknown Library".to_string(),
-                };
+                let lender_name =
+                    crate::utils::library_helpers::resolve_lender_display_name(db).await;
 
                 let book = crate::api::peer::resolve_requested_book(
                     db,
@@ -2302,6 +2300,33 @@ mod tests {
         .exec(db)
         .await
         .unwrap();
+    }
+
+    /// The requesting peer renames its contact from the manifest's
+    /// `library_name`. The legacy `libraries` row keeps its hardcoded seed on
+    /// installs that never edited the name, so the manifest must read
+    /// `library_config`, like every other outgoing lane.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn library_manifest_names_the_library_from_library_config() {
+        use crate::models::library_config;
+
+        let db = setup_test_db().await;
+        // Bootstraps the legacy `libraries` row with its hardcoded seed name.
+        crate::utils::library_helpers::resolve_library_id(&db)
+            .await
+            .expect("legacy library row");
+        let mut config = library_config::Entity::find_by_id(1)
+            .one(&db)
+            .await
+            .expect("DB error")
+            .expect("library_config seeded by init_db")
+            .into_active_model();
+        config.name = Set("Alice's Library".to_string());
+        config.update(&db).await.expect("set library_config name");
+
+        let response = handle_library_manifest_request(&db, Some("lib-uuid")).await;
+
+        assert_eq!(response["library_name"].as_str(), Some("Alice's Library"));
     }
 
     /// The manifest lane must apply the same privacy filter as book_sync:

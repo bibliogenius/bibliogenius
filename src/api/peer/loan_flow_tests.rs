@@ -2138,6 +2138,17 @@ mod isbnless_loan_round_trip_tests {
         .await;
         accept(&db, result["request_id"].as_str().expect("request id")).await;
 
+        // The legacy `libraries` row holds a hardcoded seed: the lender is
+        // named from `library_config`.
+        crate::models::library_config::Entity::update_many()
+            .col_expr(
+                crate::models::library_config::Column::Name,
+                sea_orm::sea_query::Expr::value("Alice's Library"),
+            )
+            .exec(&db)
+            .await
+            .expect("set library_config name");
+
         let status = crate::api::e2ee::handle_request_status_query(
             &db,
             &loan_request(json!({ "requester_request_id": "borrower-req-1" })),
@@ -2145,6 +2156,7 @@ mod isbnless_loan_round_trip_tests {
         .await;
 
         assert_eq!(status["status"], "accepted", "{status}");
+        assert_eq!(status["lender_name"], "Alice's Library", "{status}");
         assert_eq!(status["title"], "Carnet de voyage");
         assert!(
             status["due_date"].is_string(),
