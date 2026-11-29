@@ -24,9 +24,15 @@ pub async fn lookup_book_metadata(
     lang: Option<String>,
 ) -> Result<Option<FrbBookMetadata>, String> {
     let db = db().ok_or("Database not initialized")?;
-    let result =
-        crate::services::lookup_service::lookup_metadata_by_isbn(db, &isbn, lang.as_deref())
-            .await?;
+    // Unhurried: both callers (refreshing a book, a book's sheet in a peer's
+    // catalog) show the book while the details load, so a slow OpenLibrary
+    // delays only its own fields and is worth waiting for.
+    let result = crate::services::lookup_service::lookup_metadata_by_isbn_unhurried(
+        db,
+        &isbn,
+        lang.as_deref(),
+    )
+    .await?;
     Ok(result.map(|m| FrbBookMetadata {
         title: Some(m.title),
         author: if m.authors.is_empty() {

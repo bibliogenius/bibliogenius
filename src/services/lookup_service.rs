@@ -3,6 +3,7 @@
 //! Extracted from `api/lookup.rs` so it can be called from both
 //! the HTTP handler and FFI (metadata refresh feature).
 
+use futures::future::Either;
 use sea_orm::DatabaseConnection;
 
 use crate::openlibrary::BookMetadata;
@@ -25,10 +26,37 @@ fn is_blank_isbn(isbn: &str) -> bool {
 ///
 /// Returns `Ok(None)` when no source has data for this ISBN, and without
 /// querying any source when the ISBN is blank (see [`is_blank_isbn`]).
+///
+/// For a lookup the screen waits for before showing the book (a scan, a book
+/// being added): a slow OpenLibrary record is not waited for past
+/// [`OPENLIBRARY_BUDGET`] once another source has the book. Lookups that
+/// load while the book is already shown use
+/// [`lookup_metadata_by_isbn_unhurried`].
 pub async fn lookup_metadata_by_isbn(
     db: &DatabaseConnection,
     isbn: &str,
     user_lang: Option<&str>,
+) -> Result<Option<BookMetadata>, String> {
+    lookup(db, isbn, user_lang, Some(OPENLIBRARY_BUDGET)).await
+}
+
+/// Same as [`lookup_metadata_by_isbn`], but waits for every source, OpenLibrary
+/// included: for lookups nobody is blocked on, where the fields a slow source
+/// adds are worth the wait (the bulk gap-fill, a book refreshed or opened in a
+/// peer's catalog, whose details load while the book is shown).
+pub async fn lookup_metadata_by_isbn_unhurried(
+    db: &DatabaseConnection,
+    isbn: &str,
+    user_lang: Option<&str>,
+) -> Result<Option<BookMetadata>, String> {
+    lookup(db, isbn, user_lang, None).await
+}
+
+async fn lookup(
+    db: &DatabaseConnection,
+    isbn: &str,
+    user_lang: Option<&str>,
+    openlibrary_budget: Option<std::time::Duration>,
 ) -> Result<Option<BookMetadata>, String> {
     use crate::models::installation_profile::Entity as ProfileEntity;
     use sea_orm::EntityTrait;
@@ -75,142 +103,282 @@ pub async fn lookup_metadata_by_isbn(
         .unwrap_or_default();
     let user_lang_is_french = user_langs.iter().any(|l| l.starts_with("fr"));
 
-    // ── Phase 1: pick the PRIMARY source via the existing priority chain ──
-    // The order is unchanged from the historical first-wins behaviour: the first
-    // source that responds becomes the authoritative primary. `source` records
-    // which one won so the gap-fill round below can skip re-querying it.
-    let mut primary: Option<(BookMetadata, Source)> = None;
+    let plan = Plan {
+        french_catalogs: enable_bnf && is_french_isbn,
+        bnf_for_french_reader: enable_bnf && user_lang_is_french && !is_french_isbn,
+        inventaire: enable_inventaire,
+        openlibrary: enable_openlibrary,
+        google: enable_google,
+        openlibrary_budget,
+    };
+    let sources = LiveSources { google_api_key };
+    let answers = gather_answers(&sources, &plan, isbn, &clean_isbn).await;
+    Ok(assemble(answers, isbn, &user_langs))
+}
 
-    // For French ISBNs, try BNF first (better coverage for French publishers)
-    if enable_bnf && is_french_isbn {
-        if primary.is_none()
-            && let Some(m) = try_bnf_sparql(
-                &clean_isbn,
-                isbn,
-                enable_openlibrary,
-                enable_google,
-                enable_inventaire,
-                google_api_key.as_deref(),
-            )
-            .await
-        {
-            primary = Some((m, Source::Bnf));
+/// Which sources one lookup may query, from the profile's toggles, the ISBN's
+/// registration group and the reader's languages.
+struct Plan {
+    /// BnF SPARQL, then SUDOC, then BnF SRU: French ISBNs only.
+    french_catalogs: bool,
+    /// BnF for a non-French ISBN asked by a French reader, as a last resort
+    /// before Google.
+    bnf_for_french_reader: bool,
+    inventaire: bool,
+    openlibrary: bool,
+    google: bool,
+    /// How long, from the start, the OpenLibrary record is waited for once a
+    /// French catalog or Inventaire has the book; `None` waits for it.
+    openlibrary_budget: Option<std::time::Duration>,
+}
+
+/// What each source answered for one ISBN.
+#[derive(Default)]
+struct Answers {
+    /// The catalog record: the first French catalog that has the book, or BnF
+    /// for a French reader's non-French ISBN. Its cover is the one the record
+    /// carried, if any (only BnF SPARQL gives one).
+    catalog: Option<BookMetadata>,
+    inventaire: Option<crate::inventaire_client::InventaireMetadata>,
+    openlibrary: Option<BookMetadata>,
+    google: Option<BookMetadata>,
+    covers: Covers,
+}
+
+/// The cover each source has for the ISBN, under either of its ISBN-10/13 forms.
+#[derive(Default)]
+struct Covers {
+    inventaire: Option<String>,
+    openlibrary: Option<String>,
+    google: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CoverSource {
+    Inventaire,
+    OpenLibrary,
+    Google,
+}
+
+/// The external sources a lookup reads. A seam so the orchestration (what runs
+/// at the same time, what waits for what) is testable without the network.
+trait LookupSources {
+    async fn bnf_sparql(&self, clean_isbn: &str) -> Option<BookMetadata>;
+    async fn sudoc(&self, clean_isbn: &str) -> Option<BookMetadata>;
+    async fn bnf_sru(&self, clean_isbn: &str) -> Option<BookMetadata>;
+    async fn inventaire(&self, isbn: &str) -> Option<crate::inventaire_client::InventaireMetadata>;
+    async fn openlibrary(&self, isbn: &str) -> Option<BookMetadata>;
+    async fn google(&self, isbn: &str) -> Option<BookMetadata>;
+    /// One source's cover for exactly this ISBN form.
+    async fn cover(&self, source: CoverSource, isbn: &str) -> Option<String>;
+}
+
+/// How long, from the start of a lookup someone waits for, the OpenLibrary
+/// record is waited for once a French catalog or Inventaire has the book. See
+/// [`gather_answers`].
+const OPENLIBRARY_BUDGET: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// Ask every source at once, so a lookup waits for its slowest source rather
+/// than for the sum of them all.
+///
+/// The sources used to be asked one after the other: the French catalogs,
+/// then the covers, then the gap-fill round. A scanned French book found by
+/// SUDOC (about 0.3 s) then waited for OpenLibrary twice in a row, once for
+/// its cover and once for its missing fields (0.7 s to 4 s each), so 2 to 5 s
+/// in all. The answers are then read in the historical priority order by
+/// [`assemble`], so the result does not depend on which source answered first.
+///
+/// The OpenLibrary record is the exception to waiting for every answer. Once a
+/// French catalog or Inventaire has the book, it is waited for until the
+/// plan's budget ([`OPENLIBRARY_BUDGET`]) after the start, then dropped: on 60 books of a real
+/// library (2026-11-29) it added no book, no summary and no page count, only a
+/// publisher on 4 and a year on 1, and cost 2.2 s per lookup on average (0.4 s
+/// without it; its record takes 3 to 8 s on a slow day). When neither has the
+/// book, OpenLibrary may be the only source that does, and it is waited for.
+/// Its covers come from a separate, fast host and are always waited for.
+///
+/// Requests: each record (Inventaire, OpenLibrary, Google) is now asked once,
+/// where a miss used to be asked again by the gap-fill round. The covers are
+/// asked on every lookup, also when the primary record turns out to carry one
+/// or no source has the book: a few light requests (a HEAD for OpenLibrary)
+/// traded for not waiting on them after the primary.
+async fn gather_answers<S: LookupSources>(
+    sources: &S,
+    plan: &Plan,
+    isbn: &str,
+    clean_isbn: &str,
+) -> Answers {
+    let catalog = async {
+        if plan.french_catalogs {
+            first_french_catalog(sources, clean_isbn).await
+        } else {
+            None
         }
-        if primary.is_none()
-            && let Some(m) = try_sudoc(
-                &clean_isbn,
-                isbn,
-                enable_openlibrary,
-                enable_google,
-                enable_inventaire,
-                google_api_key.as_deref(),
-            )
-            .await
-        {
-            primary = Some((m, Source::Sudoc));
+    };
+    let inventaire = async {
+        if plan.inventaire {
+            sources.inventaire(isbn).await
+        } else {
+            None
         }
-        if primary.is_none()
-            && let Some(m) = try_bnf_sru(
-                &clean_isbn,
-                isbn,
-                enable_openlibrary,
-                enable_google,
-                enable_inventaire,
-                google_api_key.as_deref(),
-            )
-            .await
-        {
-            primary = Some((m, Source::BnfSru));
+    };
+    let openlibrary = async {
+        if plan.openlibrary {
+            sources.openlibrary(isbn).await
+        } else {
+            None
         }
-    }
+    };
+    let google = async {
+        if plan.google {
+            sources.google(isbn).await
+        } else {
+            None
+        }
+    };
+    let cover = |enabled: bool, source: CoverSource| async move {
+        if enabled {
+            cover_with_isbn_fallback(isbn, |i| async move { sources.cover(source, &i).await }).await
+        } else {
+            None
+        }
+    };
 
-    // 1. Try Inventaire
-    if primary.is_none()
-        && enable_inventaire
-        && let Some(m) = try_inventaire(
-            isbn,
-            enable_openlibrary,
-            enable_google,
-            google_api_key.as_deref(),
-        )
-        .await
-    {
-        primary = Some((m, Source::Inventaire));
-    }
-
-    // 2. Fallback to OpenLibrary
-    if primary.is_none()
-        && enable_openlibrary
-        && let Some(m) = try_openlibrary(isbn, enable_google, google_api_key.as_deref()).await
-    {
-        primary = Some((m, Source::OpenLibrary));
-    }
-
-    // 3. BNF for non-French ISBNs if user language is French
-    if primary.is_none()
-        && enable_bnf
-        && user_lang_is_french
-        && !is_french_isbn
-        && let Some(m) = try_bnf_sparql(
-            &clean_isbn,
-            isbn,
-            enable_openlibrary,
-            enable_google,
-            enable_inventaire,
-            google_api_key.as_deref(),
-        )
-        .await
-    {
-        primary = Some((m, Source::Bnf));
-    }
-
-    // 4. Fallback to Google Books
-    if primary.is_none() && enable_google {
-        match crate::google_books::fetch_book_metadata(isbn, google_api_key.as_deref()).await {
-            Ok(metadata) => primary = Some((metadata, Source::Google)),
-            Err(e) => {
-                tracing::debug!("Google Books lookup failed for {}: {}", isbn, e);
+    let deadline = plan
+        .openlibrary_budget
+        .map(|budget| tokio::time::Instant::now() + budget);
+    let records = async {
+        let records = std::pin::pin!(async { tokio::join!(catalog, inventaire) });
+        let openlibrary = std::pin::pin!(openlibrary);
+        match futures::future::select(records, openlibrary).await {
+            Either::Left(((catalog, inventaire), openlibrary)) => {
+                let found_elsewhere = catalog.is_some() || inventaire.is_some();
+                let openlibrary = if let Some(deadline) = deadline.filter(|_| found_elsewhere) {
+                    tokio::time::timeout_at(deadline, openlibrary)
+                        .await
+                        .unwrap_or_else(|_| {
+                            tracing::debug!(
+                                "OpenLibrary over its budget for {}, not waited for",
+                                isbn
+                            );
+                            None
+                        })
+                } else {
+                    openlibrary.await
+                };
+                (catalog, inventaire, openlibrary)
+            }
+            Either::Right((openlibrary, records)) => {
+                let (catalog, inventaire) = records.await;
+                (catalog, inventaire, openlibrary)
             }
         }
-    }
+    };
 
-    let Some((primary, source)) = primary else {
-        return Ok(None);
+    let ((catalog, inventaire, openlibrary), google, inv_cover, ol_cover, gb_cover) = tokio::join!(
+        records,
+        google,
+        cover(plan.inventaire, CoverSource::Inventaire),
+        cover(plan.openlibrary, CoverSource::OpenLibrary),
+        cover(plan.google, CoverSource::Google),
+    );
+
+    let mut answers = Answers {
+        catalog,
+        inventaire,
+        openlibrary,
+        google,
+        covers: Covers {
+            inventaire: inv_cover,
+            openlibrary: ol_cover,
+            google: gb_cover,
+        },
+    };
+    // Only once Inventaire and OpenLibrary have both missed, as in the
+    // sequential chain: a rare path, not worth a request on every lookup.
+    if plan.bnf_for_french_reader && answers.inventaire.is_none() && answers.openlibrary.is_none() {
+        answers.catalog = sources.bnf_sparql(clean_isbn).await;
+    }
+    answers
+}
+
+/// The French catalogs in their order of trust, each asked only when the one
+/// before has not got the book.
+async fn first_french_catalog<S: LookupSources>(
+    sources: &S,
+    clean_isbn: &str,
+) -> Option<BookMetadata> {
+    if let Some(m) = sources.bnf_sparql(clean_isbn).await {
+        return Some(m);
+    }
+    if let Some(m) = sources.sudoc(clean_isbn).await {
+        return Some(m);
+    }
+    sources.bnf_sru(clean_isbn).await
+}
+
+/// Build the result from the sources' answers, whatever order they came in.
+///
+/// The primary record is the first present in this order: the catalog record,
+/// Inventaire, OpenLibrary, Google. (The catalog record for a non-French ISBN
+/// only exists when Inventaire and OpenLibrary both missed, which puts it after
+/// them, see [`gather_answers`].) A primary without a cover takes the first
+/// cover found among the sources not yet tried for it. Then the fields it left
+/// empty are filled from the other records, see [`fill_empty_fields`].
+fn assemble(answers: Answers, isbn: &str, user_langs: &[String]) -> Option<BookMetadata> {
+    let Answers {
+        catalog,
+        mut inventaire,
+        mut openlibrary,
+        mut google,
+        covers,
+    } = answers;
+
+    let mut primary = if let Some(mut m) = catalog {
+        m.cover_url = m
+            .cover_url
+            .or(covers.inventaire)
+            .or(covers.openlibrary)
+            .or(covers.google);
+        m
+    } else if let Some(mut inv) = inventaire.take() {
+        let cover = inv
+            .cover_url
+            .take()
+            .or(covers.openlibrary)
+            .or(covers.google);
+        metadata_from_inventaire(inv, cover)
+    } else if let Some(mut m) = openlibrary.take() {
+        // Inventaire's cover is not tried: Inventaire has just missed this ISBN.
+        m.cover_url = m.cover_url.or(covers.google);
+        m
+    } else {
+        google.take()?
     };
 
     // Single target language for summary coherence (ADR-040 cascade): ISBN
     // registration group → title language → first reading language. Used below to
     // reject a wrong-language summary recovered during gap-fill.
-    let target_lang =
-        crate::utils::lang::target_summary_language(isbn, &primary.title, &user_langs);
+    let target_lang = crate::utils::lang::target_summary_language(isbn, &primary.title, user_langs);
 
-    // ── Phase 2: gap-fill the fields the primary left empty ──
-    // Fills ONLY empty light-metadata fields from secondary sources; never
-    // overwrites a value the primary set. No network call when nothing is missing.
-    let filled = gap_fill_metadata(
-        primary,
-        source,
-        isbn,
-        target_lang.as_deref(),
-        enable_openlibrary,
-        enable_google,
-        enable_inventaire,
-        google_api_key.as_deref(),
-    )
-    .await;
+    // Language gate: reject an OpenLibrary/Google summary that is not in the target
+    // language before it can fill the gap (Inventaire carries no summary here).
+    let mut ol = openlibrary.map(gap_from_book);
+    let mut gb = google.map(gap_from_book);
+    enforce_summary_language(&mut ol, target_lang.as_deref());
+    enforce_summary_language(&mut gb, target_lang.as_deref());
 
-    Ok(Some(filled))
-}
-
-/// Which source produced the primary record, so the gap-fill round can skip it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Source {
-    Bnf,
-    Sudoc,
-    BnfSru,
-    Inventaire,
-    OpenLibrary,
-    Google,
+    // Merge precedence: OpenLibrary → Google → Inventaire. OpenLibrary and Google
+    // are the only prose-summary sources; Inventaire contributes year / page count
+    // / cover only. Since fill is None-only (first value for a field wins) the order
+    // matters solely for fields more than one source provides.
+    for gap in [ol, gb, inventaire.map(gap_from_inventaire)]
+        .into_iter()
+        .flatten()
+    {
+        fill_empty_fields(&mut primary, gap);
+    }
+    Some(primary)
 }
 
 /// The subset of metadata fields the gap-fill round can recover from a secondary
@@ -292,97 +460,6 @@ fn fill_empty_fields(primary: &mut BookMetadata, gap: GapFields) {
     }
 }
 
-/// Recover the light-metadata fields the primary left empty from the fast
-/// secondary sources (Inventaire / OpenLibrary / Google), in a single bounded
-/// parallel round. None-only fill, so the primary's values are never overwritten.
-///
-/// SUDOC is deliberately excluded from this round: it is a slow two-call lookup
-/// that would dominate the parallel round's latency, and for the French ISBNs it
-/// serves it is already queried as a primary candidate (where its `330` abstract
-/// and `215` page count are kept, see `metadata_from_sudoc`). Covers are already
-/// maximised on the primary by `enrich_cover`, so the only practical gains here
-/// are summary / page count / year.
-///
-/// `target_lang` gates recovered summaries: an OpenLibrary/Google summary is only
-/// accepted when its detected language matches the target (ADR-040). It does NOT
-/// touch the primary's own summary, which stays authoritative.
-// The arguments are the same flat provider toggles every sibling `try_*` helper in
-// this module already threads through; bundling them into a struct here alone would
-// diverge from that established shape for no real readability gain.
-#[allow(clippy::too_many_arguments)]
-async fn gap_fill_metadata(
-    mut primary: BookMetadata,
-    source: Source,
-    isbn: &str,
-    target_lang: Option<&str>,
-    enable_openlibrary: bool,
-    enable_google: bool,
-    enable_inventaire: bool,
-    google_api_key: Option<&str>,
-) -> BookMetadata {
-    // Short-circuit (zero network) when the primary already carries every field.
-    if primary.summary.is_some()
-        && primary.publisher.is_some()
-        && primary.page_count.is_some()
-        && primary.publication_year.is_some()
-        && primary.cover_url.is_some()
-    {
-        return primary;
-    }
-
-    let query_inventaire = enable_inventaire && source != Source::Inventaire;
-    let query_openlibrary = enable_openlibrary && source != Source::OpenLibrary;
-    let query_google = enable_google && source != Source::Google;
-
-    let inv_fut = async {
-        if query_inventaire {
-            crate::inventaire_client::fetch_inventaire_metadata(isbn)
-                .await
-                .ok()
-                .map(gap_from_inventaire)
-        } else {
-            None
-        }
-    };
-    let ol_fut = async {
-        if query_openlibrary {
-            crate::openlibrary::fetch_book_metadata(isbn)
-                .await
-                .ok()
-                .map(gap_from_book)
-        } else {
-            None
-        }
-    };
-    let gb_fut = async {
-        if query_google {
-            crate::google_books::fetch_book_metadata(isbn, google_api_key)
-                .await
-                .ok()
-                .map(gap_from_book)
-        } else {
-            None
-        }
-    };
-
-    let (inv, mut ol, mut gb) = tokio::join!(inv_fut, ol_fut, gb_fut);
-
-    // Language gate: reject an OpenLibrary/Google summary that is not in the target
-    // language before it can fill the gap (Inventaire carries no summary here).
-    enforce_summary_language(&mut ol, target_lang);
-    enforce_summary_language(&mut gb, target_lang);
-
-    // Merge precedence: OpenLibrary → Google → Inventaire. OpenLibrary and Google
-    // are the only prose-summary sources; Inventaire contributes year / page count
-    // / cover only. Since fill is None-only (first value for a field wins) the order
-    // matters solely for fields more than one source provides — here the primary
-    // usually already set year / page count / cover, so fill touches only leftovers.
-    for gap in [ol, gb, inv].into_iter().flatten() {
-        fill_empty_fields(&mut primary, gap);
-    }
-    primary
-}
-
 // ─── Internal helpers ───────────────────────────────────────────────
 
 fn make_authors_from_name(name: Option<String>) -> Vec<crate::inventaire_client::AuthorMetadata> {
@@ -398,58 +475,6 @@ fn make_authors_from_name(name: Option<String>) -> Vec<crate::inventaire_client:
     .unwrap_or_default()
 }
 
-async fn enrich_cover(
-    isbn: &str,
-    cover_url: Option<String>,
-    enable_openlibrary: bool,
-    enable_google: bool,
-    enable_inventaire: bool,
-    google_api_key: Option<&str>,
-) -> Option<String> {
-    if cover_url.is_some() {
-        return cover_url;
-    }
-
-    // Try cover sources in parallel to maximize chances of finding one. Each
-    // source is queried with the scanned ISBN and, on a miss, the alternate
-    // ISBN-10/13 form (sources index covers under one specific form).
-    let inv_fut = async {
-        if enable_inventaire {
-            cover_with_isbn_fallback(isbn, |i| async move {
-                crate::inventaire_client::fetch_cover_url(&i).await
-            })
-            .await
-        } else {
-            None
-        }
-    };
-    let ol_fut = async {
-        if enable_openlibrary {
-            cover_with_isbn_fallback(isbn, |i| async move {
-                crate::openlibrary::fetch_cover_url(&i).await
-            })
-            .await
-        } else {
-            None
-        }
-    };
-    let gb_fut = async {
-        if enable_google {
-            let key = google_api_key.map(|k| k.to_string());
-            cover_with_isbn_fallback(isbn, move |i| {
-                let key = key.clone();
-                async move { crate::google_books::fetch_cover_url(&i, key.as_deref()).await }
-            })
-            .await
-        } else {
-            None
-        }
-    };
-
-    let (inv_result, ol_result, gb_result) = tokio::join!(inv_fut, ol_fut, gb_fut);
-    inv_result.or(ol_result).or(gb_result)
-}
-
 /// Run a cover sub-lookup with the scanned ISBN, then (on a miss) retry with the
 /// alternate ISBN-10/13 form. Returns the first form that yields a cover.
 async fn cover_with_isbn_fallback<F, Fut>(isbn: &str, fetch: F) -> Option<String>
@@ -463,70 +488,6 @@ where
     match crate::utils::isbn::alternate_isbn(isbn) {
         Some(alt) => fetch(alt).await,
         None => None,
-    }
-}
-
-async fn try_bnf_sparql(
-    clean_isbn: &str,
-    isbn: &str,
-    enable_openlibrary: bool,
-    enable_google: bool,
-    enable_inventaire: bool,
-    google_api_key: Option<&str>,
-) -> Option<BookMetadata> {
-    tracing::debug!("Trying BNF SPARQL for ISBN {}", isbn);
-    match crate::modules::integrations::bnf::lookup_bnf_isbn(clean_isbn).await {
-        Ok(Some(mut bnf_book)) => {
-            tracing::info!("BNF found book for ISBN {}: {}", isbn, bnf_book.title);
-            let cover_url = enrich_cover(
-                isbn,
-                bnf_book.cover_url.take(),
-                enable_openlibrary,
-                enable_google,
-                enable_inventaire,
-                google_api_key,
-            )
-            .await;
-            Some(metadata_from_bnf_book(bnf_book, cover_url))
-        }
-        Ok(None) => {
-            tracing::debug!("BNF returned no result for ISBN {}", isbn);
-            None
-        }
-        Err(e) => {
-            tracing::warn!("BNF lookup failed for {}: {}", isbn, e);
-            None
-        }
-    }
-}
-
-async fn try_sudoc(
-    clean_isbn: &str,
-    isbn: &str,
-    enable_openlibrary: bool,
-    enable_google: bool,
-    enable_inventaire: bool,
-    google_api_key: Option<&str>,
-) -> Option<BookMetadata> {
-    tracing::debug!("Trying SUDOC for French ISBN {}", isbn);
-    match crate::modules::integrations::sudoc::fetch_by_isbn(clean_isbn).await {
-        Ok(sudoc_book) => {
-            tracing::info!("SUDOC found book for ISBN {}: {}", isbn, sudoc_book.title);
-            let cover_url = enrich_cover(
-                isbn,
-                None,
-                enable_openlibrary,
-                enable_google,
-                enable_inventaire,
-                google_api_key,
-            )
-            .await;
-            Some(metadata_from_sudoc(sudoc_book, cover_url))
-        }
-        Err(e) => {
-            tracing::debug!("SUDOC lookup failed for {}: {}", isbn, e);
-            None
-        }
     }
 }
 
@@ -550,43 +511,6 @@ fn metadata_from_sudoc(
     }
 }
 
-async fn try_bnf_sru(
-    clean_isbn: &str,
-    isbn: &str,
-    enable_openlibrary: bool,
-    enable_google: bool,
-    enable_inventaire: bool,
-    google_api_key: Option<&str>,
-) -> Option<BookMetadata> {
-    tracing::debug!("Trying BNF SRU for French ISBN {}", isbn);
-    match crate::modules::integrations::bnf::lookup_bnf_sru(clean_isbn).await {
-        Ok(Some(bnf_book)) => {
-            tracing::info!("BNF SRU found book for ISBN {}: {}", isbn, bnf_book.title);
-            // BNF SRU cover URLs (catalogue.bnf.fr/couverture?...) are speculative:
-            // they are generated from the ARK ID but often return a placeholder,
-            // not a real cover. Pass None so enrich_cover() can try Inventaire/OpenLibrary/Google.
-            let cover_url = enrich_cover(
-                isbn,
-                None,
-                enable_openlibrary,
-                enable_google,
-                enable_inventaire,
-                google_api_key,
-            )
-            .await;
-            Some(metadata_from_bnf_book(bnf_book, cover_url))
-        }
-        Ok(None) => {
-            tracing::debug!("BNF SRU returned no result for ISBN {}", isbn);
-            None
-        }
-        Err(e) => {
-            tracing::debug!("BNF SRU lookup failed for {}: {}", isbn, e);
-            None
-        }
-    }
-}
-
 /// Map a BnF record (SPARQL or SRU) onto the lookup result. Shared by both
 /// paths so a field cannot be carried by one and dropped by the other, which
 /// is how the page count went missing on both for a while.
@@ -602,38 +526,6 @@ fn metadata_from_bnf_book(
         cover_url,
         summary: bnf_book.description,
         page_count: bnf_book.page_count,
-    }
-}
-
-async fn try_inventaire(
-    isbn: &str,
-    enable_openlibrary: bool,
-    enable_google: bool,
-    google_api_key: Option<&str>,
-) -> Option<BookMetadata> {
-    tracing::debug!("Trying Inventaire for ISBN {}", isbn);
-    match crate::inventaire_client::fetch_inventaire_metadata(isbn).await {
-        Ok(mut inv_metadata) => {
-            tracing::info!(
-                "Inventaire found book for ISBN {}: {}",
-                isbn,
-                inv_metadata.title
-            );
-            let cover_url = enrich_cover(
-                isbn,
-                inv_metadata.cover_url.take(),
-                enable_openlibrary,
-                enable_google,
-                false, // Inventaire is the source, no need to re-query its cover
-                google_api_key,
-            )
-            .await;
-            Some(metadata_from_inventaire(inv_metadata, cover_url))
-        }
-        Err(e) => {
-            tracing::debug!("Inventaire lookup failed for {}: {}", isbn, e);
-            None
-        }
     }
 }
 
@@ -660,36 +552,119 @@ fn metadata_from_inventaire(
     }
 }
 
-async fn try_openlibrary(
-    isbn: &str,
-    enable_google: bool,
-    google_api_key: Option<&str>,
-) -> Option<BookMetadata> {
-    tracing::debug!("Trying OpenLibrary for ISBN {}", isbn);
-    match crate::openlibrary::fetch_book_metadata(isbn).await {
-        Ok(metadata) => {
-            tracing::info!(
-                "OpenLibrary found book for ISBN {}: {}",
-                isbn,
-                metadata.title
-            );
-            let cover_url = enrich_cover(
-                isbn,
-                metadata.cover_url,
-                false,
-                enable_google,
-                false, // Inventaire was already tried as metadata source
-                google_api_key,
-            )
-            .await;
-            Some(BookMetadata {
-                cover_url,
-                ..metadata
-            })
+/// The sources over the network.
+struct LiveSources {
+    google_api_key: Option<String>,
+}
+
+impl LookupSources for LiveSources {
+    async fn bnf_sparql(&self, clean_isbn: &str) -> Option<BookMetadata> {
+        tracing::debug!("Trying BNF SPARQL for ISBN {}", clean_isbn);
+        match crate::modules::integrations::bnf::lookup_bnf_isbn(clean_isbn).await {
+            Ok(Some(mut bnf_book)) => {
+                tracing::info!("BNF found book for ISBN {}: {}", clean_isbn, bnf_book.title);
+                let cover_url = bnf_book.cover_url.take();
+                Some(metadata_from_bnf_book(bnf_book, cover_url))
+            }
+            Ok(None) => {
+                tracing::debug!("BNF returned no result for ISBN {}", clean_isbn);
+                None
+            }
+            Err(e) => {
+                tracing::warn!("BNF lookup failed for {}: {}", clean_isbn, e);
+                None
+            }
         }
-        Err(e) => {
-            tracing::debug!("OpenLibrary lookup failed for {}: {}", isbn, e);
-            None
+    }
+
+    async fn sudoc(&self, clean_isbn: &str) -> Option<BookMetadata> {
+        tracing::debug!("Trying SUDOC for French ISBN {}", clean_isbn);
+        match crate::modules::integrations::sudoc::fetch_by_isbn(clean_isbn).await {
+            Ok(sudoc_book) => {
+                tracing::info!(
+                    "SUDOC found book for ISBN {}: {}",
+                    clean_isbn,
+                    sudoc_book.title
+                );
+                Some(metadata_from_sudoc(sudoc_book, None))
+            }
+            Err(e) => {
+                tracing::debug!("SUDOC lookup failed for {}: {}", clean_isbn, e);
+                None
+            }
+        }
+    }
+
+    async fn bnf_sru(&self, clean_isbn: &str) -> Option<BookMetadata> {
+        tracing::debug!("Trying BNF SRU for French ISBN {}", clean_isbn);
+        match crate::modules::integrations::bnf::lookup_bnf_sru(clean_isbn).await {
+            Ok(Some(bnf_book)) => {
+                tracing::info!(
+                    "BNF SRU found book for ISBN {}: {}",
+                    clean_isbn,
+                    bnf_book.title
+                );
+                // BNF SRU cover URLs (catalogue.bnf.fr/couverture?...) are speculative:
+                // they are generated from the ARK ID but often return a placeholder,
+                // not a real cover. Dropped so the other sources' covers are used.
+                Some(metadata_from_bnf_book(bnf_book, None))
+            }
+            Ok(None) => {
+                tracing::debug!("BNF SRU returned no result for ISBN {}", clean_isbn);
+                None
+            }
+            Err(e) => {
+                tracing::debug!("BNF SRU lookup failed for {}: {}", clean_isbn, e);
+                None
+            }
+        }
+    }
+
+    async fn inventaire(&self, isbn: &str) -> Option<crate::inventaire_client::InventaireMetadata> {
+        tracing::debug!("Trying Inventaire for ISBN {}", isbn);
+        match crate::inventaire_client::fetch_inventaire_metadata(isbn).await {
+            Ok(m) => {
+                tracing::info!("Inventaire found book for ISBN {}: {}", isbn, m.title);
+                Some(m)
+            }
+            Err(e) => {
+                tracing::debug!("Inventaire lookup failed for {}: {}", isbn, e);
+                None
+            }
+        }
+    }
+
+    async fn openlibrary(&self, isbn: &str) -> Option<BookMetadata> {
+        tracing::debug!("Trying OpenLibrary for ISBN {}", isbn);
+        match crate::openlibrary::fetch_book_metadata(isbn).await {
+            Ok(m) => {
+                tracing::info!("OpenLibrary found book for ISBN {}: {}", isbn, m.title);
+                Some(m)
+            }
+            Err(e) => {
+                tracing::debug!("OpenLibrary lookup failed for {}: {}", isbn, e);
+                None
+            }
+        }
+    }
+
+    async fn google(&self, isbn: &str) -> Option<BookMetadata> {
+        match crate::google_books::fetch_book_metadata(isbn, self.google_api_key.as_deref()).await {
+            Ok(m) => Some(m),
+            Err(e) => {
+                tracing::debug!("Google Books lookup failed for {}: {}", isbn, e);
+                None
+            }
+        }
+    }
+
+    async fn cover(&self, source: CoverSource, isbn: &str) -> Option<String> {
+        match source {
+            CoverSource::Inventaire => crate::inventaire_client::fetch_cover_url(isbn).await,
+            CoverSource::OpenLibrary => crate::openlibrary::fetch_cover_url(isbn).await,
+            CoverSource::Google => {
+                crate::google_books::fetch_cover_url(isbn, self.google_api_key.as_deref()).await
+            }
         }
     }
 }
@@ -1045,5 +1020,389 @@ mod tests {
         assert_eq!(gap.publication_year.as_deref(), Some("1942"));
         assert_eq!(gap.page_count, Some(159));
         assert_eq!(gap.cover_url.as_deref(), Some("http://cover"));
+    }
+
+    // ── Orchestration: every source at once, the historical priority kept ──
+
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    const FRENCH_ISBN: &str = "9782070361335";
+    const ENGLISH_ISBN: &str = "9780140449136";
+
+    fn record(title: &str) -> BookMetadata {
+        BookMetadata {
+            title: title.to_string(),
+            authors: vec![],
+            publisher: None,
+            publication_year: None,
+            cover_url: None,
+            summary: None,
+            page_count: None,
+        }
+    }
+
+    fn inventaire_titled(title: &str) -> crate::inventaire_client::InventaireMetadata {
+        crate::inventaire_client::InventaireMetadata {
+            title: title.to_string(),
+            cover_url: None,
+            ..inventaire_record()
+        }
+    }
+
+    /// Sources that answer after `delay`, with a title per source that has the
+    /// book, and keep the list of what was asked.
+    #[derive(Default)]
+    struct FakeSources {
+        delay: Duration,
+        bnf: Option<&'static str>,
+        sudoc: Option<&'static str>,
+        bnf_sru: Option<&'static str>,
+        inventaire: Option<&'static str>,
+        openlibrary: Option<&'static str>,
+        google: Option<&'static str>,
+        /// OpenLibrary's own delay, when it differs from the others'.
+        openlibrary_delay: Option<Duration>,
+        calls: Mutex<Vec<String>>,
+    }
+
+    impl FakeSources {
+        async fn answer(&self, call: &str, title: Option<&str>) -> Option<BookMetadata> {
+            self.answer_after(self.delay, call, title).await
+        }
+
+        async fn answer_after(
+            &self,
+            delay: Duration,
+            call: &str,
+            title: Option<&str>,
+        ) -> Option<BookMetadata> {
+            self.calls.lock().unwrap().push(call.to_string());
+            tokio::time::sleep(delay).await;
+            title.map(record)
+        }
+
+        fn asked(&self, call: &str) -> bool {
+            self.calls.lock().unwrap().iter().any(|c| c == call)
+        }
+    }
+
+    impl LookupSources for FakeSources {
+        async fn bnf_sparql(&self, _: &str) -> Option<BookMetadata> {
+            self.answer("bnf", self.bnf).await
+        }
+        async fn sudoc(&self, _: &str) -> Option<BookMetadata> {
+            self.answer("sudoc", self.sudoc).await
+        }
+        async fn bnf_sru(&self, _: &str) -> Option<BookMetadata> {
+            self.answer("bnf_sru", self.bnf_sru).await
+        }
+        async fn inventaire(
+            &self,
+            _: &str,
+        ) -> Option<crate::inventaire_client::InventaireMetadata> {
+            self.answer("inventaire", self.inventaire)
+                .await
+                .map(|m| inventaire_titled(&m.title))
+        }
+        async fn openlibrary(&self, _: &str) -> Option<BookMetadata> {
+            let delay = self.openlibrary_delay.unwrap_or(self.delay);
+            self.answer_after(delay, "openlibrary", self.openlibrary)
+                .await
+        }
+        async fn google(&self, _: &str) -> Option<BookMetadata> {
+            self.answer("google", self.google).await
+        }
+        async fn cover(&self, source: CoverSource, isbn: &str) -> Option<String> {
+            self.answer(&format!("cover {source:?} {isbn}"), None).await;
+            None
+        }
+    }
+
+    fn every_source() -> Plan {
+        Plan {
+            french_catalogs: true,
+            bnf_for_french_reader: false,
+            inventaire: true,
+            openlibrary: true,
+            google: true,
+            openlibrary_budget: Some(OPENLIBRARY_BUDGET),
+        }
+    }
+
+    /// A French book that BnF misses and SUDOC has: the catalog chain takes two
+    /// answers, the covers two (each retried under the other ISBN form), the
+    /// records one. Asked one after the other, the sources took 2 + 2 + 1 (and
+    /// gap-fill) answers; asked together, the lookup takes the longest branch.
+    #[tokio::test(start_paused = true)]
+    async fn the_lookup_waits_for_its_slowest_source_not_their_sum() {
+        let sources = FakeSources {
+            delay: Duration::from_secs(1),
+            sudoc: Some("Sudoc"),
+            inventaire: Some("Inventaire"),
+            openlibrary: Some("OpenLibrary"),
+            ..Default::default()
+        };
+        let start = tokio::time::Instant::now();
+        let answers = gather_answers(&sources, &every_source(), FRENCH_ISBN, FRENCH_ISBN).await;
+        assert_eq!(start.elapsed(), Duration::from_secs(2));
+        assert_eq!(answers.catalog.map(|m| m.title).as_deref(), Some("Sudoc"));
+        assert!(answers.inventaire.is_some());
+        assert!(answers.openlibrary.is_some());
+    }
+
+    /// A slow OpenLibrary record is not waited for past its budget once a
+    /// French catalog or Inventaire has the book: on 60 books of a real library
+    /// (2026-11-29) it added no book, no summary and no page count, and cost
+    /// 2.2 s per lookup on average (0.4 s without it).
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_openlibrary_is_not_waited_for_when_another_source_has_the_book() {
+        let sources = FakeSources {
+            delay: Duration::from_millis(500),
+            openlibrary_delay: Some(Duration::from_secs(5)),
+            sudoc: Some("Sudoc"),
+            openlibrary: Some("OpenLibrary"),
+            ..Default::default()
+        };
+        let start = tokio::time::Instant::now();
+        let answers = gather_answers(&sources, &every_source(), FRENCH_ISBN, FRENCH_ISBN).await;
+        assert_eq!(start.elapsed(), OPENLIBRARY_BUDGET);
+        assert_eq!(answers.catalog.map(|m| m.title).as_deref(), Some("Sudoc"));
+        assert!(answers.openlibrary.is_none());
+    }
+
+    /// The bulk gap-fill runs in the background, where nobody waits for the
+    /// answer and the fields OpenLibrary adds are the point: no budget there.
+    #[tokio::test(start_paused = true)]
+    async fn without_a_budget_a_slow_openlibrary_is_waited_for() {
+        let sources = FakeSources {
+            delay: Duration::from_millis(500),
+            openlibrary_delay: Some(Duration::from_secs(5)),
+            sudoc: Some("Sudoc"),
+            openlibrary: Some("OpenLibrary"),
+            ..Default::default()
+        };
+        let plan = Plan {
+            openlibrary_budget: None,
+            ..every_source()
+        };
+        let start = tokio::time::Instant::now();
+        let answers = gather_answers(&sources, &plan, FRENCH_ISBN, FRENCH_ISBN).await;
+        assert_eq!(start.elapsed(), Duration::from_secs(5));
+        assert!(answers.openlibrary.is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_openlibrary_answer_within_its_budget_is_kept() {
+        let sources = FakeSources {
+            delay: Duration::from_millis(500),
+            openlibrary_delay: Some(Duration::from_millis(1200)),
+            inventaire: Some("Inventaire"),
+            openlibrary: Some("OpenLibrary"),
+            ..Default::default()
+        };
+        let start = tokio::time::Instant::now();
+        let answers = gather_answers(&sources, &every_source(), FRENCH_ISBN, FRENCH_ISBN).await;
+        assert_eq!(start.elapsed(), Duration::from_millis(1500));
+        assert!(answers.openlibrary.is_some());
+    }
+
+    /// When neither the French catalogs nor Inventaire have the book,
+    /// OpenLibrary may be the only source that does: it is waited for.
+    #[tokio::test(start_paused = true)]
+    async fn openlibrary_is_waited_for_when_no_other_source_has_the_book() {
+        let sources = FakeSources {
+            delay: Duration::from_millis(500),
+            openlibrary_delay: Some(Duration::from_secs(5)),
+            openlibrary: Some("OpenLibrary"),
+            ..Default::default()
+        };
+        let start = tokio::time::Instant::now();
+        let answers = gather_answers(&sources, &every_source(), FRENCH_ISBN, FRENCH_ISBN).await;
+        assert_eq!(start.elapsed(), Duration::from_secs(5));
+        assert_eq!(
+            answers.openlibrary.map(|m| m.title).as_deref(),
+            Some("OpenLibrary")
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_french_catalog_that_has_the_book_spares_the_next_ones() {
+        let sources = FakeSources {
+            bnf: Some("BnF"),
+            ..Default::default()
+        };
+        gather_answers(&sources, &every_source(), FRENCH_ISBN, FRENCH_ISBN).await;
+        assert!(sources.asked("bnf"));
+        assert!(!sources.asked("sudoc"));
+        assert!(!sources.asked("bnf_sru"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_disabled_source_is_never_asked() {
+        let sources = FakeSources::default();
+        let plan = Plan {
+            french_catalogs: false,
+            bnf_for_french_reader: false,
+            inventaire: false,
+            openlibrary: true,
+            google: false,
+            openlibrary_budget: Some(OPENLIBRARY_BUDGET),
+        };
+        gather_answers(&sources, &plan, FRENCH_ISBN, FRENCH_ISBN).await;
+        let calls = sources.calls.lock().unwrap().clone();
+        assert!(!calls.is_empty());
+        assert!(
+            calls
+                .iter()
+                .all(|c| c == "openlibrary" || c.starts_with("cover OpenLibrary")),
+            "{calls:?}"
+        );
+    }
+
+    fn french_reader_plan() -> Plan {
+        Plan {
+            french_catalogs: false,
+            bnf_for_french_reader: true,
+            ..every_source()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bnf_is_not_asked_about_a_foreign_isbn_another_source_has() {
+        let sources = FakeSources {
+            bnf: Some("BnF"),
+            openlibrary: Some("OpenLibrary"),
+            ..Default::default()
+        };
+        let answers =
+            gather_answers(&sources, &french_reader_plan(), ENGLISH_ISBN, ENGLISH_ISBN).await;
+        assert!(!sources.asked("bnf"));
+        assert!(answers.catalog.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bnf_answers_a_french_reader_before_google_when_the_others_miss() {
+        let sources = FakeSources {
+            bnf: Some("BnF"),
+            google: Some("Google"),
+            ..Default::default()
+        };
+        let answers =
+            gather_answers(&sources, &french_reader_plan(), ENGLISH_ISBN, ENGLISH_ISBN).await;
+        let langs = vec!["fr".to_string()];
+        let book = assemble(answers, ENGLISH_ISBN, &langs).unwrap();
+        assert_eq!(book.title, "BnF");
+    }
+
+    fn answers(
+        catalog: Option<&str>,
+        inventaire: Option<&str>,
+        openlibrary: Option<&str>,
+        google: Option<&str>,
+    ) -> Answers {
+        Answers {
+            catalog: catalog.map(record),
+            inventaire: inventaire.map(inventaire_titled),
+            openlibrary: openlibrary.map(record),
+            google: google.map(record),
+            covers: Covers::default(),
+        }
+    }
+
+    fn primary_title(a: Answers) -> Option<String> {
+        assemble(a, FRENCH_ISBN, &[]).map(|m| m.title)
+    }
+
+    #[test]
+    fn the_primary_follows_the_historical_priority_not_the_fastest_answer() {
+        let all = || answers(Some("Catalog"), Some("Inv"), Some("OL"), Some("Google"));
+        assert_eq!(primary_title(all()).as_deref(), Some("Catalog"));
+        assert_eq!(
+            primary_title(answers(None, Some("Inv"), Some("OL"), Some("Google"))).as_deref(),
+            Some("Inv")
+        );
+        assert_eq!(
+            primary_title(answers(None, None, Some("OL"), Some("Google"))).as_deref(),
+            Some("OL")
+        );
+        assert_eq!(
+            primary_title(answers(None, None, None, Some("Google"))).as_deref(),
+            Some("Google")
+        );
+        assert_eq!(primary_title(answers(None, None, None, None)), None);
+    }
+
+    fn covers(inv: Option<&str>, ol: Option<&str>, gb: Option<&str>) -> Covers {
+        Covers {
+            inventaire: inv.map(str::to_string),
+            openlibrary: ol.map(str::to_string),
+            google: gb.map(str::to_string),
+        }
+    }
+
+    fn cover_of(a: Answers) -> Option<String> {
+        assemble(a, FRENCH_ISBN, &[]).and_then(|m| m.cover_url)
+    }
+
+    #[test]
+    fn a_catalog_record_takes_inventaire_then_openlibrary_then_google_covers() {
+        let with = |c: Covers| Answers {
+            covers: c,
+            ..answers(Some("Catalog"), None, None, None)
+        };
+        let all = covers(Some("inv"), Some("ol"), Some("gb"));
+        assert_eq!(cover_of(with(all)).as_deref(), Some("inv"));
+        let no_inv = covers(None, Some("ol"), Some("gb"));
+        assert_eq!(cover_of(with(no_inv)).as_deref(), Some("ol"));
+        let only_gb = covers(None, None, Some("gb"));
+        assert_eq!(cover_of(with(only_gb)).as_deref(), Some("gb"));
+
+        // The cover a BnF SPARQL record carries comes first.
+        let mut own = answers(Some("Catalog"), None, None, None);
+        own.catalog.as_mut().unwrap().cover_url = Some("bnf".to_string());
+        own.covers = covers(Some("inv"), None, None);
+        assert_eq!(cover_of(own).as_deref(), Some("bnf"));
+    }
+
+    #[test]
+    fn an_openlibrary_primary_does_not_take_the_inventaire_cover() {
+        let a = Answers {
+            covers: covers(Some("inv"), None, Some("gb")),
+            ..answers(None, None, Some("OL"), None)
+        };
+        assert_eq!(cover_of(a).as_deref(), Some("gb"));
+    }
+
+    #[test]
+    fn an_inventaire_primary_keeps_its_own_cover_first() {
+        let mut a = Answers {
+            covers: covers(Some("inv-lookup"), Some("ol"), None),
+            ..answers(None, Some("Inv"), None, None)
+        };
+        a.inventaire.as_mut().unwrap().cover_url = Some("inv-record".to_string());
+        assert_eq!(cover_of(a).as_deref(), Some("inv-record"));
+    }
+
+    #[test]
+    fn the_other_records_fill_the_primary_gaps_in_the_historical_order() {
+        let mut a = answers(Some("Catalog"), Some("Inv"), Some("OL"), Some("Google"));
+        a.openlibrary.as_mut().unwrap().page_count = Some(100);
+        a.google.as_mut().unwrap().page_count = Some(200);
+        a.google.as_mut().unwrap().publisher = Some("Google Publisher".to_string());
+        let book = assemble(a, FRENCH_ISBN, &[]).unwrap();
+        assert_eq!(book.title, "Catalog");
+        assert_eq!(book.page_count, Some(100));
+        assert_eq!(book.publisher.as_deref(), Some("Google Publisher"));
+        // Inventaire comes last and only fills what is still empty.
+        assert_eq!(book.publication_year.as_deref(), Some("1942"));
+    }
+
+    #[test]
+    fn a_gap_filling_summary_in_the_wrong_language_is_dropped() {
+        let mut a = answers(Some("Catalog"), None, Some("OL"), None);
+        a.openlibrary.as_mut().unwrap().summary = Some(EN_SUMMARY.to_string());
+        let book = assemble(a, FRENCH_ISBN, &["fr".to_string()]).unwrap();
+        assert_eq!(book.summary, None);
     }
 }

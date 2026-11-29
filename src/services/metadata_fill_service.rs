@@ -1,7 +1,7 @@
 //! Bulk metadata gap-fill orchestration (ADR-041) — "Compléter ma bibliothèque".
 //!
 //! A single background run iterates owned, incomplete books that have an ISBN,
-//! calls the existing [`lookup_service::lookup_metadata_by_isbn`] per book, and
+//! calls [`lookup_service::lookup_metadata_by_isbn_unhurried`] per book, and
 //! applies the result `None`-only via [`MetadataFillRepository::apply_fill`],
 //! recording every written field in the undo journal.
 //!
@@ -451,7 +451,7 @@ async fn run_fill_loop(
 
             tokio::time::sleep(Duration::from_millis(compute_delay_ms(consecutive_fail))).await;
 
-            match crate::services::lookup_service::lookup_metadata_by_isbn(
+            match crate::services::lookup_service::lookup_metadata_by_isbn_unhurried(
                 &db,
                 &isbn,
                 languages.as_deref(),

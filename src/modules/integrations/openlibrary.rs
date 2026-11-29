@@ -79,11 +79,22 @@ struct OpenLibraryCover {
 /// answer" and "OpenLibrary does not know this ISBN" (`"Book not found"`), the
 /// contract every caller in the lookup chain already relies on.
 pub async fn fetch_book_metadata(isbn: &str) -> Result<BookMetadata, String> {
-    let Some(book) = fetch_book_record_at(OPENLIBRARY_BASE_URL, isbn).await? else {
-        return Err("Book not found".to_string());
+    fetch_book_metadata_at(OPENLIBRARY_BASE_URL, isbn).await
+}
+
+/// The record and the summary are asked at the same time: the summary is read
+/// from the edition and its work, not from the record, and on a slow day each
+/// OpenLibrary request takes seconds (3 to 8 s measured on 2026-11-29). When
+/// the record says the ISBN is unknown, or fails, the summary still on its way
+/// is dropped rather than waited for.
+async fn fetch_book_metadata_at(base_url: &str, isbn: &str) -> Result<BookMetadata, String> {
+    let record = async {
+        fetch_book_record_at(base_url, isbn)
+            .await?
+            .ok_or_else(|| "Book not found".to_string())
     };
-    // Fetch description from edition/work API
-    let summary = fetch_description(isbn).await;
+    let summary = async { Ok(fetch_description_at(base_url, isbn).await) };
+    let (book, summary) = futures::future::try_join(record, summary).await?;
     Ok(metadata_from_book(&book, summary))
 }
 
@@ -221,14 +232,14 @@ fn metadata_from_book(book: &OpenLibraryBook, summary: Option<String>) -> BookMe
 
 /// Fetch description from Open Library edition and/or work API.
 /// Tries edition-level description first, then follows to the parent work.
-async fn fetch_description(isbn: &str) -> Option<String> {
+async fn fetch_description_at(base_url: &str, isbn: &str) -> Option<String> {
     let client = reqwest::Client::builder()
         .user_agent(API_USER_AGENT)
         .timeout(std::time::Duration::from_secs(5))
         .build()
         .ok()?;
 
-    let url = format!("https://openlibrary.org/isbn/{}.json", isbn);
+    let url = format!("{}/isbn/{}.json", base_url, urlencoding::encode(isbn));
     let edition: serde_json::Value = client.get(&url).send().await.ok()?.json().await.ok()?;
 
     // Try edition-level description first
@@ -242,8 +253,10 @@ async fn fetch_description(isbn: &str) -> Option<String> {
         .as_array()?
         .first()?
         .get("key")?
-        .as_str()?;
-    let work_url = format!("https://openlibrary.org{}.json", work_key);
+        .as_str()
+        // Appended to the host: anything else could point elsewhere.
+        .filter(|key| key.starts_with("/works/"))?;
+    let work_url = format!("{}{}.json", base_url, work_key);
     let work: serde_json::Value = client.get(&work_url).send().await.ok()?.json().await.ok()?;
     extract_ol_description(&work)
 }
@@ -369,14 +382,22 @@ async fn try_fetch_cover_url_at(covers_base: &str, isbn: &str) -> Result<Option<
     let cover_url = format!("{}/b/isbn/{}-L.jpg", covers_base, urlencoding::encode(isbn));
     let check_url = format!("{}?default=false", &cover_url);
 
+    // Redirects are not followed: an existing cover is answered with a
+    // redirect to an archive.org image server, slow to reach (1.5 to 2.1 s on
+    // 2026-11-29, past the timeout on a bad day, which then read as an
+    // outage). The redirect alone says the cover exists, and the URL kept is
+    // this one, not the archive.org one.
     let client = reqwest::Client::builder()
         .user_agent(API_USER_AGENT)
         .timeout(std::time::Duration::from_secs(3))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| format!("Failed to build client: {}", e))?;
 
     match client.head(&check_url).send().await {
-        Ok(resp) if resp.status().is_success() => Ok(Some(cover_url)),
+        Ok(resp) if resp.status().is_success() || resp.status().is_redirection() => {
+            Ok(Some(cover_url))
+        }
         // 404 is OpenLibrary telling us it has no cover for this ISBN.
         Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => Ok(None),
         Ok(resp) => Err(format!("HTTP {}", resp.status())),
@@ -402,6 +423,42 @@ mod tests {
         let result = try_fetch_cover_url_at(&server.uri(), "9782073087768").await;
 
         assert_eq!(result, Ok(None));
+    }
+
+    /// OpenLibrary answers an existing cover with a redirect to an archive.org
+    /// image server, which then took 1.5 to 2.1 s (2026-11-29) and is not
+    /// needed: the redirect alone says the cover exists, and the URL kept is
+    /// the covers.openlibrary.org one.
+    #[tokio::test]
+    async fn a_redirect_means_the_cover_exists_without_following_it() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("HEAD"))
+            .and(wiremock::matchers::path("/b/isbn/9782073087768-L.jpg"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(302)
+                    .insert_header("Location", format!("{}/archive/cover.jpg", server.uri())),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::path("/archive/cover.jpg"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(4)),
+            )
+            .mount(&server)
+            .await;
+
+        let start = std::time::Instant::now();
+        let result = try_fetch_cover_url_at(&server.uri(), "9782073087768").await;
+
+        assert_eq!(
+            result,
+            Ok(Some(format!("{}/b/isbn/9782073087768-L.jpg", server.uri())))
+        );
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "took {:?}",
+            start.elapsed()
+        );
     }
 
     #[tokio::test]
@@ -462,6 +519,140 @@ mod tests {
             metadata.cover_url.as_deref(),
             Some("https://covers.openlibrary.org/b/id/15252384-L.jpg")
         );
+    }
+
+    // ── record and summary: asked together ──────────────────────────────
+
+    /// A server whose Read API and edition endpoints each answer after `delay`.
+    async fn slow_server(
+        record: &str,
+        edition: serde_json::Value,
+        record_delay: std::time::Duration,
+        edition_delay: std::time::Duration,
+    ) -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path(
+            "/api/volumes/brief/isbn/9782752905536.json",
+        ))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_raw(record.to_string(), "application/json")
+                .set_delay(record_delay),
+        )
+        .mount(&server)
+        .await;
+        wiremock::Mock::given(wiremock::matchers::path("/isbn/9782752905536.json"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(edition)
+                    .set_delay(edition_delay),
+            )
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// OpenLibrary takes seconds per request on a slow day (3 to 8 s measured on
+    /// 2026-11-29): asked one after the other, the record and the summary added
+    /// up. The summary does not depend on the record, so both start together.
+    #[tokio::test]
+    async fn the_record_and_the_summary_are_asked_at_the_same_time() {
+        let second = std::time::Duration::from_secs(1);
+        let server = slow_server(
+            READ_API_MARTIN_EDEN,
+            json!({ "description": "Un marin devient écrivain." }),
+            second,
+            second,
+        )
+        .await;
+
+        let start = std::time::Instant::now();
+        let book = fetch_book_metadata_at(&server.uri(), "9782752905536")
+            .await
+            .expect("the ISBN is known");
+
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(1800),
+            "took {:?}",
+            start.elapsed()
+        );
+        assert_eq!(book.title, "Martin Eden");
+        assert_eq!(book.summary.as_deref(), Some("Un marin devient écrivain."));
+    }
+
+    /// When OpenLibrary does not know the ISBN, the summary still on its way is
+    /// not waited for.
+    #[tokio::test]
+    async fn an_unknown_isbn_does_not_wait_for_the_summary() {
+        let server = slow_server(
+            "[]",
+            json!({ "description": "Never read." }),
+            std::time::Duration::ZERO,
+            std::time::Duration::from_secs(4),
+        )
+        .await;
+
+        let start = std::time::Instant::now();
+        let result = fetch_book_metadata_at(&server.uri(), "9782752905536").await;
+
+        assert_eq!(result.err().as_deref(), Some("Book not found"));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "took {:?}",
+            start.elapsed()
+        );
+    }
+
+    /// The work key comes from OpenLibrary's answer and is appended to the host:
+    /// one outside `/works/` is not followed. (A key such as `@other.host/x`
+    /// would send the request to another host.)
+    #[tokio::test]
+    async fn a_work_key_outside_works_is_not_followed() {
+        let server = slow_server(
+            READ_API_MARTIN_EDEN,
+            json!({ "works": [{ "key": "/authors/OL1A" }] }),
+            std::time::Duration::ZERO,
+            std::time::Duration::ZERO,
+        )
+        .await;
+        wiremock::Mock::given(wiremock::matchers::path("/authors/OL1A.json"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(json!({ "description": "Not a work." })),
+            )
+            .mount(&server)
+            .await;
+
+        let book = fetch_book_metadata_at(&server.uri(), "9782752905536")
+            .await
+            .expect("the ISBN is known");
+
+        assert_eq!(book.summary, None);
+    }
+
+    /// The summary missing from the edition is read from its work, on the same
+    /// host as the edition.
+    #[tokio::test]
+    async fn the_summary_falls_back_to_the_work() {
+        let server = slow_server(
+            READ_API_MARTIN_EDEN,
+            json!({ "works": [{ "key": "/works/OL1W" }] }),
+            std::time::Duration::ZERO,
+            std::time::Duration::ZERO,
+        )
+        .await;
+        wiremock::Mock::given(wiremock::matchers::path("/works/OL1W.json"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                json!({ "description": { "type": "/type/text", "value": "Œuvre." } }),
+            ))
+            .mount(&server)
+            .await;
+
+        let book = fetch_book_metadata_at(&server.uri(), "9782752905536")
+            .await
+            .expect("the ISBN is known");
+
+        assert_eq!(book.summary.as_deref(), Some("Œuvre."));
     }
 
     /// OpenLibrary answers an unknown ISBN with a bare `[]` and HTTP 200: that
