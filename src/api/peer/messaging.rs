@@ -431,10 +431,10 @@ pub async fn try_send_e2ee_with_timeout(
 /// `peers.avatar_config` and `peers.name` when they differ from the cached
 /// value. Returns `true` when at least one field changed.
 ///
-/// Called from three trigger points:
-///   1. On first-seen of an accepted relay-only peer (no cached avatar).
-///   2. From Flutter after receiving a `profile_changed` WS nudge.
-///   3. Opportunistically during relay poll cycles (at most once per 24h).
+/// Called only from Flutter, after a `profile_changed` relay message
+/// (`try_peer_avatar_pull`). ADR-025 also planned a pull on first contact over
+/// the relay and a 24h refresh; neither exists, so otherwise the avatar arrives
+/// with a book sync (`book_sync_response.avatar_config`).
 pub(crate) async fn try_pull_avatar_via_relay(
     state: &crate::infrastructure::AppState,
     peer_id: i32,
