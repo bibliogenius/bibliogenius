@@ -265,10 +265,10 @@ pub async fn recent(state: &AppState, limit: u64) -> Result<Vec<RecentFilledBook
 /// summary-language coherence (ADR-040).
 ///
 /// `lot_limit` bounds how many books this invocation processes before pausing
-/// the run as `interrupted` (resumable via "Continuer"); `None` runs the whole
+/// the run as `interrupted` (resumable via "Resume"); `None` runs the whole
 /// backlog to completion. It is a per-invocation quota, not persisted: the run's
 /// `total` stays the full backlog and the cursor advances across lots, so
-/// successive "Continuer" calls walk the backlog instead of re-attempting the
+/// successive "Resume" calls walk the backlog instead of re-attempting the
 /// same books. This is the "small batches" nudge (no migration, ADR-041).
 ///
 /// `missing_field` scopes a *fresh* run to the owned books missing that one
@@ -489,7 +489,7 @@ async fn run_fill_loop(
             let _ = repo.update_run_progress(&run).await;
 
             // Pause once this lot's quota is met: mark the run resumable so the
-            // UI can offer "Continuer" the next lot from the advanced cursor.
+            // UI can offer "Resume" for the next lot from the advanced cursor.
             processed_this_lot += 1;
             if lot_limit.is_some_and(|n| processed_this_lot >= n) {
                 let _ = repo.set_run_status(&batch_id, "interrupted").await;
