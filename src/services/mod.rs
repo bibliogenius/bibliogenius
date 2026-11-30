@@ -26,6 +26,7 @@ pub mod delta_service;
 pub mod discovery_lookup_service;
 pub mod e2ee_transport;
 pub mod favorites_service;
+pub mod game_finish;
 pub mod gamification_service;
 pub mod household_import;
 pub mod household_service;

@@ -97,9 +97,11 @@ pub async fn memory_game_finish(
         errors,
         pairs_count,
     };
-    let score = crate::modules::memory_game::service::finish_game(&game_repo, result)
-        .await
-        .map_err(|e| e.to_string())?;
+    let score =
+        crate::services::game_finish::finish_memory_game(&game_repo, global_app_state(), result)
+            .await
+            .map_err(|e| e.to_string())?
+            .score;
 
     // Check achievements after game completion
     let new_achievements = {
@@ -436,9 +438,14 @@ pub async fn puzzle_finish(
         move_count,
         par_moves,
     };
-    let score = crate::modules::sliding_puzzle::service::finish_game(&puzzle_repo, result)
-        .await
-        .map_err(|e| e.to_string())?;
+    let score = crate::services::game_finish::finish_sliding_puzzle(
+        &puzzle_repo,
+        global_app_state(),
+        result,
+    )
+    .await
+    .map_err(|e| e.to_string())?
+    .score;
 
     // Check achievements after game completion
     let new_achievements = {
@@ -761,9 +768,11 @@ pub async fn hangman_finish(
         hints_used,
         won,
     };
-    let score = crate::modules::hangman::service::finish_game(&hangman_repo, result)
-        .await
-        .map_err(|e| e.to_string())?;
+    let score =
+        crate::services::game_finish::finish_hangman(&hangman_repo, global_app_state(), result)
+            .await
+            .map_err(|e| e.to_string())?
+            .score;
 
     // Check achievements after game completion
     let new_achievements = {

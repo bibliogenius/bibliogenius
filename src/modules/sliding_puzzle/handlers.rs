@@ -1,7 +1,8 @@
 //! Sliding Puzzle API handlers
 //!
 //! Handlers create their own repository from the DB connection.
-//! No dependency on AppState beyond database access.
+//! No dependency on AppState beyond database access, except the finish
+//! route: it hands the state to `services::game_finish` for the peer push.
 
 use axum::{Json, extract::State, http::StatusCode, response::IntoResponse};
 use serde::Deserialize;
@@ -68,21 +69,11 @@ pub async fn finish_game(
     State(state): State<AppState>,
     Json(result): Json<PuzzleResult>,
 ) -> impl IntoResponse {
-    let r = repo(&state);
-    let old_best = r.get_personal_best().await.unwrap_or(None);
-
-    match service::finish_game(&r, result).await {
-        Ok(score) => {
-            // ADR-023: push stats to peers if this is a new personal best
-            let is_new_best = old_best.is_none_or(|old| score.normalized_score > old);
-            if is_new_best {
-                let push_state = state.clone();
-                tokio::spawn(async move {
-                    crate::utils::leaderboard_relay::notify_peers_of_stats_push(&push_state).await;
-                });
-            }
-            (StatusCode::OK, Json(score)).into_response()
-        }
+    // ADR-023: a new personal best is pushed to the peers in the background.
+    match crate::services::game_finish::finish_sliding_puzzle(&repo(&state), Some(&state), result)
+        .await
+    {
+        Ok(finished) => (StatusCode::OK, Json(finished.score)).into_response(),
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(json!({"error": e.to_string()})),
