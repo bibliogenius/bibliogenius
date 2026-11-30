@@ -28,8 +28,8 @@ fn is_blank_isbn(isbn: &str) -> bool {
 /// querying any source when the ISBN is blank (see [`is_blank_isbn`]).
 ///
 /// For a lookup the screen waits for before showing the book (a scan, a book
-/// being added): a slow OpenLibrary record is not waited for past
-/// [`OPENLIBRARY_BUDGET`] once another source has the book. Lookups that
+/// being added): a slow OpenLibrary record is not waited for past its
+/// budget ([`OPENLIBRARY_BUDGET`]) once another source has the book. Lookups that
 /// load while the book is already shown use
 /// [`lookup_metadata_by_isbn_unhurried`].
 pub async fn lookup_metadata_by_isbn(
@@ -56,7 +56,7 @@ async fn lookup(
     db: &DatabaseConnection,
     isbn: &str,
     user_lang: Option<&str>,
-    openlibrary_budget: Option<std::time::Duration>,
+    openlibrary_budget: Option<OpenLibraryBudget>,
 ) -> Result<Option<BookMetadata>, String> {
     use crate::models::installation_profile::Entity as ProfileEntity;
     use sea_orm::EntityTrait;
@@ -129,7 +129,7 @@ struct Plan {
     google: bool,
     /// How long, from the start, the OpenLibrary record is waited for once a
     /// French catalog or Inventaire has the book; `None` waits for it.
-    openlibrary_budget: Option<std::time::Duration>,
+    openlibrary_budget: Option<OpenLibraryBudget>,
 }
 
 /// What each source answered for one ISBN.
@@ -174,9 +174,39 @@ trait LookupSources {
 }
 
 /// How long, from the start of a lookup someone waits for, the OpenLibrary
-/// record is waited for once a French catalog or Inventaire has the book. See
+/// record is waited for once another source has the book. See
 /// [`gather_answers`].
-const OPENLIBRARY_BUDGET: std::time::Duration = std::time::Duration::from_millis(1500);
+#[derive(Clone, Copy)]
+struct OpenLibraryBudget {
+    /// A French catalog has the book, whether or not Inventaire has it too.
+    /// About what BnF then SUDOC and the covers take anyway (0.45 s and
+    /// 0.55 s measured on 2026-11-29): the lookup ends with them, and
+    /// OpenLibrary is kept only when it has answered by then.
+    french_catalog: std::time::Duration,
+    /// Inventaire alone has the book. Inventaire carries no prose summary,
+    /// which leaves OpenLibrary as the default summary source: worth a
+    /// longer wait.
+    inventaire_only: std::time::Duration,
+}
+
+impl OpenLibraryBudget {
+    /// The budget for what the other sources answered; `None` when neither
+    /// has the book, where OpenLibrary may be the only source that does.
+    fn given(self, in_french_catalog: bool, in_inventaire: bool) -> Option<std::time::Duration> {
+        if in_french_catalog {
+            Some(self.french_catalog)
+        } else if in_inventaire {
+            Some(self.inventaire_only)
+        } else {
+            None
+        }
+    }
+}
+
+const OPENLIBRARY_BUDGET: OpenLibraryBudget = OpenLibraryBudget {
+    french_catalog: std::time::Duration::from_millis(500),
+    inventaire_only: std::time::Duration::from_millis(1500),
+};
 
 /// Ask every source at once, so a lookup waits for its slowest source rather
 /// than for the sum of them all.
@@ -196,6 +226,14 @@ const OPENLIBRARY_BUDGET: std::time::Duration = std::time::Duration::from_millis
 /// without it; its record takes 3 to 8 s on a slow day). When neither has the
 /// book, OpenLibrary may be the only source that does, and it is waited for.
 /// Its covers come from a separate, fast host and are always waited for.
+///
+/// The budget is shorter when a French catalog has the book, the case those
+/// 60 books measured: a French ISBN drops a summary detected in another
+/// language (see [`assemble`]), and OpenLibrary seldom has a French one. A
+/// summary missed this way can still be recovered by the bulk gap-fill, which
+/// waits for every source. The budget runs from the start of the lookup, not
+/// from the other sources' answer: a catalog that answers after it adds no
+/// wait.
 ///
 /// Requests: each record (Inventaire, OpenLibrary, Google) is now asked once,
 /// where a miss used to be asked again by the gap-fill round. The covers are
@@ -244,17 +282,19 @@ async fn gather_answers<S: LookupSources>(
         }
     };
 
-    let deadline = plan
-        .openlibrary_budget
-        .map(|budget| tokio::time::Instant::now() + budget);
+    let start = tokio::time::Instant::now();
     let records = async {
         let records = std::pin::pin!(async { tokio::join!(catalog, inventaire) });
         let openlibrary = std::pin::pin!(openlibrary);
         match futures::future::select(records, openlibrary).await {
             Either::Left(((catalog, inventaire), openlibrary)) => {
-                let found_elsewhere = catalog.is_some() || inventaire.is_some();
-                let openlibrary = if let Some(deadline) = deadline.filter(|_| found_elsewhere) {
-                    tokio::time::timeout_at(deadline, openlibrary)
+                // `catalog` is a French catalog's record here: BnF for a
+                // French reader's foreign ISBN is only asked further down.
+                let budget = plan
+                    .openlibrary_budget
+                    .and_then(|budget| budget.given(catalog.is_some(), inventaire.is_some()));
+                let openlibrary = if let Some(budget) = budget {
+                    tokio::time::timeout_at(start + budget, openlibrary)
                         .await
                         .unwrap_or_else(|_| {
                             tracing::debug!(
@@ -1151,14 +1191,14 @@ mod tests {
         assert!(answers.openlibrary.is_some());
     }
 
-    /// A slow OpenLibrary record is not waited for past its budget once a
-    /// French catalog or Inventaire has the book: on 60 books of a real library
+    /// A slow OpenLibrary record is not waited for past its short budget once
+    /// a French catalog has the book: on 60 books of a real library
     /// (2026-11-29) it added no book, no summary and no page count, and cost
     /// 2.2 s per lookup on average (0.4 s without it).
     #[tokio::test(start_paused = true)]
-    async fn a_slow_openlibrary_is_not_waited_for_when_another_source_has_the_book() {
+    async fn a_slow_openlibrary_is_dropped_early_when_a_french_catalog_has_the_book() {
         let sources = FakeSources {
-            delay: Duration::from_millis(500),
+            delay: Duration::from_millis(100),
             openlibrary_delay: Some(Duration::from_secs(5)),
             sudoc: Some("Sudoc"),
             openlibrary: Some("OpenLibrary"),
@@ -1166,9 +1206,85 @@ mod tests {
         };
         let start = tokio::time::Instant::now();
         let answers = gather_answers(&sources, &every_source(), FRENCH_ISBN, FRENCH_ISBN).await;
-        assert_eq!(start.elapsed(), OPENLIBRARY_BUDGET);
+        assert_eq!(start.elapsed(), OPENLIBRARY_BUDGET.french_catalog);
         assert_eq!(answers.catalog.map(|m| m.title).as_deref(), Some("Sudoc"));
         assert!(answers.openlibrary.is_none());
+    }
+
+    /// The French catalog decides the budget, whether or not Inventaire has
+    /// the book too.
+    #[tokio::test(start_paused = true)]
+    async fn the_short_budget_applies_when_a_french_catalog_and_inventaire_both_have_the_book() {
+        let sources = FakeSources {
+            delay: Duration::from_millis(100),
+            openlibrary_delay: Some(Duration::from_secs(5)),
+            sudoc: Some("Sudoc"),
+            inventaire: Some("Inventaire"),
+            openlibrary: Some("OpenLibrary"),
+            ..Default::default()
+        };
+        let start = tokio::time::Instant::now();
+        let answers = gather_answers(&sources, &every_source(), FRENCH_ISBN, FRENCH_ISBN).await;
+        assert_eq!(start.elapsed(), OPENLIBRARY_BUDGET.french_catalog);
+        assert!(answers.inventaire.is_some());
+        assert!(answers.openlibrary.is_none());
+    }
+
+    /// Inventaire carries no prose summary: when it is the only other source
+    /// that has the book, OpenLibrary is the default summary source and keeps
+    /// the longer budget.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_openlibrary_keeps_the_long_budget_when_only_inventaire_has_the_book() {
+        let sources = FakeSources {
+            delay: Duration::from_millis(100),
+            openlibrary_delay: Some(Duration::from_secs(5)),
+            inventaire: Some("Inventaire"),
+            openlibrary: Some("OpenLibrary"),
+            ..Default::default()
+        };
+        let plan = Plan {
+            french_catalogs: false,
+            ..every_source()
+        };
+        let start = tokio::time::Instant::now();
+        let answers = gather_answers(&sources, &plan, ENGLISH_ISBN, ENGLISH_ISBN).await;
+        assert_eq!(start.elapsed(), OPENLIBRARY_BUDGET.inventaire_only);
+        assert!(answers.inventaire.is_some());
+        assert!(answers.openlibrary.is_none());
+    }
+
+    /// The budget runs from the start of the lookup. A French catalog that
+    /// answers after it (BnF then SUDOC, 0.4 s each) adds no wait for an
+    /// OpenLibrary record that is still not there.
+    #[tokio::test(start_paused = true)]
+    async fn a_french_catalog_slower_than_the_budget_adds_no_wait_for_openlibrary() {
+        let sources = FakeSources {
+            delay: Duration::from_millis(400),
+            openlibrary_delay: Some(Duration::from_secs(5)),
+            sudoc: Some("Sudoc"),
+            openlibrary: Some("OpenLibrary"),
+            ..Default::default()
+        };
+        let start = tokio::time::Instant::now();
+        let answers = gather_answers(&sources, &every_source(), FRENCH_ISBN, FRENCH_ISBN).await;
+        assert_eq!(start.elapsed(), Duration::from_millis(800));
+        assert_eq!(answers.catalog.map(|m| m.title).as_deref(), Some("Sudoc"));
+        assert!(answers.openlibrary.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_openlibrary_answer_within_the_short_budget_is_kept() {
+        let sources = FakeSources {
+            delay: Duration::from_millis(100),
+            openlibrary_delay: Some(Duration::from_millis(400)),
+            sudoc: Some("Sudoc"),
+            openlibrary: Some("OpenLibrary"),
+            ..Default::default()
+        };
+        let start = tokio::time::Instant::now();
+        let answers = gather_answers(&sources, &every_source(), FRENCH_ISBN, FRENCH_ISBN).await;
+        assert_eq!(start.elapsed(), Duration::from_millis(400));
+        assert!(answers.openlibrary.is_some());
     }
 
     /// The bulk gap-fill runs in the background, where nobody waits for the
@@ -1193,9 +1309,9 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn an_openlibrary_answer_within_its_budget_is_kept() {
+    async fn an_openlibrary_answer_within_the_long_budget_is_kept() {
         let sources = FakeSources {
-            delay: Duration::from_millis(500),
+            delay: Duration::from_millis(100),
             openlibrary_delay: Some(Duration::from_millis(1200)),
             inventaire: Some("Inventaire"),
             openlibrary: Some("OpenLibrary"),
@@ -1203,7 +1319,7 @@ mod tests {
         };
         let start = tokio::time::Instant::now();
         let answers = gather_answers(&sources, &every_source(), FRENCH_ISBN, FRENCH_ISBN).await;
-        assert_eq!(start.elapsed(), Duration::from_millis(1500));
+        assert_eq!(start.elapsed(), Duration::from_millis(1200));
         assert!(answers.openlibrary.is_some());
     }
 
