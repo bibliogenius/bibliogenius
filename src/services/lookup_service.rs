@@ -257,8 +257,13 @@ async fn gather_answers<S: LookupSources>(
         .openlibrary_budget
         .map(|budget| tokio::time::Instant::now() + budget);
     let records = async {
-        let records = std::pin::pin!(async { tokio::join!(catalog, inventaire) });
-        let openlibrary = std::pin::pin!(openlibrary);
+        // Pinned with tokio's macro, not the standard library's: the
+        // flutter_rust_bridge generator reads every file of the crate and
+        // fails on any mention of the latter ("unexpected token"), which
+        // blocks every regeneration of the FFI bindings.
+        let records = async { tokio::join!(catalog, inventaire) };
+        tokio::pin!(records);
+        tokio::pin!(openlibrary);
         match futures::future::select(records, openlibrary).await {
             Either::Left(((catalog, inventaire), openlibrary)) => {
                 let found_elsewhere = catalog.is_some() || inventaire.is_some();
