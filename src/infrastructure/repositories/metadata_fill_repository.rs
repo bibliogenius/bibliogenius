@@ -321,6 +321,24 @@ impl MetadataFillRepository for SeaOrmMetadataFillRepository {
         Ok(out)
     }
 
+    async fn isbn_if_incomplete(&self, book_id: &str) -> Result<Option<String>, DomainError> {
+        let row = self
+            .db
+            .query_one(Statement::from_sql_and_values(
+                self.backend(),
+                format!(
+                    "SELECT isbn FROM books \
+                     WHERE uuid = ? AND {INCOMPLETE_PRED} AND {HAS_ISBN_PRED}"
+                ),
+                [Value::from(book_id.to_string())],
+            ))
+            .await?;
+        match row {
+            Some(row) => Ok(row.try_get::<Option<String>>("", "isbn")?),
+            None => Ok(None),
+        }
+    }
+
     async fn apply_fill(
         &self,
         batch_id: &str,
@@ -741,11 +759,11 @@ impl MetadataFillRepository for SeaOrmMetadataFillRepository {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use sea_orm::Database;
 
-    async fn db() -> DatabaseConnection {
+    pub(crate) async fn db() -> DatabaseConnection {
         let db = Database::connect("sqlite::memory:").await.unwrap();
         crate::infrastructure::db::run_migrations(&db)
             .await
@@ -756,7 +774,7 @@ mod tests {
     /// Insert a book with an explicit title and the five lookup-fillable
     /// fields (NULL when None). Pass an empty title to seed the title gap.
     #[allow(clippy::too_many_arguments)]
-    async fn seed_book(
+    pub(crate) async fn seed_book(
         db: &DatabaseConnection,
         title: &str,
         isbn: Option<&str>,
@@ -795,7 +813,11 @@ mod tests {
         uuid
     }
 
-    async fn book_field(db: &DatabaseConnection, id: &str, field: &str) -> Option<String> {
+    pub(crate) async fn book_field(
+        db: &DatabaseConnection,
+        id: &str,
+        field: &str,
+    ) -> Option<String> {
         let row = db
             .query_one(Statement::from_sql_and_values(
                 db.get_database_backend(),
@@ -812,6 +834,44 @@ mod tests {
         } else {
             row.try_get::<Option<String>>("", "v").unwrap()
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn isbn_if_incomplete_names_only_a_book_a_lookup_can_complete() {
+        let db = db().await;
+        let repo = SeaOrmMetadataFillRepository::new(db.clone());
+        let isbn = Some("9782070212002");
+        let incomplete = seed_book(&db, "T", isbn, true, None, Some("p"), None, None, None).await;
+        let wished = seed_book(&db, "T", isbn, false, None, None, None, None, None).await;
+        let complete = seed_book(
+            &db,
+            "T",
+            isbn,
+            true,
+            Some("s"),
+            Some("p"),
+            Some(1942),
+            Some("c"),
+            Some(171),
+        )
+        .await;
+        let no_isbn = seed_book(&db, "T", None, true, None, None, None, None, None).await;
+        let blank_isbn = seed_book(&db, "T", Some("  "), true, None, None, None, None, None).await;
+
+        let isbn_of = |id: String| {
+            let repo = &repo;
+            async move { repo.isbn_if_incomplete(&id).await.unwrap() }
+        };
+        assert_eq!(isbn_of(incomplete).await.as_deref(), isbn);
+        assert_eq!(
+            isbn_of(wished).await.as_deref(),
+            isbn,
+            "a wished book is completed like an owned one"
+        );
+        assert_eq!(isbn_of(complete).await, None);
+        assert_eq!(isbn_of(no_isbn).await, None);
+        assert_eq!(isbn_of(blank_isbn).await, None);
+        assert_eq!(isbn_of("no-such-book".to_string()).await, None);
     }
 
     #[tokio::test(flavor = "multi_thread")]

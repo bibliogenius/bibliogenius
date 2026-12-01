@@ -391,6 +391,10 @@ fn owner_routes() -> Router<AppState> {
             get(metadata_fill::get_covers_sources_have_not),
         )
         .route("/metadata-fill/start", post(metadata_fill::start))
+        .route(
+            "/metadata-fill/book/:book_id",
+            post(metadata_fill::fill_book),
+        )
         .route("/metadata-fill/progress", get(metadata_fill::get_progress))
         .route("/metadata-fill/cancel", post(metadata_fill::cancel))
         .route("/metadata-fill/recent", get(metadata_fill::get_recent))

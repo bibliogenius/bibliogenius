@@ -132,6 +132,21 @@ async fn creating_a_copy_is_refused_from_the_lan() {
 }
 
 #[tokio::test]
+async fn completing_a_book_is_refused_from_the_lan() {
+    // It makes this device ask the metadata sources and write to the library.
+    let db = setup_db().await;
+    let status = status_of(
+        db,
+        "POST",
+        "/metadata-fill/book/any-book",
+        Some(LAN_PEER.parse().unwrap()),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
 async fn listing_peers_is_refused_from_the_lan() {
     // `GET /peers` returns the owner's peer list (personal data); no remote
     // device calls it (the hub-directory lookup targets HUB_URL, not this router).

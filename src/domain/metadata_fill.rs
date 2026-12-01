@@ -281,6 +281,12 @@ pub trait MetadataFillRepository: Send + Sync {
         no_isbn_only: bool,
     ) -> Result<Vec<IncompleteBookDetail>, DomainError>;
 
+    /// The ISBN of `book_id` when that book is incomplete and has one: what a
+    /// single-book fill needs before it asks the sources anything. `None` for
+    /// an unknown book, a complete one, or one without an ISBN. Owned or not:
+    /// a wished book is completed like an owned one.
+    async fn isbn_if_incomplete(&self, book_id: &str) -> Result<Option<String>, DomainError>;
+
     /// Apply `candidate` to `book_id` `None`-only, in one transaction, writing a
     /// journal row per field actually written. Returns the fields written.
     async fn apply_fill(

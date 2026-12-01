@@ -96,6 +96,37 @@ pub async fn start(
     }
 }
 
+#[derive(serde::Deserialize, Default)]
+pub struct FillBookBody {
+    /// Comma-joined reading languages for summary coherence (ADR-040).
+    pub languages: Option<String>,
+}
+
+/// Complete one book that has just been added (see the service). Answers once
+/// every source has been waited for, which can take many seconds: the caller
+/// is expected not to block a screen on it.
+pub async fn fill_book(
+    State(state): State<AppState>,
+    Path(book_id): Path<String>,
+    body: Option<Json<FillBookBody>>,
+) -> impl IntoResponse {
+    let languages = body.and_then(|b| b.0.languages);
+    match svc::fill_book(&state, &book_id, languages).await {
+        Ok(fill) => (
+            StatusCode::OK,
+            Json(json!({
+                "batch_id": fill.batch_id,
+                "fields": fill.fields.iter().map(|f| json!({
+                    "field": f.field,
+                    "value": f.value,
+                })).collect::<Vec<_>>(),
+            })),
+        )
+            .into_response(),
+        Err(e) => err(e).into_response(),
+    }
+}
+
 fn run_json(run: &FillRun) -> serde_json::Value {
     json!({
         "batch_id": run.batch_id,

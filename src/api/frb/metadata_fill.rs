@@ -129,6 +129,15 @@ pub struct FrbIncompleteBookDetail {
     pub missing: Vec<String>,
 }
 
+/// What completing one book added to it.
+#[frb(dart_metadata=("freezed"))]
+pub struct FrbBookFill {
+    /// Journal batch of this fill, to hand to `metadata_fill_undo_book`.
+    pub batch_id: String,
+    /// Names of the fields written; empty when there was nothing to add.
+    pub fields: Vec<String>,
+}
+
 fn fill_state() -> Result<&'static crate::infrastructure::AppState, String> {
     global_app_state().ok_or_else(|| "AppState not initialized".to_string())
 }
@@ -289,6 +298,23 @@ pub async fn metadata_fill_undo_field(journal_id: i64) -> Result<String, String>
     let outcome =
         crate::services::metadata_fill_service::undo_field(fill_state()?, journal_id).await?;
     Ok(undo_outcome_str(outcome).to_string())
+}
+
+/// Complete one book that has just been added: every source is waited for and
+/// what they answer goes into the fields still empty, undoable with
+/// `metadata_fill_undo_book`. Can take many seconds, and waits its turn behind
+/// other single-book fills: never block a screen on it.
+pub async fn metadata_fill_book(
+    book_id: String,
+    languages: Option<String>,
+) -> Result<FrbBookFill, String> {
+    let fill =
+        crate::services::metadata_fill_service::fill_book(fill_state()?, &book_id, languages)
+            .await?;
+    Ok(FrbBookFill {
+        batch_id: fill.batch_id,
+        fields: fill.fields.into_iter().map(|f| f.field).collect(),
+    })
 }
 
 /// Undo all fields the fill added to one book in a batch. Returns reverted count.
