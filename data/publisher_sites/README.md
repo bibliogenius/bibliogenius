@@ -143,13 +143,21 @@ The outcome of each check is kept in `probe.json` (`checks`). `probe
    two of them, and two thirds, from their ISBN or title alone, it is a
    recipe too (`sitemap` in `probe.json` and `table.json`). The book's page
    is the address carrying the ISBN, else the one named after the title (four
-   fifths of its words) with the fewest other words; the two best are opened
-   and the ISBN on the page decides. It serves the sites that file each book
+   fifths of its words) with the fewest other words, else after one part of
+   the title alone (a library's "Vers un monde univoque : Sur la perte
+   d'ambiguïté et de diversité" is `/collections/pour-en-finir-avec/vers-un-monde-univoque`
+   at L'Échappée); the two best are opened and the ISBN on the page decides. It serves the sites that file each book
    under a section (`/boutique/livres/<section>/<slug>/`) and forbid their
    search in robots.txt. It costs the download of the map (up to 2 MB, to be
    kept for the next books of the site), so it is the recipe to try last. A
    map split in several files is only known by the file listing the
-   witnesses.
+   witnesses. The witnesses given by hand count in finding that file: on a
+   site whose book paths announce nothing (L'Échappée, `/collections/...`),
+   they are how the probe finds its map. Addresses are compared without
+   their scheme: a map may list `http://` pages the site serves over https.
+   Pages of another kind named after a book come first when they carry
+   fewer other words: at L'Échappée, the agenda's `le-socialisme-sauvage-12`
+   and `-13` push the book's page out of the two opened.
 
    To switch site map recipes off, set `SITEMAP_RECIPES` to `false` in
    `src/modules/integrations/publisher_sites/table.rs` and run `build`: the

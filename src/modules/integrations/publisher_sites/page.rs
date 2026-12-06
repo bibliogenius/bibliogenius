@@ -1153,19 +1153,28 @@ const SITEMAP_TITLE_FIFTHS: usize = 4;
 /// Among the `pages` a site map lists, those that may be the book's, best
 /// first: with the ISBN in their path, then named after the title (at least
 /// four fifths of its words, apostrophes read both ways: `l-hiver` and
-/// `lhiver`), the address with the fewest other words first. Equal pages
-/// keep the map's order.
+/// `lhiver`), then after one part of it alone (`text::title_variants`: a
+/// library's "Vers un monde univoque : Sur la perte d'ambiguïté et de
+/// diversité" is `/collections/pour-en-finir-avec/vers-un-monde-univoque` at
+/// L'Échappée), each the address with the fewest other words first. Equal
+/// pages keep the map's order. The page must still show the ISBN.
 pub fn sitemap_book_links(pages: &[Url], isbn: &str, title: &str) -> Vec<Url> {
     let isbn10 = to_isbn10(isbn);
     let apostrophe = ['\'', '\u{2019}'];
-    let spellings: Vec<Vec<String>> = [
-        title_words(&title.replace(apostrophe, " ")),
-        title_words(&title.replace(apostrophe, "")),
-    ]
-    .into_iter()
-    .filter(|words| !words.is_empty())
-    .collect();
-    // (0, 0) for the ISBN, else (1, words of the address not in the title).
+    // (1 for the whole title, 2 for a part, its words).
+    let spellings: Vec<(usize, Vec<String>)> = title_variants(title)
+        .iter()
+        .enumerate()
+        .flat_map(|(i, t)| {
+            let form = if i == 0 { 1 } else { 2 };
+            [
+                (form, title_words(&t.replace(apostrophe, " "))),
+                (form, title_words(&t.replace(apostrophe, ""))),
+            ]
+        })
+        .filter(|(_, words)| !words.is_empty())
+        .collect();
+    // (0, 0) for the ISBN, else (form, words of the address not in it).
     let mut ranked: Vec<((usize, usize), &Url)> = Vec::new();
     for url in pages {
         let path = url.path();
@@ -1180,16 +1189,16 @@ pub fn sitemap_book_links(pages: &[Url], isbn: &str, title: &str) -> Vec<Url> {
         }
         let folded = fold(&decoded_path(url));
         let hay: Vec<&str> = folded.split(' ').collect();
-        let others = spellings
+        let best = spellings
             .iter()
-            .filter_map(|words| {
+            .filter_map(|(form, words)| {
                 let found = words.iter().filter(|w| hay.contains(&w.as_str())).count();
                 (found * 5 >= words.len() * SITEMAP_TITLE_FIFTHS)
-                    .then(|| hay.len().saturating_sub(found))
+                    .then(|| (*form, hay.len().saturating_sub(found)))
             })
             .min();
-        if let Some(others) = others {
-            ranked.push(((1, others), url));
+        if let Some(rank) = best {
+            ranked.push((rank, url));
         }
     }
     ranked.sort_by_key(|(rank, _)| *rank);
@@ -1991,6 +2000,35 @@ mod tests {
         );
         // A title without a word worth comparing is found by its ISBN only.
         assert!(sitemap_book_links(&pages, "9782000000035", "Ça").is_empty());
+    }
+
+    #[test]
+    fn sitemap_book_links_take_a_part_of_the_title_after_the_whole() {
+        // L'Échappée: the library has the subtitle, the address the title.
+        let pages: Vec<Url> = [
+            "http://www.lechappee.org/auteurs/thomas-bauer",
+            "http://www.lechappee.org/collections/pour-en-finir-avec/vers-un-monde-univoque",
+            "http://www.lechappee.org/collections/essais/vers-un-monde-univoque-sur-la-perte-d-ambiguite-et-de-diversite",
+        ]
+        .iter()
+        .map(|u| url(u))
+        .collect();
+        let title = "Vers un monde univoque : Sur la perte d\u{2019}ambiguïté et de diversité";
+        let links = sitemap_book_links(&pages, "9782373091304", title);
+        let paths: Vec<&str> = links.iter().map(Url::path).collect();
+        assert_eq!(
+            paths,
+            [
+                "/collections/essais/vers-un-monde-univoque-sur-la-perte-d-ambiguite-et-de-diversite",
+                "/collections/pour-en-finir-avec/vers-un-monde-univoque",
+            ]
+        );
+        let links = sitemap_book_links(&pages[..2], "9782373091304", title);
+        let paths: Vec<&str> = links.iter().map(Url::path).collect();
+        assert_eq!(
+            paths,
+            ["/collections/pour-en-finir-avec/vers-un-monde-univoque"]
+        );
     }
 
     #[test]

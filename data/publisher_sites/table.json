@@ -1427,6 +1427,15 @@
       ]
     },
     {
+      "prefix": "978237309",
+      "publishers": [
+        {
+          "name": "L'Échappée",
+          "site": "lechappee.org"
+        }
+      ]
+    },
+    {
       "prefix": "978237344",
       "publishers": [
         {
@@ -5883,6 +5892,15 @@
         {
           "name": "Plume de carotte",
           "site": "plumedecarotte.com"
+        }
+      ]
+    },
+    {
+      "prefix": "9782915830",
+      "publishers": [
+        {
+          "name": "L'Échappée",
+          "site": "lechappee.org"
         }
       ]
     },
@@ -10560,6 +10578,16 @@
       },
       "sitemap": {
         "url": "https://le-tripode.net/sitemap-ouvrages.xml"
+      }
+    },
+    "lechappee.org": {
+      "home": "https://www.lechappee.org/",
+      "product": {
+        "template": "https://www.lechappee.org/collections/le-peuple-du-livre/{slug}",
+        "apostrophe": "drop"
+      },
+      "sitemap": {
+        "url": "http://www.lechappee.org/sitemap.xml?page=2"
       }
     },
     "lechevaldaout.com": {

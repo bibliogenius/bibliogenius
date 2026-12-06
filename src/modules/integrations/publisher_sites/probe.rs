@@ -141,7 +141,7 @@ async fn run(
     out: &mut SiteProbe,
 ) -> Result<ProbeStatus, FetchError> {
     let home_page = fetcher.get(home).await?;
-    let hunted = hunt_witnesses(fetcher, &home_page).await?;
+    let hunted = hunt_witnesses(fetcher, &home_page, extra).await?;
     out.book_sitemap = hunted.book_sitemap;
     let book_pages = hunted.book_pages;
     let map_truncated = hunted.book_sitemap_truncated;
@@ -431,9 +431,11 @@ async fn site_maps(fetcher: &dyn SiteFetcher, home: &Page) -> Result<Vec<SiteMap
     Ok(maps)
 }
 
-/// An address without its query, fragment and final slash, to compare a
-/// witness's page with a site map's entry.
+/// An address without its scheme, query, fragment and final slash, to
+/// compare a witness's page with a site map's entry (L'Échappée lists its
+/// pages over http, and serves them over https).
 fn page_key(url: &str) -> &str {
+    let url = url.split_once("://").map_or(url, |(_, rest)| rest);
     let end = url.find(['?', '#']).unwrap_or(url.len());
     url[..end].trim_end_matches('/')
 }
@@ -461,7 +463,7 @@ pub async fn find_witnesses(
     fetcher: &dyn SiteFetcher,
     home: &Page,
 ) -> Result<Vec<Witness>, FetchError> {
-    Ok(hunt_witnesses(fetcher, home).await?.found)
+    Ok(hunt_witnesses(fetcher, home, &[]).await?.found)
 }
 
 /// Books the site sells, read on their own page. [`WANTED_WITNESSES`] recent
@@ -478,10 +480,16 @@ pub async fn find_witnesses(
 /// map, among the pages of the same kind as those found: the home page shows
 /// this month's books, and a recipe must hold for the older ones too.
 ///
+/// The site map that lists the most of them, `known` ones included (the
+/// witnesses given by hand), is the site's book map: a site whose book pages
+/// no path announces gives its witnesses by hand, and its map is found
+/// through them.
+///
 /// A blocked site is an error; a page that fails is skipped.
 pub async fn hunt_witnesses(
     fetcher: &dyn SiteFetcher,
     home: &Page,
+    known: &[Witness],
 ) -> Result<Witnesses, FetchError> {
     let mut hunt = WitnessHunt::default();
     hunt.opened.push(home.url.clone());
@@ -529,10 +537,17 @@ pub async fn hunt_witnesses(
 
     hunt.backlist(fetcher, &mapped).await?;
 
+    let mut witness_pages: Vec<&str> = hunt
+        .found
+        .iter()
+        .chain(known)
+        .filter_map(|w| w.url.as_deref())
+        .collect();
+    witness_pages.sort_unstable_by_key(|u| page_key(u));
+    witness_pages.dedup_by_key(|u| page_key(u));
     let listed = |map: &SiteMap| {
-        hunt.found
+        witness_pages
             .iter()
-            .filter_map(|w| w.url.as_deref())
             .filter(|u| {
                 map.pages
                     .iter()
@@ -1327,6 +1342,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn witnesses_given_by_hand_name_the_book_map() {
+        // L'Échappée: no path announces a book, the map is split in two
+        // files listing http addresses, the witnesses are given over https.
+        let site = FakeSite::default()
+            .page(HOME, r#"<a href="/contact">Contact</a>"#)
+            .page(
+                "https://editions.example/sitemap.xml",
+                "<sitemapindex><sitemap><loc>http://editions.example/sitemap.xml?page=1</loc></sitemap>\
+                 <sitemap><loc>http://editions.example/sitemap.xml?page=2</loc></sitemap></sitemapindex>",
+            )
+            .page(
+                "http://editions.example/sitemap.xml?page=1",
+                "<urlset><url><loc>http://editions.example/actualites/une-rencontre</loc></url></urlset>",
+            )
+            .page(
+                "http://editions.example/sitemap.xml?page=2",
+                "<urlset><url><loc>http://editions.example/collections/recits/le-grand-voyage</loc></url>\
+                 <url><loc>http://editions.example/collections/romans/martin-eden</loc></url></urlset>",
+            );
+        let known: Vec<Witness> = [
+            ("9782000000011", "Le Grand Voyage", "recits/le-grand-voyage"),
+            ("9782000000035", "Martin Eden", "romans/martin-eden"),
+        ]
+        .iter()
+        .map(|(isbn, title, path)| Witness {
+            isbn: (*isbn).into(),
+            title: (*title).into(),
+            authors: String::new(),
+            url: Some(format!("https://editions.example/collections/{path}")),
+        })
+        .collect();
+        let home = site.get(&Url::parse(HOME).unwrap()).await.unwrap();
+        let hunted = hunt_witnesses(&site, &home, &known).await.unwrap();
+        assert_eq!(
+            hunted.book_sitemap.as_deref(),
+            Some("http://editions.example/sitemap.xml?page=2")
+        );
+        assert_eq!(hunted.book_pages.len(), 2);
+        // Without them, no map is the books'.
+        let hunted = hunt_witnesses(&site, &home, &[]).await.unwrap();
+        assert_eq!(hunted.book_sitemap, None);
+    }
+
+    #[tokio::test]
     async fn a_sampled_listing_is_not_a_witness() {
         let listing: String = (0..8)
             .map(|i| format!("<p>ISBN 97820000000{i:02}</p>"))
@@ -1442,7 +1501,7 @@ mod tests {
         );
 
         let home = site.get(&Url::parse(HOME).unwrap()).await.unwrap();
-        let hunted = hunt_witnesses(&site, &home).await.unwrap();
+        let hunted = hunt_witnesses(&site, &home, &[]).await.unwrap();
         let titles: Vec<&str> = hunted.found.iter().map(|w| w.title.as_str()).collect();
         assert_eq!(
             titles,

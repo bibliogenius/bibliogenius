@@ -120,6 +120,29 @@
         "by_isbn": true
       }
     },
+    "lechappee.org": {
+      "note": "Book pages sit under their collection (/collections/<collection>/<slug>), a path that announces no book, and robots.txt forbids the search: witnesses given so the probe finds the site map file that lists the books.",
+      "witnesses": [
+        {
+          "isbn": "9782373091977",
+          "title": "Le Château des Brouillards",
+          "authors": "",
+          "url": "https://www.lechappee.org/collections/paris-perdu/le-chateau-des-brouillards"
+        },
+        {
+          "isbn": "9782915830682",
+          "title": "Cuba Gráfica",
+          "authors": "",
+          "url": "https://www.lechappee.org/collections/action-graphique/cuba-grafica"
+        },
+        {
+          "isbn": "9782373090468",
+          "title": "La Part maudite dans l'œuvre de François Villon",
+          "authors": "",
+          "url": "https://www.lechappee.org/collections/critique-litteraire/la-part-maudite-dans-oeuvre-de-francois-villon"
+        }
+      ]
+    },
     "milanpresse.com": {
       "note": "Wikidata gives an address that is not the publisher's catalogue (group site, or a domain since abandoned).",
       "home": "https://www.editionsmilan.com/"
@@ -204,6 +227,10 @@
     {
       "name": "Leduc",
       "home": "https://www.editionsleduc.com/"
+    },
+    {
+      "name": "L'Échappée",
+      "home": "https://www.lechappee.org/"
     },
     {
       "name": "Librio",
