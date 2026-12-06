@@ -56,6 +56,13 @@
         "by_isbn": true
       }
     },
+    "fluideglacial.com": {
+      "note": "The probe is turned away (403) on the way; the server finds a book by its ISBN at /bd/{isbn}, whatever the rest of the path.",
+      "product": {
+        "template": "https://www.fluideglacial.com/bd/{isbn}",
+        "apostrophe": "drop"
+      }
+    },
     "gallica.bnf.fr": {
       "note": "Wikidata gives Mercure de France's Gallica record as its website; not a publisher site.",
       "excluded": true
@@ -133,6 +140,14 @@
       "home": "https://www.fleuruseditions.com/"
     },
     {
+      "name": "Fluide Glacial",
+      "home": "https://www.fluideglacial.com/",
+      "prefixes": [
+        "978285815",
+        "97910382"
+      ]
+    },
+    {
       "name": "Foucher",
       "home": "https://www.editions-foucher.fr/"
     },
@@ -163,6 +178,10 @@
         "9782290",
         "9782292"
       ]
+    },
+    {
+      "name": "Maelström reEvolution",
+      "home": "https://www.maelstromreevolution.org/"
     },
     {
       "name": "Michelin",

@@ -1,6 +1,6 @@
 {
   "format": 1,
-  "generated": "2026-11-28",
+  "generated": "2026-12-06",
   "prefixes": [
     {
       "prefix": "978201",
@@ -3871,6 +3871,15 @@
       ]
     },
     {
+      "prefix": "978285815",
+      "publishers": [
+        {
+          "name": "Fluide Glacial",
+          "site": "fluideglacial.com"
+        }
+      ]
+    },
+    {
       "prefix": "978285816",
       "publishers": [
         {
@@ -4209,6 +4218,15 @@
         {
           "name": "Éditions Hibou",
           "site": "editionshibou.com"
+        }
+      ]
+    },
+    {
+      "prefix": "978287505",
+      "publishers": [
+        {
+          "name": "Maelström reEvolution",
+          "site": "maelstromreevolution.org"
         }
       ]
     },
@@ -7619,6 +7637,15 @@
       ]
     },
     {
+      "prefix": "97910382",
+      "publishers": [
+        {
+          "name": "Fluide Glacial",
+          "site": "fluideglacial.com"
+        }
+      ]
+    },
+    {
       "prefix": "97910386",
       "publishers": [
         {
@@ -9958,6 +9985,13 @@
         "apostrophe": "dash"
       }
     },
+    "fluideglacial.com": {
+      "home": "https://www.fluideglacial.com/",
+      "product": {
+        "template": "https://www.fluideglacial.com/bd/{isbn}",
+        "apostrophe": "drop"
+      }
+    },
     "fondtonne.ca": {
       "home": "https://www.fondtonne.ca/",
       "product": {
@@ -10841,6 +10875,12 @@
       },
       "sitemap": {
         "url": "https://www.lyber-eclat.net/wp-sitemap-posts-books-1.xml"
+      }
+    },
+    "maelstromreevolution.org": {
+      "home": "https://www.maelstromreevolution.org/",
+      "search": {
+        "url": "https://www.maelstromreevolution.org/resultat-de-la-recherche/itemlist/filter?orderby=&orderto=&flimit=&template_id=&moduleId=118&Itemid=165&fitem_all={q}"
       }
     },
     "magnard.fr": {
