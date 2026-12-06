@@ -8,7 +8,8 @@
 //! will use it, and holds when it reaches at least one of them. As in the
 //! probe, a search is first run on a nonsense query: a witness its answer
 //! already links (a "not found" page that lists the latest books) cannot
-//! prove the search works.
+//! prove the search works. A search whose nonsense query gets no page it can
+//! read is judged by its redirects to the book alone.
 
 use url::Url;
 
@@ -161,8 +162,8 @@ async fn product_reaches(
     Ok(false)
 }
 
-/// The answer of a search to the nonsense query, `None` when it fails (a
-/// search that cannot answer it does not work).
+/// The answer of a search to the nonsense query, `None` when it fails: the
+/// search is then judged by its redirects to the book alone.
 async fn control_page(
     fetcher: &dyn SiteFetcher,
     recipe: &SearchRecipe,
@@ -180,6 +181,7 @@ async fn search_reaches(
     recipe: &SearchRecipe,
     w: &Witness,
     answered: bool,
+    follow_results: bool,
 ) -> Result<bool, FetchError> {
     let query = if recipe.by_isbn { &w.isbn } else { &w.title };
     let (page, asked) = match run_search(fetcher, recipe, query).await {
@@ -190,6 +192,9 @@ async fn search_reaches(
     // Judged as the app will find books: the ISBN on the page, nothing less.
     if redirected_to_book(&page, &asked, &w.isbn) && shows_isbn(&page, &w.isbn) {
         return Ok(true);
+    }
+    if !follow_results {
+        return Ok(false);
     }
     for link in result_links(&page.html, &page.url, &w.isbn, &w.title, &w.authors)
         .into_iter()
@@ -298,12 +303,21 @@ pub async fn check_recipes(
             control = Some(control_page(fetcher, recipe, answered).await?);
         }
         // A witness the nonsense query already links cannot judge the search.
-        let judged = control.as_ref().and_then(Option::as_ref).is_some_and(|c| {
-            result_links(&c.html, &c.url, &w.isbn, &w.title, &w.authors).is_empty()
-        });
+        // A nonsense query that got no page (Trédaniel sends it to a page
+        // robots.txt forbids) leaves the redirect to the book as the only
+        // proof, as in the app: its result links would be judged blind.
+        let (judged, follow_results) = match &control {
+            Some(Some(c)) => (
+                result_links(&c.html, &c.url, &w.isbn, &w.title, &w.authors).is_empty(),
+                true,
+            ),
+            Some(None) => (true, false),
+            None => (false, false),
+        };
         if let (true, true, Some(recipe)) = (search_pending, judged, &recipes.search) {
             search_tries += 1;
-            result.search_works = Some(search_reaches(fetcher, recipe, w, answered).await?);
+            result.search_works =
+                Some(search_reaches(fetcher, recipe, w, answered, follow_results).await?);
         }
         if let (true, Some(pages)) = (sitemap_pending, &mapped) {
             sitemap_tries += 1;
@@ -616,6 +630,65 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.search_works, Some(true));
+    }
+
+    /// Trédaniel: the nonsense query is sent to a page robots.txt forbids,
+    /// an ISBN straight to its book.
+    fn search_without_a_readable_control() -> (SearchRecipe, FakeSite) {
+        let search = SearchRecipe {
+            url: "https://editions.example/resultats?q={q}".into(),
+            post_fields: None,
+            by_isbn: true,
+        };
+        let site = FakeSite {
+            forbidden: vec!["/recherche-avancee".into()],
+            ..FakeSite::default()
+        }
+        .redirect(
+            &format!("https://editions.example/resultats?q={CONTROL_QUERY}"),
+            "https://editions.example/recherche-avancee",
+        );
+        (search, site)
+    }
+
+    #[tokio::test]
+    async fn a_search_whose_control_fails_holds_by_its_redirect_to_the_book() {
+        let (search, site) = search_without_a_readable_control();
+        let site = site
+            .redirect(
+                &format!("https://editions.example/resultats?q={ISBN}"),
+                "https://editions.example/le-grand-voyage-p-12.html",
+            )
+            .page(
+                "https://editions.example/le-grand-voyage-p-12.html",
+                &book_page(ISBN, "Le Grand Voyage"),
+            );
+        let r = check_recipes(&site, &recipes(None, Some(search)), &[witness(None)])
+            .await
+            .unwrap();
+        assert_eq!(r.search_works, Some(true));
+    }
+
+    #[tokio::test]
+    async fn a_search_whose_control_fails_is_not_judged_by_its_result_links() {
+        // Nothing tells these links from a list of the latest books.
+        let (search, site) = search_without_a_readable_control();
+        let site = site
+            .page(
+                &format!("https://editions.example/resultats?q={ISBN}"),
+                &format!(
+                    r#"{}<main><a href="/le-grand-voyage-p-12.html">Le Grand Voyage</a></main>"#,
+                    padding()
+                ),
+            )
+            .page(
+                "https://editions.example/le-grand-voyage-p-12.html",
+                &book_page(ISBN, "Le Grand Voyage"),
+            );
+        let r = check_recipes(&site, &recipes(None, Some(search)), &[witness(None)])
+            .await
+            .unwrap();
+        assert_eq!(r.search_works, Some(false));
     }
 
     #[tokio::test]

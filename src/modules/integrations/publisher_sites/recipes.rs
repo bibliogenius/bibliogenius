@@ -107,15 +107,22 @@ fn search_terms(query: &str) -> String {
 }
 
 /// The server sent us to the book itself: the final path is not the one
-/// asked, carries the ISBN, and is not a search's own result page (`/?s=978…`
-/// redirected to `/search/978…/` still lists results).
+/// asked, is not a search's own result page (`/?s=978…` redirected to
+/// `/search/978…/` still lists results), and carries the ISBN. Or, for an
+/// address asked with the ISBN in it, the final one has dropped it and is
+/// not the home page: the server picked a page for that ISBN rather than
+/// list results, which keep the query (Trédaniel sends
+/// `/advanced_search_result.php?keywords=978…` to `/…-p-9287.html`). The
+/// caller still asks the page to show the ISBN as its book's.
 pub fn redirected_to_book(page: &Page, asked: &Url, isbn: &str) -> bool {
     let fin = page.url.path().trim_end_matches('/');
     let searching = fin.split('/').any(|segment| {
         let segment = segment.to_ascii_lowercase();
         SEARCH_SEGMENTS.iter().any(|w| segment.contains(w))
     });
-    fin != asked.path().trim_end_matches('/') && fin.contains(isbn) && !searching
+    let picked = fin.contains(isbn)
+        || (asked.as_str().contains(isbn) && !page.url.as_str().contains(isbn) && !fin.is_empty());
+    fin != asked.path().trim_end_matches('/') && picked && !searching
 }
 
 /// Path words of a search's result page, in the languages of the table.
@@ -213,6 +220,42 @@ mod tests {
             truncated: false,
         };
         assert!(!redirected_to_book(&results, &wp, "9782000000011"));
+    }
+
+    #[test]
+    fn a_redirect_that_drops_the_isbn_is_to_the_book() {
+        let isbn = "9782702919620";
+        let page = |u: &str| Page {
+            url: Url::parse(u).unwrap(),
+            html: String::new(),
+            truncated: false,
+        };
+        let asked = Url::parse(&format!(
+            "https://e.example/advanced_search_result.php?keywords={isbn}"
+        ))
+        .unwrap();
+        // Trédaniel: the book's page, named by an internal number.
+        let book = page("https://e.example/coeur-et-sexe-enfin-reconcilies-p-9287.html");
+        assert!(redirected_to_book(&book, &asked, isbn));
+        // Result pages keep the query, the home page is no book's.
+        let results = page(&format!(
+            "https://e.example/advanced_search.php?keywords={isbn}"
+        ));
+        assert!(!redirected_to_book(&results, &asked, isbn));
+        assert!(!redirected_to_book(
+            &page("https://e.example/"),
+            &asked,
+            isbn
+        ));
+        assert!(!redirected_to_book(
+            &page("https://e.example/resultats"),
+            &asked,
+            isbn
+        ));
+        // A search by title proves nothing this way.
+        let by_title =
+            Url::parse("https://e.example/advanced_search_result.php?keywords=Coeur").unwrap();
+        assert!(!redirected_to_book(&book, &by_title, isbn));
     }
 
     #[test]

@@ -12,6 +12,10 @@
       "name": "Éditions Anne Carrière",
       "home": "https://www.anne-carriere.fr/"
     },
+    "97827029": {
+      "name": "Le Courrier du Livre",
+      "home": "https://www.editions-tredaniel.com/"
+    },
     "97827445": {
       "name": "De Boeck",
       "home": "https://www.deboecksuperieur.com/"
@@ -41,6 +45,14 @@
     "editions-dalloz.fr": {
       "note": "Wikidata gives an address that is not the publisher's catalogue (group site, or a domain since abandoned).",
       "home": "https://www.boutique.lefebvre-dalloz.fr/"
+    },
+    "editions-tredaniel.com": {
+      "note": "Wikidata gives Vega's page of the Trédaniel group's site. The probe stops on /catalogue/ (403, a folder without index); the search redirects an ISBN to the book's page.",
+      "home": "https://www.editions-tredaniel.com/",
+      "search": {
+        "url": "https://www.editions-tredaniel.com/advanced_search_result.php?keywords={q}",
+        "by_isbn": true
+      }
     },
     "editions.flammarion.com": {
       "note": "The probe found the site map only; the page is also reached by slug and ISBN.",

@@ -929,7 +929,10 @@ fn site_links<'a>(
 /// it, at least 60 % of the title's words must be in the link's path, text,
 /// title or aria-label (an empty link laid over a result card, as at
 /// Gallmeister, is named by it alone), the author's last name adding to the
-/// score and a listing page (author, collection) taking from it.
+/// score and a listing page (author, collection) taking from it. The title's
+/// parts alone count too (`text::title_variants`), a little less than the
+/// whole: a library's "Géoconscience - Un nouveau regard sur le territoire"
+/// is "Maxime Blondeau - Géoconscience" at Allary.
 pub fn result_links(
     html: &str,
     page_url: &Url,
@@ -938,7 +941,14 @@ pub fn result_links(
     authors: &str,
 ) -> Vec<Url> {
     let doc = Html::parse_document(html);
-    let words = title_words(title);
+    // The whole title first, then its parts, each with what a match on it
+    // is worth.
+    let forms: Vec<(Vec<String>, i32)> = title_variants(title)
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (title_words(t), if i == 0 { 50 } else { 40 }))
+        .filter(|(w, _)| !w.is_empty())
+        .collect();
     let last_name = authors
         .split(',')
         .next()
@@ -959,7 +969,7 @@ pub fn result_links(
             && (path.contains(isbn) || isbn10.as_deref().is_some_and(|i| path.contains(i)))
         {
             100
-        } else if !words.is_empty() {
+        } else if !forms.is_empty() {
             let hay = fold(&format!(
                 "{} {} {} {}",
                 decoded_path(&url),
@@ -968,11 +978,17 @@ pub fn result_links(
                 a.value().attr("aria-label").unwrap_or("")
             ));
             let hay: Vec<&str> = hay.split(' ').collect();
-            let found = words.iter().filter(|w| hay.contains(&w.as_str())).count();
-            if found * 5 < words.len() * 3 {
+            let best = forms
+                .iter()
+                .filter_map(|(words, worth)| {
+                    let found = words.iter().filter(|w| hay.contains(&w.as_str())).count();
+                    (found * 5 >= words.len() * 3)
+                        .then(|| worth * found as i32 / words.len() as i32)
+                })
+                .max();
+            let Some(mut score) = best else {
                 continue;
-            }
-            let mut score = (50 * found / words.len()) as i32;
+            };
             if last_name.as_deref().is_some_and(|l| hay.contains(&l)) {
                 score += 10;
             }
@@ -1801,6 +1817,46 @@ mod tests {
         );
         let paths: Vec<&str> = links.iter().map(Url::path).collect();
         assert_eq!(paths, ["/livres/friedrich-durrenmatt-livre-3"]);
+    }
+
+    #[test]
+    fn a_result_link_matching_one_part_of_the_title_is_kept() {
+        // Allary's search for the ISBN: the library has the subtitle, the
+        // site the author and the title only, and a neighbour comes first.
+        let html = r#"<a href="/products/maxime-blondeau-bioconscience?_pos=1">Maxime Blondeau - Bioconscience</a>
+            <a href="/products/maxime-blondeau-geoconscience?_pos=2">Maxime Blondeau - Géoconscience</a>"#;
+        let page = url("https://allary-editions.fr/search?type=product&q=9782370735119");
+        let links = result_links(
+            html,
+            &page,
+            "9782370735119",
+            "Géoconscience - Un nouveau regard sur le territoire",
+            "Maxime Blondeau",
+        );
+        let paths: Vec<&str> = links.iter().map(Url::path).collect();
+        assert_eq!(paths, ["/products/maxime-blondeau-geoconscience"]);
+    }
+
+    #[test]
+    fn a_result_link_with_the_whole_title_outranks_one_with_a_part() {
+        let html = r#"<a href="/livre/le-grand-voyage">Le Grand Voyage</a>
+            <a href="/livre/le-grand-voyage-recit-d-une-traversee">Le Grand Voyage : récit d'une traversée</a>"#;
+        let page = url("https://editions.example/recherche?q=x");
+        let links = result_links(
+            html,
+            &page,
+            "9782000000011",
+            "Le Grand Voyage : récit d'une traversée",
+            "",
+        );
+        let paths: Vec<&str> = links.iter().map(Url::path).collect();
+        assert_eq!(
+            paths,
+            [
+                "/livre/le-grand-voyage-recit-d-une-traversee",
+                "/livre/le-grand-voyage"
+            ]
+        );
     }
 
     #[test]

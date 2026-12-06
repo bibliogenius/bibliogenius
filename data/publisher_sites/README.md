@@ -88,7 +88,11 @@ witness opened.
 - A witness counts only while it is still in the catalogue (its page still
   shows its ISBN). When none is left, new ones are taken from the home page.
 - A search is first run on a nonsense query: a witness its answer already
-  links (a "not found" page listing the latest books) proves nothing.
+  links (a "not found" page listing the latest books) proves nothing. A
+  nonsense query that gets no page we may read (Trédaniel sends it to a page
+  robots.txt forbids) leaves one proof: the search sending the witness's
+  ISBN straight to its page, as the app takes it. Its result links are then
+  not followed.
 - Witnesses given by hand are tried first; each recipe is judged on up to 3.
 - A recipe found by the probe that fails: the site is probed again at once.
   If that probe is blocked or offline on the way, the previous one stands.
@@ -299,6 +303,21 @@ bourreau : le soupçon", and the book for "Le juge et son bourreau le
 soupçon" or its first part alone. Its result is an empty link laid over
 the card, named by its `aria-label` only, which `page::result_links` reads
 along with the link's path, text and `title`.
+
+A result link is kept when it holds most words of the title, or of one of
+its parts alone (`text::title_variants`), a part counting a little less
+than the whole. A library's title often carries the subtitle the site
+leaves out: Allary's search for the ISBN of "Géoconscience - Un nouveau
+regard sur le territoire" lists "Maxime Blondeau - Bioconscience" first,
+then "Maxime Blondeau - Géoconscience", which the whole title (one word in
+four) did not reach. The page opened must still show the ISBN.
+
+A search can also send the book's page itself. It is taken as such when
+its address carries the ISBN, or, for a search asked with the ISBN in its
+address, when the server dropped it on the way and did not land on the home
+page or a result page: results keep the query. Trédaniel sends
+`/advanced_search_result.php?keywords=978…` to `/…-p-9287.html`, named by
+an internal number.
 
 A book is `not_found` only when its sites answered. A site that did not
 answer at all (its home page neither) makes it `unreachable`, and one that

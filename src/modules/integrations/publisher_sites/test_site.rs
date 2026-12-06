@@ -29,11 +29,18 @@ pub struct FakeSite {
     pub images: HashMap<String, Vec<u8>>,
     /// How long each page takes to come.
     pub latency: Duration,
+    /// Address -> the address it redirects to (one hop).
+    pub redirects: HashMap<String, String>,
 }
 
 impl FakeSite {
     pub fn page(mut self, url: &str, html: &str) -> Self {
         self.pages.insert(url.to_owned(), html.to_owned());
+        self
+    }
+
+    pub fn redirect(mut self, from: &str, to: &str) -> Self {
+        self.redirects.insert(from.to_owned(), to.to_owned());
         self
     }
 
@@ -73,6 +80,10 @@ impl SiteFetcher for FakeSite {
     async fn get(&self, url: &Url) -> Result<Page, FetchError> {
         tokio::time::sleep(self.latency).await;
         self.gate(url)?;
+        if let Some(to) = self.redirects.get(url.as_str()) {
+            let to = Url::parse(to).map_err(|_| FetchError::Status(404))?;
+            return Box::pin(self.get(&to)).await;
+        }
         self.pages
             .get(url.as_str())
             .map(|html| Page {

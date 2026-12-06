@@ -1697,6 +1697,15 @@
       ]
     },
     {
+      "prefix": "978238135",
+      "publishers": [
+        {
+          "name": "VEGA",
+          "site": "editions-tredaniel.com"
+        }
+      ]
+    },
+    {
       "prefix": "978238163",
       "publishers": [
         {
@@ -2197,6 +2206,15 @@
         {
           "name": "Éditions du Masque",
           "site": "lemasque.com"
+        }
+      ]
+    },
+    {
+      "prefix": "97827029",
+      "publishers": [
+        {
+          "name": "Le Courrier du Livre",
+          "site": "editions-tredaniel.com"
         }
       ]
     },
@@ -3885,6 +3903,15 @@
         {
           "name": "Presses Universitaires du Midi",
           "site": "pum.univ-tlse2.fr"
+        }
+      ]
+    },
+    {
+      "prefix": "978285829",
+      "publishers": [
+        {
+          "name": "VEGA",
+          "site": "editions-tredaniel.com"
         }
       ]
     },
@@ -9139,6 +9166,13 @@
       "home": "http://www.editions-thierry-magnier.com/",
       "search": {
         "url": "https://editions-thierry-magnier.fr/catalogue?s%5Bq%5D={q}",
+        "by_isbn": true
+      }
+    },
+    "editions-tredaniel.com": {
+      "home": "https://www.editions-tredaniel.com/",
+      "search": {
+        "url": "https://www.editions-tredaniel.com/advanced_search_result.php?keywords={q}",
         "by_isbn": true
       }
     },
