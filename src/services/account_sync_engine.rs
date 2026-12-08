@@ -11,8 +11,9 @@
 //! - [`LaneTransport`] — push/pull lanes against the hub. The production impl wraps
 //!   [`AccountSyncClient`]; the tests use an in-memory stateful hub.
 //! - [`SyncStateStore`] — persists the pull cursor (hub `change_seq`) and the push
-//!   watermark (local `db_version`). The production impl is SQLite (migration 080);
-//!   the tests use an in-memory store.
+//!   watermark (local `db_version`), plus one [`PeerCursor`] per other device of
+//!   the account for the exchange over the local network. The production impl is
+//!   SQLite (migrations 080 and 109); the tests use an in-memory store.
 //!
 //! The entity type/uuid and the merge clock live INSIDE the encrypted blob (the hub's
 //! `opaque_id` is a non-invertible HMAC), so the receiver learns what to apply only
@@ -30,7 +31,7 @@ use ed25519_dalek::VerifyingKey;
 use crate::crypto::account_keys::AccountKeyBundle;
 use crate::crypto::device_registry::{DeviceEntry, DeviceRegistry};
 use crate::services::account_sync_client::{
-    AccountSyncClient, LanePush, PullResponse, PushResponse, RegistryResponse,
+    AccountSyncClient, LanePull, LanePush, PullResponse, PushResponse, RegistryResponse,
     decode_blob_standard, encode_b64url, encode_blob_standard,
 };
 
@@ -186,6 +187,24 @@ pub struct PendingLane {
     pub hlc: i64,
     /// Retries already spent, capped by [`MAX_PENDING_LANE_ATTEMPTS`].
     pub attempts: i64,
+}
+
+/// How far this device has received the lanes of one other device of its
+/// account, directly over the local network rather than through the hub.
+///
+/// The hub orders every lane of the account under one `change_seq`, which is
+/// what [`SyncStateStore::pull_cursor`] follows. A device reached directly has no
+/// such counter, so the requester keeps its position in the peer's own clocks:
+/// the peer only serves the lanes it authored, and their HLCs are its
+/// `db_version` (rows) and the cover file's mtime (covers, ADR-046). The
+/// requester holds the cursor and the serving device keeps no per-peer state.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PeerCursor {
+    /// The peer's `db_version` up to which its row lanes were received in full
+    /// (0 = from the start).
+    pub row_version: i64,
+    /// The highest cover HLC received from the peer (0 = from the start).
+    pub cover_hlc: i64,
 }
 
 /// One custom cover's bytes to publish this cycle (ADR-046, producer side).
@@ -380,6 +399,24 @@ pub trait SyncStateStore: Send + Sync {
         account_id: &str,
         fingerprint: i64,
     ) -> std::result::Result<(), SyncError>;
+    /// Where this device stands in the lanes of `peer_device_id` received over
+    /// the local network (all zeros = never received).
+    async fn peer_cursor(
+        &self,
+        account_id: &str,
+        peer_device_id: &str,
+    ) -> std::result::Result<PeerCursor, SyncError>;
+    /// Record the cursor a peer returned, once the lanes it served are applied.
+    async fn set_peer_cursor(
+        &self,
+        account_id: &str,
+        peer_device_id: &str,
+        cursor: PeerCursor,
+    ) -> std::result::Result<(), SyncError>;
+    /// Forget every peer cursor of the account, so the next exchange with each
+    /// peer starts from the start. Paired with the hub cursor reset when the
+    /// replicated table set changes (see [`replay_if_replicated_set_changed`]).
+    async fn reset_peer_cursors(&self, account_id: &str) -> std::result::Result<(), SyncError>;
     /// Highest in-ciphertext HLC already applied for a lane `(opaque_id, device_id)`
     /// (0 = never applied). The anti-rollback floor for H5: a pulled blob whose HLC
     /// is `<=` this value is a stale replay and must be rejected.
@@ -741,6 +778,260 @@ async fn forget_pending_lane(
     }
 }
 
+/// Replay the pull from the start, once, when this build replicates a type the
+/// last pull did not know.
+///
+/// The lanes of that type were skipped while this device lacked it (see the
+/// `knows` gate in [`apply_pulled_lanes`]), their floor left unraised, and
+/// nothing else re-delivers them: their sender has no reason to push them
+/// again. The replay costs one full download; lanes already applied are dropped
+/// by their floor. An account that never recorded a fingerprint (0) replays
+/// too, which is what recovers the lanes an older build gave up on.
+///
+/// Every source of the account is reset in the same step: the hub cursor and
+/// the cursor held for each device reached over the local network. The
+/// fingerprint is stored once per account, so a source that checked it on its
+/// own would consume the change, and the other sources would never replay.
+async fn replay_if_replicated_set_changed(
+    engine: &dyn MergeEngine,
+    state: &dyn SyncStateStore,
+    account_id: &str,
+) -> std::result::Result<(), SyncError> {
+    let Some(fingerprint) = engine.replicated_set_fingerprint() else {
+        return Ok(());
+    };
+    if state.replicated_set_fingerprint(account_id).await? == fingerprint {
+        return Ok(());
+    }
+    tracing::info!(
+        "the replicated table set changed since the last pull; replaying the pull \
+         from the start once"
+    );
+    state.set_pull_cursor(account_id, 0).await?;
+    state.reset_peer_cursors(account_id).await?;
+    // Last, so a failure above leaves the change unconsumed and the next cycle
+    // tries the whole reset again.
+    state
+        .set_replicated_set_fingerprint(account_id, fingerprint)
+        .await
+}
+
+/// Counters carried across the pages of one cycle's pull.
+#[derive(Debug, Default)]
+struct PullProgress {
+    /// Lanes in the retry queue, kept under [`MAX_PENDING_LANES`].
+    queued: usize,
+    /// Lanes skipped because this build does not replicate their type, logged
+    /// once at the end of the cycle.
+    skipped_unknown: usize,
+}
+
+/// Authenticate, open and apply a page of other devices' sealed lanes.
+///
+/// The checks do not depend on where the lanes came from: H3 against the
+/// verified registry, the AEAD bound to the account and the author device, the
+/// H5 per-lane floor, the ADR-058 retry queue, and covers through `cover_sink`.
+/// The hub's pull is one source; a device of the account reached directly on the
+/// local network serves the same sealed lanes and goes through the same path, so
+/// a lane received by both roads gives the result of receiving it once.
+#[allow(clippy::too_many_arguments)]
+async fn apply_pulled_lanes(
+    engine: &dyn MergeEngine,
+    bundle: &AccountKeyBundle,
+    state: &dyn SyncStateStore,
+    ctx: &SyncContext,
+    cover_sink: &dyn CoverSink,
+    lanes: &[LanePull],
+    stats: &mut SyncStats,
+    progress: &mut PullProgress,
+) -> std::result::Result<(), SyncError> {
+    let account_aad = ctx.account_id.as_bytes();
+    for lane in lanes {
+        // H3: ignore lanes from devices absent from the signed registry. A
+        // malicious hub cannot forge the registry (signed by account_auth_sk),
+        // so it cannot smuggle a lane from an unauthorized/revoked device.
+        if ctx
+            .authorized_devices
+            .as_ref()
+            .is_some_and(|reg| !reg.is_authorized(&lane.device_id))
+        {
+            continue;
+        }
+        // A blob-less tombstone (blob GC'd by the hub) cannot be applied: the
+        // opaque_id is non-invertible, so we have no entity ref. Skip it.
+        let Some(blob_b64) = lane.blob.as_deref() else {
+            continue;
+        };
+        let oid = decode_opaque_id(&lane.opaque_id)?;
+        let blob = decode_blob_standard(blob_b64).map_err(|e| SyncError::Crypto(e.to_string()))?;
+        // The sender bound its OWN device_id into the AAD at seal time; pull
+        // reports it as lane.device_id.
+        let plaintext = Zeroizing::new(
+            bundle
+                .open_entity(account_aad, &oid, lane.device_id.as_bytes(), &blob)
+                .map_err(|e| SyncError::Crypto(e.to_string()))?,
+        );
+        let frame: LaneBlob = rmp_serde::from_slice(&plaintext)
+            .map_err(|e| SyncError::Encoding(format!("bad lane frame: {e}")))?;
+        // H5 rollback detection (ADR-042 §14 / ADR-044 §7): the AEAD binds a blob
+        // to its lane but NOT to a sequence, so a hostile hub can re-serve an
+        // old-but-valid blob that still decrypts. Reject any blob whose
+        // in-ciphertext HLC does not advance past the last one we applied for
+        // this lane. This closes the cold-bootstrap / per-lane-regression gap
+        // that the monotonic pull cursor + LWW leave open: even after the cursor
+        // is reset (e.g. a forced resync) the per-lane floor persists, so a
+        // stale or duplicate blob is dropped rather than rolling the entity back.
+        let last_hlc = state
+            .lane_hlc(&ctx.account_id, &lane.opaque_id, &lane.device_id)
+            .await?;
+        if frame.h <= last_hlc {
+            continue;
+        }
+        if frame.t == COVER_ENTITY_TYPE {
+            // A custom cover lane (ADR-046): the payload is the image bytes,
+            // not a changeset. Write the file under the book uuid; the
+            // already-replicated cover_url row points the resolver at it. The
+            // HLC floor below makes this idempotent — the file is written once
+            // per content change, not on every cycle.
+            //
+            // A cover write failure (e.g. a full disk) is isolated: log and skip
+            // this lane WITHOUT raising the HLC floor, so the cover is retried on
+            // the next cycle and one bad cover never blocks row convergence.
+            if let Err(e) = cover_sink.write_cover(&frame.u, &frame.c, frame.h).await {
+                tracing::warn!(book = %frame.u, error = %e, "failed to write a synced cover; will retry next cycle");
+                continue;
+            }
+        } else {
+            // A type this build does not replicate comes from a newer build.
+            // Not a failure: skip it with its floor unraised, and the replay
+            // that follows the upgrade bringing the type applies it.
+            if !engine.knows(&frame.t) {
+                progress.skipped_unknown += 1;
+                continue;
+            }
+            let entity = EntityRef {
+                entity_type: frame.t,
+                entity_uuid: frame.u,
+            };
+            // A lane this device cannot merge is isolated, exactly as a cover
+            // lane is: log it, skip it WITHOUT raising the anti-rollback floor,
+            // and carry on with the cycle. Propagating the error instead would
+            // abort the whole cycle before the pull cursor advances, so a single
+            // unappliable entity would freeze every other lane of the account for
+            // good. The engine can refuse a merge for reasons this pipeline
+            // cannot anticipate (a changeset the local schema does not fit, a
+            // cr-sqlite connection whose per-connection state was released), and
+            // a mixed-version fleet is the normal state for users, so a refusal
+            // is an expected event rather than an exceptional one. A repair
+            // failure counts too: the changeset landed, but the entity is left in
+            // a state this cycle could not finish.
+            //
+            // The skip is deliberately loud. Silence is what let ADR-056's
+            // divergence run for seven weeks; a warning per lane plus the
+            // `failed` counter returned to the caller is the minimum that makes
+            // the condition observable.
+            //
+            // Leaving the floor unraised is what keeps the entity repairable from
+            // the sender's side: the cursor advances over this blob, but the
+            // sender's next push of the same entity arrives under a new
+            // `change_seq` and is accepted rather than discarded as a stale
+            // replay. That alone leaves the entity waiting for an edit that may
+            // never come, so on refusal the blob is ALSO queued locally and
+            // replayed on later cycles (ADR-058). The merge borrows it, so the
+            // bytes are still here to hand over, and nothing is copied on the
+            // path where the merge succeeds.
+            let change = InboundChange {
+                entity,
+                deleted: frame.d,
+                changeset: frame.c,
+            };
+            let outcome = match merge_lane(engine, &change).await {
+                Ok(outcome) => outcome,
+                Err(e) => {
+                    tracing::warn!(
+                        entity_type = %change.entity.entity_type,
+                        entity_uuid = %change.entity.entity_uuid,
+                        stage = e.stage(),
+                        error = %e.message(),
+                        "could not merge an inbound lane; skipping it and leaving the \
+                         anti-rollback floor unraised so a later push can still apply it"
+                    );
+                    stats.failed += 1;
+                    if progress.queued < MAX_PENDING_LANES {
+                        let pending = PendingLane {
+                            opaque_id: lane.opaque_id.clone(),
+                            device_id: lane.device_id.clone(),
+                            entity: change.entity,
+                            deleted: change.deleted,
+                            changeset: change.changeset,
+                            hlc: frame.h,
+                            attempts: 0,
+                        };
+                        // Best-effort, like every queue write: propagating this
+                        // would abort the cycle before the pull cursor advances
+                        // and freeze every other lane of the account, which is
+                        // the failure ADR-056 removed. Worse, the causes that
+                        // make this INSERT fail (a full disk, a locked database)
+                        // are the very ones the queue exists to survive. On
+                        // failure the lane simply falls back to waiting for its
+                        // sender, which is where it was before ADR-058.
+                        match state.put_pending_lane(&ctx.account_id, &pending).await {
+                            Ok(()) => progress.queued += 1,
+                            Err(e) => tracing::warn!(
+                                entity_type = %pending.entity.entity_type,
+                                entity_uuid = %pending.entity.entity_uuid,
+                                error = %e,
+                                "could not queue a refused lane for retry; it waits for \
+                                 its sender to push that entity again"
+                            ),
+                        }
+                    } else {
+                        // Never silently: a lane that is not queued is one this
+                        // device only recovers if its sender pushes it again.
+                        tracing::warn!(
+                            entity_type = %change.entity.entity_type,
+                            entity_uuid = %change.entity.entity_uuid,
+                            cap = MAX_PENDING_LANES,
+                            "the lane retry queue is full; this lane is not queued and \
+                             waits for its sender to push that entity again"
+                        );
+                    }
+                    continue;
+                }
+            };
+            // A changeset that materialized a row without all its NOT NULL columns
+            // came from a sender predating ADR-056. Keep the partial row (the
+            // columns it does carry are correct) but leave the anti-rollback floor
+            // where it is.
+            //
+            // This does NOT re-deliver the blob: the pull cursor advances over it
+            // like any other. What the unraised floor buys is that the sender's
+            // next push of that entity, which carries the whole row under a new
+            // `change_seq`, is accepted instead of being discarded as a stale
+            // replay. Raising the floor here would freeze the amputated row for
+            // good, since nothing ever lowers it again.
+            if !outcome.complete {
+                tracing::warn!(
+                    entity_type = %change.entity.entity_type,
+                    entity_uuid = %change.entity.entity_uuid,
+                    device = %lane.device_id,
+                    "applied an incomplete changeset: NOT NULL columns fell back to \
+                     their defaults; the anti-rollback floor is left unraised so a \
+                     complete changeset can still repair this row"
+                );
+                stats.applied += 1;
+                continue;
+            }
+        }
+        // Raise the per-lane anti-rollback floor only after a successful apply.
+        state
+            .set_lane_hlc(&ctx.account_id, &lane.opaque_id, &lane.device_id, frame.h)
+            .await?;
+        stats.applied += 1;
+    }
+    Ok(())
+}
+
 /// Run one full sync cycle: pull + apply remote lanes, then push local changes.
 ///
 /// Idempotent across cycles via the persisted cursors: pull resumes from the hub
@@ -786,35 +1077,19 @@ pub async fn sync_once_with_covers(
     let mut stats = SyncStats::default();
     let account_aad = ctx.account_id.as_bytes();
 
-    // A build replicating a type the last pull did not know replays the pull
-    // from the start, once. The lanes of that type were skipped while this
-    // device lacked it (see the `knows` gate below), their floor left unraised,
-    // and nothing else re-delivers them: their sender has no reason to push
-    // them again. The replay costs one full download; lanes already applied are
-    // dropped by their floor. An account that never recorded a fingerprint (0)
-    // replays too, which is what recovers the lanes an older build gave up on.
-    if let Some(fingerprint) = engine.replicated_set_fingerprint()
-        && state.replicated_set_fingerprint(&ctx.account_id).await? != fingerprint
-    {
-        tracing::info!(
-            "the replicated table set changed since the last pull; replaying the pull \
-             from the start once"
-        );
-        state.set_pull_cursor(&ctx.account_id, 0).await?;
-        state
-            .set_replicated_set_fingerprint(&ctx.account_id, fingerprint)
-            .await?;
-    }
+    replay_if_replicated_set_changed(engine, state, &ctx.account_id).await?;
 
     // 0. RETRY the lanes an earlier cycle pulled but could not merge (ADR-058).
     // Nothing else re-delivers them: the pull cursor advanced over them and the
     // sender's push watermark advanced too, so a transient refusal would otherwise
     // be as permanent as a definitive one.
-    let mut queued = retry_pending_lanes(engine, state, &ctx.account_id, &mut stats).await?;
+    let mut progress = PullProgress {
+        queued: retry_pending_lanes(engine, state, &ctx.account_id, &mut stats).await?,
+        skipped_unknown: 0,
+    };
 
     // 1. PULL + apply other devices' lanes, paging until the cursor stops moving.
     let mut cursor = state.pull_cursor(&ctx.account_id).await?;
-    let mut skipped_unknown = 0usize;
     loop {
         let resp = transport
             .pull(&ctx.device_id, cursor, PULL_PAGE_LIMIT)
@@ -823,190 +1098,17 @@ pub async fn sync_once_with_covers(
             break;
         }
 
-        for lane in &resp.lanes {
-            // H3: ignore lanes from devices absent from the signed registry. A
-            // malicious hub cannot forge the registry (signed by account_auth_sk),
-            // so it cannot smuggle a lane from an unauthorized/revoked device.
-            if ctx
-                .authorized_devices
-                .as_ref()
-                .is_some_and(|reg| !reg.is_authorized(&lane.device_id))
-            {
-                continue;
-            }
-            // A blob-less tombstone (blob GC'd by the hub) cannot be applied: the
-            // opaque_id is non-invertible, so we have no entity ref. Skip it.
-            let Some(blob_b64) = lane.blob.as_deref() else {
-                continue;
-            };
-            let oid = decode_opaque_id(&lane.opaque_id)?;
-            let blob =
-                decode_blob_standard(blob_b64).map_err(|e| SyncError::Crypto(e.to_string()))?;
-            // The sender bound its OWN device_id into the AAD at seal time; pull
-            // reports it as lane.device_id.
-            let plaintext = Zeroizing::new(
-                bundle
-                    .open_entity(account_aad, &oid, lane.device_id.as_bytes(), &blob)
-                    .map_err(|e| SyncError::Crypto(e.to_string()))?,
-            );
-            let frame: LaneBlob = rmp_serde::from_slice(&plaintext)
-                .map_err(|e| SyncError::Encoding(format!("bad lane frame: {e}")))?;
-            // H5 rollback detection (ADR-042 §14 / ADR-044 §7): the AEAD binds a blob
-            // to its lane but NOT to a sequence, so a hostile hub can re-serve an
-            // old-but-valid blob that still decrypts. Reject any blob whose
-            // in-ciphertext HLC does not advance past the last one we applied for
-            // this lane. This closes the cold-bootstrap / per-lane-regression gap
-            // that the monotonic pull cursor + LWW leave open: even after the cursor
-            // is reset (e.g. a forced resync) the per-lane floor persists, so a
-            // stale or duplicate blob is dropped rather than rolling the entity back.
-            let last_hlc = state
-                .lane_hlc(&ctx.account_id, &lane.opaque_id, &lane.device_id)
-                .await?;
-            if frame.h <= last_hlc {
-                continue;
-            }
-            if frame.t == COVER_ENTITY_TYPE {
-                // A custom cover lane (ADR-046): the payload is the image bytes,
-                // not a changeset. Write the file under the book uuid; the
-                // already-replicated cover_url row points the resolver at it. The
-                // HLC floor below makes this idempotent — the file is written once
-                // per content change, not on every cycle.
-                //
-                // A cover write failure (e.g. a full disk) is isolated: log and skip
-                // this lane WITHOUT raising the HLC floor, so the cover is retried on
-                // the next cycle and one bad cover never blocks row convergence.
-                if let Err(e) = cover_sink.write_cover(&frame.u, &frame.c, frame.h).await {
-                    tracing::warn!(book = %frame.u, error = %e, "failed to write a synced cover; will retry next cycle");
-                    continue;
-                }
-            } else {
-                // A type this build does not replicate comes from a newer build.
-                // Not a failure: skip it with its floor unraised, and the replay
-                // that follows the upgrade bringing the type applies it.
-                if !engine.knows(&frame.t) {
-                    skipped_unknown += 1;
-                    continue;
-                }
-                let entity = EntityRef {
-                    entity_type: frame.t,
-                    entity_uuid: frame.u,
-                };
-                // A lane this device cannot merge is isolated, exactly as a cover
-                // lane is: log it, skip it WITHOUT raising the anti-rollback floor,
-                // and carry on with the cycle. Propagating the error instead would
-                // abort the whole cycle before the pull cursor advances, so a single
-                // unappliable entity would freeze every other lane of the account for
-                // good. The engine can refuse a merge for reasons this pipeline
-                // cannot anticipate (a changeset the local schema does not fit, a
-                // cr-sqlite connection whose per-connection state was released), and
-                // a mixed-version fleet is the normal state for users, so a refusal
-                // is an expected event rather than an exceptional one. A repair
-                // failure counts too: the changeset landed, but the entity is left in
-                // a state this cycle could not finish.
-                //
-                // The skip is deliberately loud. Silence is what let ADR-056's
-                // divergence run for seven weeks; a warning per lane plus the
-                // `failed` counter returned to the caller is the minimum that makes
-                // the condition observable.
-                //
-                // Leaving the floor unraised is what keeps the entity repairable from
-                // the sender's side: the cursor advances over this blob, but the
-                // sender's next push of the same entity arrives under a new
-                // `change_seq` and is accepted rather than discarded as a stale
-                // replay. That alone leaves the entity waiting for an edit that may
-                // never come, so on refusal the blob is ALSO queued locally and
-                // replayed on later cycles (ADR-058). The merge borrows it, so the
-                // bytes are still here to hand over, and nothing is copied on the
-                // path where the merge succeeds.
-                let change = InboundChange {
-                    entity,
-                    deleted: frame.d,
-                    changeset: frame.c,
-                };
-                let outcome = match merge_lane(engine, &change).await {
-                    Ok(outcome) => outcome,
-                    Err(e) => {
-                        tracing::warn!(
-                            entity_type = %change.entity.entity_type,
-                            entity_uuid = %change.entity.entity_uuid,
-                            stage = e.stage(),
-                            error = %e.message(),
-                            "could not merge an inbound lane; skipping it and leaving the \
-                             anti-rollback floor unraised so a later push can still apply it"
-                        );
-                        stats.failed += 1;
-                        if queued < MAX_PENDING_LANES {
-                            let pending = PendingLane {
-                                opaque_id: lane.opaque_id.clone(),
-                                device_id: lane.device_id.clone(),
-                                entity: change.entity,
-                                deleted: change.deleted,
-                                changeset: change.changeset,
-                                hlc: frame.h,
-                                attempts: 0,
-                            };
-                            // Best-effort, like every queue write: propagating this
-                            // would abort the cycle before the pull cursor advances
-                            // and freeze every other lane of the account, which is
-                            // the failure ADR-056 removed. Worse, the causes that
-                            // make this INSERT fail (a full disk, a locked database)
-                            // are the very ones the queue exists to survive. On
-                            // failure the lane simply falls back to waiting for its
-                            // sender, which is where it was before ADR-058.
-                            match state.put_pending_lane(&ctx.account_id, &pending).await {
-                                Ok(()) => queued += 1,
-                                Err(e) => tracing::warn!(
-                                    entity_type = %pending.entity.entity_type,
-                                    entity_uuid = %pending.entity.entity_uuid,
-                                    error = %e,
-                                    "could not queue a refused lane for retry; it waits for \
-                                     its sender to push that entity again"
-                                ),
-                            }
-                        } else {
-                            // Never silently: a lane that is not queued is one this
-                            // device only recovers if its sender pushes it again.
-                            tracing::warn!(
-                                entity_type = %change.entity.entity_type,
-                                entity_uuid = %change.entity.entity_uuid,
-                                cap = MAX_PENDING_LANES,
-                                "the lane retry queue is full; this lane is not queued and \
-                                 waits for its sender to push that entity again"
-                            );
-                        }
-                        continue;
-                    }
-                };
-                // A changeset that materialized a row without all its NOT NULL columns
-                // came from a sender predating ADR-056. Keep the partial row (the
-                // columns it does carry are correct) but leave the anti-rollback floor
-                // where it is.
-                //
-                // This does NOT re-deliver the blob: the pull cursor advances over it
-                // like any other. What the unraised floor buys is that the sender's
-                // next push of that entity, which carries the whole row under a new
-                // `change_seq`, is accepted instead of being discarded as a stale
-                // replay. Raising the floor here would freeze the amputated row for
-                // good, since nothing ever lowers it again.
-                if !outcome.complete {
-                    tracing::warn!(
-                        entity_type = %change.entity.entity_type,
-                        entity_uuid = %change.entity.entity_uuid,
-                        device = %lane.device_id,
-                        "applied an incomplete changeset: NOT NULL columns fell back to \
-                         their defaults; the anti-rollback floor is left unraised so a \
-                         complete changeset can still repair this row"
-                    );
-                    stats.applied += 1;
-                    continue;
-                }
-            }
-            // Raise the per-lane anti-rollback floor only after a successful apply.
-            state
-                .set_lane_hlc(&ctx.account_id, &lane.opaque_id, &lane.device_id, frame.h)
-                .await?;
-            stats.applied += 1;
-        }
+        apply_pulled_lanes(
+            engine,
+            bundle,
+            state,
+            ctx,
+            cover_sink,
+            &resp.lanes,
+            &mut stats,
+            &mut progress,
+        )
+        .await?;
 
         let advanced = resp.next_cursor > cursor;
         cursor = resp.next_cursor;
@@ -1020,9 +1122,9 @@ pub async fn sync_once_with_covers(
 
     // One line per cycle rather than one per lane: a device behind on the app
     // version shows up in the logs without flooding them.
-    if skipped_unknown > 0 {
+    if progress.skipped_unknown > 0 {
         tracing::info!(
-            skipped = skipped_unknown,
+            skipped = progress.skipped_unknown,
             "skipped lanes of types this build does not replicate yet; they apply \
              after the upgrade that brings them"
         );
@@ -1402,6 +1504,76 @@ impl SyncStateStore for DbSyncStateStore {
             .await
     }
 
+    async fn peer_cursor(
+        &self,
+        account_id: &str,
+        peer_device_id: &str,
+    ) -> std::result::Result<PeerCursor, SyncError> {
+        let row = self
+            .db
+            .query_one(Statement::from_sql_and_values(
+                self.db.get_database_backend(),
+                "SELECT row_version, cover_hlc FROM account_peer_cursor \
+                 WHERE account_id = ? AND peer_device_id = ?",
+                [account_id.into(), peer_device_id.into()],
+            ))
+            .await
+            .map_err(|e| SyncError::State(e.to_string()))?;
+        let Some(r) = row else {
+            return Ok(PeerCursor::default());
+        };
+        Ok(PeerCursor {
+            row_version: r
+                .try_get("", "row_version")
+                .map_err(|e| SyncError::State(e.to_string()))?,
+            cover_hlc: r
+                .try_get("", "cover_hlc")
+                .map_err(|e| SyncError::State(e.to_string()))?,
+        })
+    }
+
+    async fn set_peer_cursor(
+        &self,
+        account_id: &str,
+        peer_device_id: &str,
+        cursor: PeerCursor,
+    ) -> std::result::Result<(), SyncError> {
+        // A plain overwrite, not a MAX: the requester stores what the peer
+        // answered, and a peer whose clock went back (a restored database)
+        // must be able to bring the cursor down with it.
+        self.db
+            .execute(Statement::from_sql_and_values(
+                self.db.get_database_backend(),
+                "INSERT INTO account_peer_cursor \
+                 (account_id, peer_device_id, row_version, cover_hlc, updated_at) \
+                 VALUES (?, ?, ?, ?, datetime('now')) \
+                 ON CONFLICT(account_id, peer_device_id) DO UPDATE SET \
+                 row_version = excluded.row_version, cover_hlc = excluded.cover_hlc, \
+                 updated_at = datetime('now')",
+                [
+                    account_id.into(),
+                    peer_device_id.into(),
+                    cursor.row_version.into(),
+                    cursor.cover_hlc.into(),
+                ],
+            ))
+            .await
+            .map_err(|e| SyncError::State(e.to_string()))?;
+        Ok(())
+    }
+
+    async fn reset_peer_cursors(&self, account_id: &str) -> std::result::Result<(), SyncError> {
+        self.db
+            .execute(Statement::from_sql_and_values(
+                self.db.get_database_backend(),
+                "DELETE FROM account_peer_cursor WHERE account_id = ?",
+                [account_id.into()],
+            ))
+            .await
+            .map_err(|e| SyncError::State(e.to_string()))?;
+        Ok(())
+    }
+
     async fn lane_hlc(
         &self,
         account_id: &str,
@@ -1585,6 +1757,8 @@ mod tests {
         lane: Mutex<HashMap<(String, String, String), i64>>,
         // Retry queue (ADR-058), insertion-ordered like the SQLite one.
         pending: Mutex<Vec<(String, PendingLane)>>,
+        // key: (account_id, peer_device_id) -> local-network cursor.
+        peers: Mutex<HashMap<(String, String), PeerCursor>>,
     }
 
     #[async_trait]
@@ -1645,6 +1819,37 @@ mod tests {
                 .lock()
                 .unwrap()
                 .insert(account_id.to_string(), fingerprint);
+            Ok(())
+        }
+        async fn peer_cursor(
+            &self,
+            account_id: &str,
+            peer_device_id: &str,
+        ) -> std::result::Result<PeerCursor, SyncError> {
+            let key = (account_id.to_string(), peer_device_id.to_string());
+            Ok(self
+                .peers
+                .lock()
+                .unwrap()
+                .get(&key)
+                .copied()
+                .unwrap_or_default())
+        }
+        async fn set_peer_cursor(
+            &self,
+            account_id: &str,
+            peer_device_id: &str,
+            cursor: PeerCursor,
+        ) -> std::result::Result<(), SyncError> {
+            let key = (account_id.to_string(), peer_device_id.to_string());
+            self.peers.lock().unwrap().insert(key, cursor);
+            Ok(())
+        }
+        async fn reset_peer_cursors(&self, account_id: &str) -> std::result::Result<(), SyncError> {
+            self.peers
+                .lock()
+                .unwrap()
+                .retain(|(acct, _), _| acct != account_id);
             Ok(())
         }
         async fn lane_hlc(
@@ -1852,6 +2057,9 @@ mod tests {
         // Records every (entity_type, entity_uuid) sync_once passed to
         // repair_after_apply, so a test can assert the hook fires per applied change.
         repaired: Mutex<Vec<(String, String)>>,
+        // What `replicated_set_fingerprint` answers; `None` like an engine without
+        // a fixed table set, unless a test plays an upgrade.
+        fingerprint: Mutex<Option<i64>>,
     }
 
     impl FakeEngine {
@@ -1862,6 +2070,7 @@ mod tests {
                 version: Mutex::new(0),
                 store: Mutex::new(HashMap::new()),
                 repaired: Mutex::new(Vec::new()),
+                fingerprint: Mutex::new(None),
             }
         }
 
@@ -1974,6 +2183,10 @@ mod tests {
                 .unwrap()
                 .push((entity_type.to_string(), entity_uuid.to_string()));
             Ok(())
+        }
+
+        fn replicated_set_fingerprint(&self) -> Option<i64> {
+            *self.fingerprint.lock().unwrap()
         }
     }
 
@@ -2978,6 +3191,57 @@ mod tests {
         );
     }
 
+    /// A build that replicates a new table replays the pull once from every
+    /// source: the hub and each device reached over the local network. The
+    /// fingerprint is stored once per account, so whichever source runs first
+    /// must reset every cursor before recording it, or the other never replays.
+    #[tokio::test]
+    async fn a_replicated_set_change_resets_every_cursor_of_the_account_once() {
+        let hub = MemHub::default();
+        let engine = FakeEngine::new("devA");
+        let state = MemState::default();
+        let bundle = AccountKeyBundle::generate();
+        let near = PeerCursor {
+            row_version: 3,
+            cover_hlc: 1_700_000_000,
+        };
+        state.set_pull_cursor("acct-1", 5).await.unwrap();
+        state.set_peer_cursor("acct-1", "devB", near).await.unwrap();
+        state.set_peer_cursor("acct-1", "devC", near).await.unwrap();
+        state.set_peer_cursor("acct-2", "devB", near).await.unwrap();
+
+        // An upgrade: the engine now replicates a set the account never recorded.
+        *engine.fingerprint.lock().unwrap() = Some(42);
+        sync_once(&hub, &engine, &bundle, &state, &ctx("devA"))
+            .await
+            .unwrap();
+
+        assert_eq!(state.pull_cursor("acct-1").await.unwrap(), 0);
+        for peer in ["devB", "devC"] {
+            assert_eq!(
+                state.peer_cursor("acct-1", peer).await.unwrap(),
+                PeerCursor::default(),
+                "peer {peer} is pulled again from the start"
+            );
+        }
+        assert_eq!(
+            state.peer_cursor("acct-2", "devB").await.unwrap(),
+            near,
+            "another account's cursors are left alone"
+        );
+        assert_eq!(
+            state.replicated_set_fingerprint("acct-1").await.unwrap(),
+            42
+        );
+
+        // Once recorded, the next cycle does not replay again.
+        state.set_peer_cursor("acct-1", "devB", near).await.unwrap();
+        sync_once(&hub, &engine, &bundle, &state, &ctx("devA"))
+            .await
+            .unwrap();
+        assert_eq!(state.peer_cursor("acct-1", "devB").await.unwrap(), near);
+    }
+
     #[tokio::test]
     async fn db_sync_state_store_roundtrips() {
         use sea_orm::{ConnectOptions, Database};
@@ -3026,6 +3290,19 @@ mod tests {
         .await
         .unwrap();
 
+        db.execute(Statement::from_string(
+            db.get_database_backend(),
+            // Migration 109.
+            "CREATE TABLE account_peer_cursor (account_id TEXT NOT NULL, \
+             peer_device_id TEXT NOT NULL, \
+             row_version INTEGER NOT NULL DEFAULT 0, \
+             cover_hlc INTEGER NOT NULL DEFAULT 0, updated_at TEXT, \
+             PRIMARY KEY (account_id, peer_device_id))"
+                .to_owned(),
+        ))
+        .await
+        .unwrap();
+
         let store = DbSyncStateStore::new(db);
 
         // Unknown account defaults to 0.
@@ -3063,6 +3340,44 @@ mod tests {
         // Distinct accounts are isolated.
         assert_eq!(store.pull_cursor("acct-2").await.unwrap(), 0);
         assert_eq!(store.replicated_set_fingerprint("acct-2").await.unwrap(), 0);
+
+        // Peer cursors (local network): zero until recorded, one per peer, and
+        // a reset forgets every peer of that account only.
+        assert_eq!(
+            store.peer_cursor("acct-1", "devB").await.unwrap(),
+            PeerCursor::default()
+        );
+        let at_b = PeerCursor {
+            row_version: 12,
+            cover_hlc: 1_700_000_000,
+        };
+        store.set_peer_cursor("acct-1", "devB", at_b).await.unwrap();
+        assert_eq!(store.peer_cursor("acct-1", "devB").await.unwrap(), at_b);
+        // Upsert on the same peer replaces both halves.
+        let further = PeerCursor {
+            row_version: 15,
+            cover_hlc: 1_700_000_100,
+        };
+        store
+            .set_peer_cursor("acct-1", "devB", further)
+            .await
+            .unwrap();
+        assert_eq!(store.peer_cursor("acct-1", "devB").await.unwrap(), further);
+        store.set_peer_cursor("acct-1", "devC", at_b).await.unwrap();
+        store.set_peer_cursor("acct-2", "devB", at_b).await.unwrap();
+        assert_eq!(store.peer_cursor("acct-1", "devC").await.unwrap(), at_b);
+        store.reset_peer_cursors("acct-1").await.unwrap();
+        assert_eq!(
+            store.peer_cursor("acct-1", "devB").await.unwrap(),
+            PeerCursor::default()
+        );
+        assert_eq!(
+            store.peer_cursor("acct-1", "devC").await.unwrap(),
+            PeerCursor::default()
+        );
+        assert_eq!(store.peer_cursor("acct-2", "devB").await.unwrap(), at_b);
+        // The hub cursor is a different source and survives a peer reset.
+        assert_eq!(store.pull_cursor("acct-1").await.unwrap(), 9);
 
         // Per-lane HLC store (H5): unknown lane defaults to 0, then roundtrips,
         // and distinct lanes / accounts stay isolated.

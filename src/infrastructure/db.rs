@@ -2734,6 +2734,29 @@ pub async fn run_migrations(db: &DatabaseConnection) -> Result<(), DbErr> {
     // pruner and the delta reader failed the same way.
     migrate_operation_log_text_entity_id(db).await?;
 
+    // Migration 109: how far this device has received the lanes of each other
+    // device of its account directly over the local network. The hub orders the
+    // account's lanes under one `change_seq` (`account_sync_state.pull_cursor`);
+    // a device reached directly has no such counter, so the requester keeps its
+    // position in that peer's own clocks: its `db_version` for row lanes and the
+    // highest cover mtime for cover lanes (ADR-046). One row per peer, written by
+    // the requester only. Device-local like `account_lane_hlc`: deliberately NOT a
+    // CRR, and additive.
+    let _ = db
+        .execute(Statement::from_string(
+            db.get_database_backend(),
+            r#"CREATE TABLE IF NOT EXISTS account_peer_cursor (
+            account_id TEXT NOT NULL,
+            peer_device_id TEXT NOT NULL,
+            row_version INTEGER NOT NULL DEFAULT 0,
+            cover_hlc INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT,
+            PRIMARY KEY (account_id, peer_device_id)
+        )"#
+            .to_owned(),
+        ))
+        .await;
+
     Ok(())
 }
 
