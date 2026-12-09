@@ -4040,26 +4040,17 @@ mod tests {
         upgraded.finalize().await.unwrap();
     }
 
-    // A backup restored in Replace mode swaps the whole database file. The
-    // account session, the cr-sqlite clocks and the sync watermarks all go back
-    // to the day of the backup, while the device keeps its device id. Its next
-    // lanes then carry an HLC (the local `db_version`) below the anti-rollback
-    // floor the other devices recorded for it, and they drop them as replays.
-    //
-    // The restore is played for real: device B lives in a file, `VACUUM INTO`
-    // takes the backup exactly as the backup writer does, and B reopens on it.
-    // Its sync state is the SQLite store in the same file, so it goes back too.
+    // A device whose database is a file, as on a real install, so that a backup
+    // can be taken from it and restored over it.
     #[cfg(feature = "crsqlite")]
-    #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "known defect: a restored device's clock is below the floors its peers hold"]
-    async fn real_crsqlite_a_restored_device_still_converges_with_its_peers() {
-        use crate::services::crsqlite_engine::CrSqliteMergeEngine;
+    mod file_device {
+        pub(super) use crate::services::crsqlite_engine::CrSqliteMergeEngine;
         use sea_orm::{ActiveModelTrait, ConnectionTrait, Set, SqlxSqliteConnector, Statement};
         use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 
         // What a boot does on an enrolled device: open the file with the
         // extension, migrate, promote the replicated tables.
-        async fn open_file(path: &std::path::Path) -> CrSqliteMergeEngine {
+        pub(super) async fn open_file(path: &std::path::Path) -> CrSqliteMergeEngine {
             let opts = SqliteConnectOptions::new()
                 .filename(path)
                 .create_if_missing(true)
@@ -4082,7 +4073,24 @@ mod tests {
                 .unwrap();
             CrSqliteMergeEngine::new(db)
         }
-        async fn add_book(eng: &CrSqliteMergeEngine, uuid: &str, title: &str) {
+        // What signing out does to the database: the replicated tables go back
+        // to plain tables and the session goes. The sync watermarks stay.
+        pub(super) async fn sign_out(eng: &CrSqliteMergeEngine) {
+            crate::infrastructure::crsqlite_crr::teardown_crrs(eng.db())
+                .await
+                .unwrap();
+            crate::services::account_session_service::clear(eng.db())
+                .await
+                .unwrap();
+        }
+        // What joining the account again does, restart included: the tables are
+        // promoted again. The caller then syncs under a new device id.
+        pub(super) async fn join_again(eng: &CrSqliteMergeEngine) {
+            crate::infrastructure::crsqlite_crr::setup_crrs(eng.db())
+                .await
+                .unwrap();
+        }
+        pub(super) async fn add_book(eng: &CrSqliteMergeEngine, uuid: &str, title: &str) {
             crate::models::book::ActiveModel {
                 id: Set(uuid.to_owned()),
                 title: Set(title.to_owned()),
@@ -4094,7 +4102,7 @@ mod tests {
             .await
             .unwrap();
         }
-        async fn set_title(eng: &CrSqliteMergeEngine, uuid: &str, title: &str) {
+        pub(super) async fn set_title(eng: &CrSqliteMergeEngine, uuid: &str, title: &str) {
             eng.db()
                 .execute(Statement::from_sql_and_values(
                     eng.db().get_database_backend(),
@@ -4105,7 +4113,7 @@ mod tests {
                 .unwrap();
         }
         // Every book as `(uuid, title)`, ordered: what two devices must agree on.
-        async fn books(eng: &CrSqliteMergeEngine) -> Vec<(String, String)> {
+        pub(super) async fn books(eng: &CrSqliteMergeEngine) -> Vec<(String, String)> {
             let rows = eng
                 .db()
                 .query_all(Statement::from_string(
@@ -4123,6 +4131,23 @@ mod tests {
                 })
                 .collect()
         }
+    }
+
+    // A backup restored in Replace mode swaps the whole database file. The
+    // account session, the cr-sqlite clocks and the sync watermarks all go back
+    // to the day of the backup, while the device keeps its device id. Its next
+    // lanes then carry an HLC (the local `db_version`) below the anti-rollback
+    // floor the other devices recorded for it, and they drop them as replays.
+    //
+    // The restore is played for real: device B lives in a file, `VACUUM INTO`
+    // takes the backup exactly as the backup writer does, and B reopens on it.
+    // Its sync state is the SQLite store in the same file, so it goes back too.
+    #[cfg(feature = "crsqlite")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "known defect: a restored device's clock is below the floors its peers hold"]
+    async fn real_crsqlite_a_restored_device_still_converges_with_its_peers() {
+        use file_device::*;
+        use sea_orm::ConnectionTrait;
 
         let dir = tempfile::tempdir().unwrap();
         let live = dir.path().join("device-b.db");
@@ -4199,6 +4224,187 @@ mod tests {
             a_got_the_edit && on_a == on_b,
             "A must receive the edit B made after its restore, and the two devices \
              must hold the same books; A holds {on_a:?}, B holds {on_b:?}"
+        );
+
+        eng_a.finalize().await.unwrap();
+        eng_b.finalize().await.unwrap();
+    }
+
+    // The way out offered to a user whose restore is refused while signed in:
+    // sign out, restore, join the account again. A backup taken while signed in
+    // brings the session back with it, so the user signs out once more on the
+    // restored database, then joins again and gets a new device id. The other
+    // devices hold no floor for that id; what remains from the backup is the
+    // push watermark, while the promotion restarts the clock.
+    //
+    // Returns what A and B hold at the end, and the clocks seen on the way.
+    #[cfg(feature = "crsqlite")]
+    async fn restore_then_join_again(
+        edit_before_first_sync: bool,
+    ) -> (Vec<(String, String)>, Vec<(String, String)>, String) {
+        use file_device::*;
+        use sea_orm::ConnectionTrait;
+
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("device-b.db");
+        let backup = dir.path().join("device-b-backup.db");
+
+        let bundle = Arc::new(AccountKeyBundle::generate());
+        let hub = Arc::new(MemHub::default());
+        let eng_a = CrSqliteMergeEngine::open_real_schema_in_memory()
+            .await
+            .unwrap();
+        let state_a = MemState::default();
+        let eng_b = open_file(&live).await;
+        let state_b = DbSyncStateStore::new(eng_b.db().clone());
+
+        // B works for a while, both devices sync, and B takes its backup.
+        add_book(&eng_b, "book-1", "first title").await;
+        for n in 1..=3 {
+            set_title(&eng_b, "book-1", &format!("edit {n} before the backup")).await;
+        }
+        sync_once(&*hub, &eng_b, &bundle, &state_b, &ctx("devB"))
+            .await
+            .unwrap();
+        sync_once(&*hub, &eng_a, &bundle, &state_a, &ctx("devA"))
+            .await
+            .unwrap();
+        eng_b
+            .db()
+            .execute_unprepared(&format!("VACUUM INTO '{}'", backup.display()))
+            .await
+            .unwrap();
+
+        // More work after the backup, synced as well.
+        for n in 1..=5 {
+            set_title(&eng_b, "book-1", &format!("edit {n} after the backup")).await;
+        }
+        add_book(&eng_b, "book-2", "added after the backup").await;
+        sync_once(&*hub, &eng_b, &bundle, &state_b, &ctx("devB"))
+            .await
+            .unwrap();
+        sync_once(&*hub, &eng_a, &bundle, &state_a, &ctx("devA"))
+            .await
+            .unwrap();
+
+        // The restore, then sign-out and a new enrollment on the restored file.
+        eng_b.finalize().await.unwrap();
+        drop(state_b);
+        drop(eng_b);
+        let eng_b = open_file(&backup).await;
+        let state_b = DbSyncStateStore::new(eng_b.db().clone());
+        let clock_restored = eng_b.local_version().await.unwrap();
+        sign_out(&eng_b).await;
+        join_again(&eng_b).await;
+        let clock_joined = eng_b.local_version().await.unwrap();
+        let watermark = state_b.push_version("acct-1").await.unwrap();
+
+        if !edit_before_first_sync {
+            sync_once(&*hub, &eng_b, &bundle, &state_b, &ctx("devB2"))
+                .await
+                .unwrap();
+            sync_once(&*hub, &eng_a, &bundle, &state_a, &ctx("devA"))
+                .await
+                .unwrap();
+        }
+        set_title(&eng_b, "book-1", "edited after the restore").await;
+        let clock_edited = eng_b.local_version().await.unwrap();
+        for _ in 0..2 {
+            sync_once(&*hub, &eng_b, &bundle, &state_b, &ctx("devB2"))
+                .await
+                .unwrap();
+            sync_once(&*hub, &eng_a, &bundle, &state_a, &ctx("devA"))
+                .await
+                .unwrap();
+        }
+
+        let on_a = books(&eng_a).await;
+        let on_b = books(&eng_b).await;
+        let clocks = format!(
+            "clock of the restored file {clock_restored}, after joining again {clock_joined}, \
+             after the edit {clock_edited}; push watermark kept from the backup {watermark}"
+        );
+        eng_a.finalize().await.unwrap();
+        eng_b.finalize().await.unwrap();
+        (on_a, on_b, clocks)
+    }
+
+    #[cfg(feature = "crsqlite")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "known defect: joining again restarts the clock under a push watermark that stays"]
+    async fn real_crsqlite_a_device_restored_then_joined_again_converges_edit_first() {
+        let (on_a, on_b, clocks) = restore_then_join_again(true).await;
+        let edit = ("book-1".to_owned(), "edited after the restore".to_owned());
+        assert!(
+            on_a.contains(&edit) && on_a == on_b,
+            "A must receive the edit made after the restore and both devices must hold \
+             the same books; A holds {on_a:?}, B holds {on_b:?} ({clocks})"
+        );
+    }
+
+    #[cfg(feature = "crsqlite")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn real_crsqlite_a_device_restored_then_joined_again_converges_sync_first() {
+        let (on_a, on_b, clocks) = restore_then_join_again(false).await;
+        let edit = ("book-1".to_owned(), "edited after the restore".to_owned());
+        assert!(
+            on_a.contains(&edit) && on_a == on_b,
+            "A must receive the edit made after the restore and both devices must hold \
+             the same books; A holds {on_a:?}, B holds {on_b:?} ({clocks})"
+        );
+    }
+
+    // No restore here: what a device changed while signed out must reach the
+    // others once it joins the account again.
+    #[cfg(feature = "crsqlite")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "known defect: joining again restarts the clock under a push watermark that stays"]
+    async fn real_crsqlite_changes_made_signed_out_reach_the_peers_after_joining_again() {
+        use file_device::*;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = Arc::new(AccountKeyBundle::generate());
+        let hub = Arc::new(MemHub::default());
+        let eng_a = CrSqliteMergeEngine::open_real_schema_in_memory()
+            .await
+            .unwrap();
+        let state_a = MemState::default();
+        let eng_b = open_file(&dir.path().join("device-b.db")).await;
+        let state_b = DbSyncStateStore::new(eng_b.db().clone());
+
+        add_book(&eng_b, "book-1", "first title").await;
+        for n in 1..=3 {
+            set_title(&eng_b, "book-1", &format!("edit {n} while signed in")).await;
+        }
+        sync_once(&*hub, &eng_b, &bundle, &state_b, &ctx("devB"))
+            .await
+            .unwrap();
+        sync_once(&*hub, &eng_a, &bundle, &state_a, &ctx("devA"))
+            .await
+            .unwrap();
+
+        sign_out(&eng_b).await;
+        set_title(&eng_b, "book-1", "edited while signed out").await;
+        add_book(&eng_b, "book-2", "added while signed out").await;
+        join_again(&eng_b).await;
+        let clock_joined = eng_b.local_version().await.unwrap();
+        let watermark = state_b.push_version("acct-1").await.unwrap();
+
+        for _ in 0..2 {
+            sync_once(&*hub, &eng_b, &bundle, &state_b, &ctx("devB2"))
+                .await
+                .unwrap();
+            sync_once(&*hub, &eng_a, &bundle, &state_a, &ctx("devA"))
+                .await
+                .unwrap();
+        }
+
+        let on_a = books(&eng_a).await;
+        let on_b = books(&eng_b).await;
+        assert!(
+            on_a == on_b,
+            "both devices must hold the same books; A holds {on_a:?}, B holds {on_b:?} \
+             (clock after joining again {clock_joined}, push watermark kept {watermark})"
         );
 
         eng_a.finalize().await.unwrap();
