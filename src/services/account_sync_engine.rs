@@ -4039,4 +4039,169 @@ mod tests {
         newer.finalize().await.unwrap();
         upgraded.finalize().await.unwrap();
     }
+
+    // A backup restored in Replace mode swaps the whole database file. The
+    // account session, the cr-sqlite clocks and the sync watermarks all go back
+    // to the day of the backup, while the device keeps its device id. Its next
+    // lanes then carry an HLC (the local `db_version`) below the anti-rollback
+    // floor the other devices recorded for it, and they drop them as replays.
+    //
+    // The restore is played for real: device B lives in a file, `VACUUM INTO`
+    // takes the backup exactly as the backup writer does, and B reopens on it.
+    // Its sync state is the SQLite store in the same file, so it goes back too.
+    #[cfg(feature = "crsqlite")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "known defect: a restored device's clock is below the floors its peers hold"]
+    async fn real_crsqlite_a_restored_device_still_converges_with_its_peers() {
+        use crate::services::crsqlite_engine::CrSqliteMergeEngine;
+        use sea_orm::{ActiveModelTrait, ConnectionTrait, Set, SqlxSqliteConnector, Statement};
+        use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+
+        // What a boot does on an enrolled device: open the file with the
+        // extension, migrate, promote the replicated tables.
+        async fn open_file(path: &std::path::Path) -> CrSqliteMergeEngine {
+            let opts = SqliteConnectOptions::new()
+                .filename(path)
+                .create_if_missing(true)
+                .extension_with_entrypoint(
+                    crate::infrastructure::crsqlite_dynamic::vendored_extension_path(),
+                    "sqlite3_crsqlite_init",
+                );
+            let pool = SqlitePoolOptions::new()
+                .max_connections(1)
+                .min_connections(1)
+                .idle_timeout(None)
+                .max_lifetime(None)
+                .connect_with(opts)
+                .await
+                .unwrap();
+            let db = SqlxSqliteConnector::from_sqlx_sqlite_pool(pool);
+            crate::db::run_migrations(&db).await.unwrap();
+            crate::infrastructure::crsqlite_crr::setup_crrs(&db)
+                .await
+                .unwrap();
+            CrSqliteMergeEngine::new(db)
+        }
+        async fn add_book(eng: &CrSqliteMergeEngine, uuid: &str, title: &str) {
+            crate::models::book::ActiveModel {
+                id: Set(uuid.to_owned()),
+                title: Set(title.to_owned()),
+                created_at: Set("2026-06-29T00:00:00Z".to_owned()),
+                updated_at: Set("2026-06-29T00:00:00Z".to_owned()),
+                ..Default::default()
+            }
+            .insert(eng.db())
+            .await
+            .unwrap();
+        }
+        async fn set_title(eng: &CrSqliteMergeEngine, uuid: &str, title: &str) {
+            eng.db()
+                .execute(Statement::from_sql_and_values(
+                    eng.db().get_database_backend(),
+                    "UPDATE books SET title = ? WHERE uuid = ?",
+                    [title.into(), uuid.into()],
+                ))
+                .await
+                .unwrap();
+        }
+        // Every book as `(uuid, title)`, ordered: what two devices must agree on.
+        async fn books(eng: &CrSqliteMergeEngine) -> Vec<(String, String)> {
+            let rows = eng
+                .db()
+                .query_all(Statement::from_string(
+                    eng.db().get_database_backend(),
+                    "SELECT uuid, title FROM books ORDER BY uuid".to_owned(),
+                ))
+                .await
+                .unwrap();
+            rows.iter()
+                .map(|r| {
+                    (
+                        r.try_get("", "uuid").unwrap(),
+                        r.try_get("", "title").unwrap(),
+                    )
+                })
+                .collect()
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("device-b.db");
+        let backup = dir.path().join("device-b-backup.db");
+
+        let bundle = Arc::new(AccountKeyBundle::generate());
+        let hub = Arc::new(MemHub::default());
+        let eng_a = CrSqliteMergeEngine::open_real_schema_in_memory()
+            .await
+            .unwrap();
+        let state_a = MemState::default();
+        let eng_b = open_file(&live).await;
+        let state_b = DbSyncStateStore::new(eng_b.db().clone());
+
+        // B adds a book, both devices sync, and B takes its backup.
+        add_book(&eng_b, "book-1", "first title").await;
+        sync_once(&*hub, &eng_b, &bundle, &state_b, &ctx("devB"))
+            .await
+            .unwrap();
+        sync_once(&*hub, &eng_a, &bundle, &state_a, &ctx("devA"))
+            .await
+            .unwrap();
+        eng_b
+            .db()
+            .execute_unprepared(&format!("VACUUM INTO '{}'", backup.display()))
+            .await
+            .unwrap();
+
+        // After the backup B keeps working: it edits the book several times and
+        // adds another one. A receives all of it, and its floor for B's lanes
+        // rises to B's clock at that push.
+        for n in 1..=5 {
+            set_title(&eng_b, "book-1", &format!("edit {n} after the backup")).await;
+        }
+        add_book(&eng_b, "book-2", "added after the backup").await;
+        sync_once(&*hub, &eng_b, &bundle, &state_b, &ctx("devB"))
+            .await
+            .unwrap();
+        sync_once(&*hub, &eng_a, &bundle, &state_a, &ctx("devA"))
+            .await
+            .unwrap();
+        assert_eq!(books(&eng_a).await, books(&eng_b).await);
+        let clock_before_restore = eng_b.local_version().await.unwrap();
+
+        // The restore: B reopens on the backup, under the same device id.
+        eng_b.finalize().await.unwrap();
+        drop(state_b);
+        drop(eng_b);
+        let eng_b = open_file(&backup).await;
+        let state_b = DbSyncStateStore::new(eng_b.db().clone());
+        let clock_after_restore = eng_b.local_version().await.unwrap();
+        assert!(
+            clock_after_restore < clock_before_restore,
+            "the restore brings B's clock back ({clock_after_restore} < {clock_before_restore})"
+        );
+
+        // B edits the book once more, and both devices sync twice over.
+        set_title(&eng_b, "book-1", "edited after the restore").await;
+        for _ in 0..2 {
+            sync_once(&*hub, &eng_b, &bundle, &state_b, &ctx("devB"))
+                .await
+                .unwrap();
+            sync_once(&*hub, &eng_a, &bundle, &state_a, &ctx("devA"))
+                .await
+                .unwrap();
+        }
+
+        let on_a = books(&eng_a).await;
+        let on_b = books(&eng_b).await;
+        // Both checks in one assertion, so a failure shows the two devices whole.
+        let a_got_the_edit =
+            on_a.contains(&("book-1".to_owned(), "edited after the restore".to_owned()));
+        assert!(
+            a_got_the_edit && on_a == on_b,
+            "A must receive the edit B made after its restore, and the two devices \
+             must hold the same books; A holds {on_a:?}, B holds {on_b:?}"
+        );
+
+        eng_a.finalize().await.unwrap();
+        eng_b.finalize().await.unwrap();
+    }
 }
