@@ -378,6 +378,15 @@ pub async fn get_config(State(state): State<crate::infrastructure::AppState>) ->
         ),
     };
 
+    // This route is public (ADR-051): any LAN host can read it, so the
+    // coordinates leave the device only when the owner shares them. The
+    // receiving peer's own filter is not a safeguard against a stranger.
+    let (latitude, longitude) = if share_location {
+        (latitude, longitude)
+    } else {
+        (None, None)
+    };
+
     (
         StatusCode::OK,
         Json(ConfigResponse {
