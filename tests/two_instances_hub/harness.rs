@@ -686,6 +686,7 @@ impl Instance {
             relay_mailbox_id: relay.as_ref().map(|r| r.mailbox_uuid.clone()),
             relay_write_token: relay.as_ref().map(|r| r.write_token.clone()),
             avatar_config: None,
+            adopt_hub_visibility: false,
         };
         self.svc
             .register_or_update(&self.db, params)
