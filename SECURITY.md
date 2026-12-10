@@ -45,13 +45,13 @@ The `/api/setup` endpoint defaults to `admin:admin` when credentials are not pro
 ### 3. SSRF in P2P
 
 **Severity**: Low (Mitigated — two-tier defense)
-**Location**: `src/api/peer.rs` (`cover_proxy`, `proxy_search`, `request_book_by_url`, `connect`)
+**Location**: `src/api/peer/` (`cover_proxy` in `books_cache.rs`, `proxy_search` in `search.rs`, `request_book_by_url` in `requests_outgoing.rs`, `connect` in `connection.rs`; the helpers in `helpers.rs`)
 
 Peer-proxy endpoints apply three layers of defense before making any outgoing HTTP call driven by a caller-provided URL:
 
 1. **`validate_url`** — rejects non-HTTP(S) schemes, loopback, link-local (including 169.254.169.254 AWS metadata), multicast, unspecified, and broadcast addresses. RFC1918 ranges remain allowed for LAN peer discovery.
 2. **`ensure_registered_peer`** (strict) — requires the URL to match a row in the `peers` table. Used by `cover_proxy`, which fetches arbitrary binary payloads and cannot afford a permissive fallback.
-3. **`ensure_registered_peer_or_mdns`** (strict-or-mDNS) — used by `proxy_search` and `request_book_by_url` with `allow_unregistered_lan=true`. Unknown URLs are allowed through but logged on the `ssrf:mdns` tracing target for audit. This preserves the product UX "preview a neighbor's library before pairing". Rationale and tradeoffs: see `bibliogenius-docs/docs/technical/adr/ADR-026-ssrf-mdns-fallback.md`.
+3. **`ensure_registered_peer_or_mdns`** (strict-or-mDNS) — used by `proxy_search` and `request_book_by_url` with `allow_unregistered_lan=true`. Unknown URLs are allowed through but logged on the `ssrf:mdns` tracing target for audit. This preserves the product UX "preview a neighbor's library before pairing". Rationale and tradeoffs: see ADR-026 (`bibliogenius-adr/adr/ADR-026-ssrf-mdns-fallback.md`).
 
 All peer-proxy endpoints also use `get_safe_client` (timeout 5s, redirects disabled).
 
@@ -103,7 +103,7 @@ Threat examples: a neighbor on a shared residential WiFi, a stranger in a café/
 ### 5. Sensitive Data Logging
 
 **Severity**: Low (Mitigated)
-**Location**: `src/infrastructure/auth.rs`, `src/api/peer.rs`
+**Location**: `src/infrastructure/auth.rs`, `src/api/peer/`
 
 Replaced `println!` with structured `tracing` macros (`info!`, `warn!`, `error!`).
 
@@ -172,7 +172,7 @@ Uploaded files are saved to `/tmp` with a UUID-based name. While the filename it
 
 Database errors are returned directly to the API consumer via `e.to_string()`, potentially exposing schema details, table/column names, constraint names, and file paths.
 
-**Affected files**: `api/setup.rs`, `api/peer.rs`, `api/loan.rs`, `api/collections.rs`, `api/author.rs`, `api/books.rs`, `api/batch.rs`, `api/auth.rs`, `api/tag.rs`, `api/user.rs`, `api/scan.rs`.
+**Affected files**: `api/setup.rs`, `api/peer/`, `api/loan.rs`, `api/collections.rs`, `api/author.rs`, `api/books.rs`, `api/batch.rs`, `api/auth.rs`, `api/tag.rs`, `api/user.rs`, `api/scan.rs`.
 
 **Impact**: Aids reconnaissance for attackers.
 
@@ -243,7 +243,7 @@ SQLite database files (`.db`, `.db-wal`, `.db-shm`) are created with default OS 
 ### 14. HTTP Client Created Per-Request
 
 **Severity**: MEDIUM | **Status**: Open (Technical Debt)
-**Location**: `src/modules/integrations/openlibrary.rs`, `src/api/loan.rs`, `src/api/hub.rs`, `src/api/integrations.rs`, `src/api/peer.rs`
+**Location**: `src/modules/integrations/openlibrary.rs`, `src/api/loan.rs`, `src/api/hub.rs`, `src/api/integrations.rs`, `src/api/peer/`
 
 Several integration modules create a new `reqwest::Client` for each request instead of reusing a shared client from `AppState`. This wastes resources (TLS handshake per call) and under load can lead to resource exhaustion.
 
@@ -291,7 +291,7 @@ The following security measures are already in place:
 
 - Password hashing with Argon2 (`infrastructure/auth.rs`)
 - JWT expiry enforced (24h) with validation (`infrastructure/auth.rs`)
-- SSRF protection via `validate_url()` blocking localhost/metadata IPs (`api/peer.rs`)
+- SSRF protection via `validate_url()` blocking localhost/metadata IPs (`api/peer/helpers.rs`)
 - CORS restricted to localhost by default
 - Structured logging via `tracing` (no `println!` with sensitive data)
 - SeaORM parameterized queries used in all handlers except `setup.rs`
