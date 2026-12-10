@@ -368,15 +368,22 @@ pub(crate) async fn register_outbound_peer(
 
 pub async fn connect(
     State(db): State<DatabaseConnection>,
-    Json(payload): Json<ConnectRequest>,
+    Json(mut payload): Json<ConnectRequest>,
 ) -> impl IntoResponse {
     // Relay-only peers have an empty URL — skip URL validation and remote
     // config fetch in that case. All data comes from the request payload.
     let is_relay_only = payload.url.is_empty();
 
-    // 1. Validate URL (only for LAN peers with a real HTTP URL)
-    if !is_relay_only && let Err(e) = validate_url(&payload.url) {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response();
+    // 1. Validate URL (only for LAN peers with a real HTTP URL). The peer is
+    // asked for its config and stored under the origin of its address, the
+    // form every lookup uses (ADR-026).
+    if !is_relay_only {
+        payload.url = match peer_origin(&payload.url) {
+            Ok(origin) => origin,
+            Err(e) => {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response();
+            }
+        };
     }
 
     // 2. Fetch remote config to get location and verify connectivity
@@ -541,7 +548,7 @@ async fn find_peer_for_connection(
         return Ok(Some(found));
     }
     let by_url = peer::Entity::find()
-        .filter(peer::Column::Url.eq(&payload.url))
+        .filter(stored_under_url(&payload.url))
         .one(db)
         .await?;
     Ok(by_url.filter(|found| !contradicts_identity(found, payload)))
@@ -554,7 +561,7 @@ async fn other_holders(
     keep: Option<i32>,
 ) -> Result<Vec<peer::Model>, sea_orm::DbErr> {
     Ok(peer::Entity::find()
-        .filter(peer::Column::Url.eq(url))
+        .filter(stored_under_url(url))
         .all(db)
         .await?
         .into_iter()
@@ -661,7 +668,7 @@ where
 
 /// Ask the library at `url` who it is: its `/api/config` carries its ed25519 key.
 async fn probe_ed25519_at(url: String) -> Option<String> {
-    let config_url = format!("{}/api/config", url.trim_end_matches('/'));
+    let config_url = format!("{}/api/config", peer_origin(&url).ok()?);
     let response = get_safe_client()
         .get(&config_url)
         .timeout(std::time::Duration::from_secs(5))
@@ -760,16 +767,21 @@ pub async fn receive_connection_request(
 /// it is injected so the tests run without a network.
 pub(crate) async fn register_connection_request<F, Fut>(
     db: DatabaseConnection,
-    payload: IncomingConnectionRequest,
+    mut payload: IncomingConnectionRequest,
     probe: F,
 ) -> axum::response::Response
 where
     F: Fn(String) -> Fut,
     Fut: std::future::Future<Output = Option<String>>,
 {
-    if let Err(e) = validate_url(&payload.url) {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response();
-    }
+    // Only the origin of the address is kept, for the lookups, the identity
+    // probe and the stored row alike (ADR-026).
+    payload.url = match peer_origin(&payload.url) {
+        Ok(origin) => origin,
+        Err(e) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response();
+        }
+    };
     tracing::info!(
         "Peer: Received connection_request from '{}' (url='{}', e2ee={}, relay={}, library_uuid={:?})",
         payload.name,

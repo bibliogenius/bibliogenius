@@ -561,13 +561,17 @@ pub async fn request_book_by_url(
     // plaintext request proceeds; registered peers are handled on the main
     // branch above, so only Ok(None) is expected here in practice.
     if peer.is_none() {
-        if let Err(e) = validate_url(&docker_url) {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": format!("Invalid peer URL: {}", e) })),
-            )
-                .into_response();
-        }
+        // The request below is built on the origin of the address (ADR-026).
+        let docker_url = match peer_origin(&docker_url) {
+            Ok(origin) => origin,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": format!("Invalid peer URL: {}", e) })),
+                )
+                    .into_response();
+            }
+        };
         if let Err(status) = ensure_registered_peer_or_mdns(db, &docker_url, true).await {
             return status.into_response();
         }

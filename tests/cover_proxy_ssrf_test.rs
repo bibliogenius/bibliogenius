@@ -166,3 +166,28 @@ async fn handler_refuses_a_book_id_that_is_not_a_plain_id() {
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "book_id={book_id}");
     }
 }
+
+#[tokio::test]
+async fn handler_looks_the_peer_up_by_the_origin_of_its_address() {
+    // A peer is registered by its origin and reached at paths of ours
+    // (ADR-026). An address carrying anything more names no registered
+    // peer: 403, with no outbound call.
+    for stored in [
+        "http://192.168.1.100:8000/elsewhere",
+        "http://192.168.1.100:8000/a/b?c=d#e",
+    ] {
+        let db = setup_db_with_peer(stored).await;
+        let app = build_app(db);
+        let encoded: String = url::form_urlencoded::byte_serialize(stored.as_bytes()).collect();
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/peers/cover-proxy?peer_url={encoded}&book_id=42"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "stored={stored}");
+    }
+}

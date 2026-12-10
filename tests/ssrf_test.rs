@@ -256,3 +256,37 @@ fn test_public_ip_accepted() {
     let result = validate_url("http://203.0.113.50:8000");
     assert!(result.is_ok(), "Public IP should be accepted");
 }
+
+// An IPv4 address written as an IPv6 literal, or a host name with its root
+// dot, names the same host: the same blocks apply.
+
+#[test]
+fn test_ipv4_mapped_link_local_blocked() {
+    assert!(validate_url("http://[::ffff:169.254.169.254]/latest").is_err());
+    assert!(validate_url("http://[::ffff:a9fe:a9fe]:8000").is_err());
+}
+
+#[test]
+fn test_ipv4_mapped_special_ranges_blocked() {
+    assert!(validate_url("http://[::ffff:0.0.0.0]:8000").is_err());
+    assert!(validate_url("http://[::ffff:224.0.0.1]:8000").is_err());
+    assert!(validate_url("http://[::ffff:255.255.255.255]:8000").is_err());
+}
+
+#[test]
+fn test_ipv4_mapped_private_network_accepted() {
+    assert!(validate_url("http://[::ffff:192.168.1.100]:8000").is_ok());
+}
+
+#[cfg(not(feature = "it-loopback"))]
+#[test]
+fn test_ipv4_mapped_loopback_blocked() {
+    assert!(validate_url("http://[::ffff:127.0.0.1]:8000").is_err());
+}
+
+#[cfg(not(feature = "it-loopback"))]
+#[test]
+fn test_localhost_with_root_dot_blocked() {
+    assert!(validate_url("http://localhost.:8000").is_err());
+    assert!(validate_url("http://LOCALHOST.:8000").is_err());
+}

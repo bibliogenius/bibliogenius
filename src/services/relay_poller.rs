@@ -1285,15 +1285,27 @@ async fn handle_connection_request(
     // URL may be empty when the sender has no WiFi (relay-only connection).
     // Use a unique placeholder to satisfy the NOT NULL UNIQUE constraint on peers.url.
     // It will be replaced with the real URL on the first direct WiFi sync.
-    let peer_url = if url.is_empty() {
+    // A declared address is kept by its origin only (ADR-026); one that may
+    // not be contacted is left out and the peer stays reachable by relay.
+    let declared_origin = if url.is_empty() {
+        None
+    } else {
+        crate::api::peer::peer_origin(url)
+            .inspect_err(|e| {
+                tracing::warn!(
+                    "Relay poller: connection_request from '{}' declares an unusable address ({e})",
+                    name
+                );
+            })
+            .ok()
+    };
+    let peer_url = declared_origin.unwrap_or_else(|| {
         let unique_part = ed25519_key
             .as_deref()
             .map(String::from)
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         format!("relay://{unique_part}")
-    } else {
-        url.to_string()
-    };
+    });
 
     let key_exchange_done = ed25519_key.is_some() && x25519_key.is_some();
     let has_relay_creds =
@@ -1344,7 +1356,7 @@ async fn handle_connection_request(
 
     let existing_by_url = if existing_by_key.is_none() && !peer_url.starts_with("relay://") {
         peer::Entity::find()
-            .filter(peer::Column::Url.eq(&peer_url))
+            .filter(crate::api::peer::stored_under_url(&peer_url))
             .one(db)
             .await
             .ok()
@@ -1644,6 +1656,53 @@ mod raw_connection_request_tests {
             .await
             .expect("find")
             .expect("exists")
+    }
+
+    fn message_from(url: &str) -> serde_json::Value {
+        let mut json = message(
+            "Library B",
+            Some(UUID_B),
+            (KEY_B_ED, KEY_B_X),
+            ("mailbox-b", "token-b"),
+        );
+        json["url"] = serde_json::Value::String(url.to_string());
+        json
+    }
+
+    async fn only_peer(db: &DatabaseConnection) -> peer::Model {
+        let mut peers = peer::Entity::find().all(db).await.expect("list peers");
+        assert_eq!(peers.len(), 1);
+        peers.remove(0)
+    }
+
+    #[tokio::test]
+    async fn a_new_peer_is_stored_under_the_origin_of_its_address() {
+        let db = setup_db().await;
+
+        handle_connection_request(&db, &message_from("http://192.168.1.40:8000/a/b?c=d#e"))
+            .await
+            .expect("handled");
+
+        assert_eq!(only_peer(&db).await.url, "http://192.168.1.40:8000");
+    }
+
+    #[tokio::test]
+    async fn a_new_peer_whose_address_cannot_be_used_is_kept_as_relay_only() {
+        for address in ["http://169.254.169.254/latest", "ftp://192.168.1.40/file"] {
+            let db = setup_db().await;
+
+            handle_connection_request(&db, &message_from(address))
+                .await
+                .expect("handled");
+
+            let stored = only_peer(&db).await;
+            assert!(
+                stored.url.starts_with("relay://"),
+                "{address}: {}",
+                stored.url
+            );
+            assert_eq!(stored.mailbox_id.as_deref(), Some("mailbox-b"));
+        }
     }
 
     #[tokio::test]

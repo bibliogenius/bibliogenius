@@ -69,6 +69,14 @@ async fn plaintext_proxy_search(
     page: Option<u64>,
     limit: Option<u64>,
 ) -> axum::response::Response {
+    // Requests are built on the origin of the peer's address (ADR-026).
+    let Ok(peer_url) = peer_origin(peer_url) else {
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": "Failed to contact peer" })),
+        )
+            .into_response();
+    };
     let client = get_safe_client();
     let res = if query.is_empty() {
         let mut url = format!("{}/api/books?owned_only=true", peer_url);
@@ -240,13 +248,17 @@ pub async fn proxy_search(
     // with the peer lookup above, so a DB hit via helper still routes through
     // the enriched path instead of the unsaved branch.
     if let Some(ref url) = payload.peer_url {
-        if let Err(e) = validate_url(url) {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": format!("Invalid peer URL: {}", e) })),
-            )
-                .into_response();
-        }
+        let url = match peer_origin(url) {
+            Ok(origin) => origin,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": format!("Invalid peer URL: {}", e) })),
+                )
+                    .into_response();
+            }
+        };
+        let url = url.as_str();
         match ensure_registered_peer_or_mdns(db, url, true).await {
             Ok(Some(matched)) => {
                 return plaintext_proxy_search(

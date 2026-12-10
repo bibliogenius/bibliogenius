@@ -14,7 +14,8 @@ use url::Url;
 /// - Multicast (224.0.0.0/4, ff00::/8)
 /// - Unspecified (0.0.0.0, ::)
 /// - Broadcast (255.255.255.255)
-/// - "localhost" hostname
+/// - "localhost" hostname, with or without its root dot
+/// - The same IPv4 ranges written as an IPv4-mapped IPv6 literal
 ///
 /// Allows:
 /// - Private networks (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16) for P2P LAN use
@@ -32,30 +33,19 @@ pub fn validate_url(url_str: &str) -> Result<String, String> {
 
     // 2. Check Host
     match url.host() {
-        Some(url::Host::Domain("localhost")) if !LOOPBACK_ALLOWED => {
+        // The root dot names the same host.
+        Some(url::Host::Domain(name))
+            if !LOOPBACK_ALLOWED
+                && name.trim_end_matches('.').eq_ignore_ascii_case("localhost") =>
+        {
             return Err("Localhost access is blocked".to_string());
         }
-        Some(url::Host::Ipv4(ip)) => {
-            if ip.is_loopback() && !LOOPBACK_ALLOWED {
-                return Err("Loopback addresses blocked".to_string());
-            }
-            // Link-local: 169.254.0.0/16 (includes AWS metadata endpoint 169.254.169.254)
-            let octets = ip.octets();
-            if octets[0] == 169 && octets[1] == 254 {
-                return Err("Link-local addresses blocked".to_string());
-            }
-            if ip.is_multicast() {
-                return Err("Multicast addresses blocked".to_string());
-            }
-            if ip.is_unspecified() {
-                return Err("Unspecified address blocked".to_string());
-            }
-            // Broadcast: 255.255.255.255
-            if octets == [255, 255, 255, 255] {
-                return Err("Broadcast address blocked".to_string());
-            }
-        }
+        Some(url::Host::Ipv4(ip)) => blocked_ipv4(ip, LOOPBACK_ALLOWED)?,
         Some(url::Host::Ipv6(ip)) => {
+            // An IPv4 address written as an IPv6 literal is that IPv4 host.
+            if let Some(mapped) = ip.to_ipv4_mapped() {
+                blocked_ipv4(mapped, LOOPBACK_ALLOWED)?;
+            }
             if ip.is_loopback() && !LOOPBACK_ALLOWED {
                 return Err("Loopback addresses blocked".to_string());
             }
@@ -80,21 +70,63 @@ pub fn validate_url(url_str: &str) -> Result<String, String> {
     Ok(url.to_string())
 }
 
+/// The IPv4 ranges [`validate_url`] refuses, for an address written as IPv4
+/// or as an IPv4-mapped IPv6 literal.
+fn blocked_ipv4(ip: std::net::Ipv4Addr, loopback_allowed: bool) -> Result<(), String> {
+    if ip.is_loopback() && !loopback_allowed {
+        return Err("Loopback addresses blocked".to_string());
+    }
+    // Link-local: 169.254.0.0/16 (includes AWS metadata endpoint 169.254.169.254)
+    let octets = ip.octets();
+    if octets[0] == 169 && octets[1] == 254 {
+        return Err("Link-local addresses blocked".to_string());
+    }
+    if ip.is_multicast() {
+        return Err("Multicast addresses blocked".to_string());
+    }
+    if ip.is_unspecified() {
+        return Err("Unspecified address blocked".to_string());
+    }
+    // Broadcast: 255.255.255.255
+    if octets == [255, 255, 255, 255] {
+        return Err("Broadcast address blocked".to_string());
+    }
+    Ok(())
+}
+
+/// The origin of a peer address: scheme, host and port, nothing else.
+///
+/// A peer is reached at fixed paths under its origin (ADR-026). Whatever an
+/// address carries beyond that (credentials, path, query, fragment) is
+/// dropped before the address is stored or a request is built from it, so
+/// the path of an outbound request is always ours. Applies the same blocks
+/// as [`validate_url`].
+pub fn peer_origin(url_str: &str) -> Result<String, String> {
+    let validated = validate_url(url_str)?;
+    let url = Url::parse(&validated).map_err(|_| "Invalid URL format".to_string())?;
+    Ok(url.origin().ascii_serialization())
+}
+
+/// Matches the rows stored under `url`, with or without a trailing slash.
+/// Inbound pairing stores the origin of an address; rows written by other
+/// paths or by earlier versions may carry the slash.
+pub(crate) fn stored_under_url(url: &str) -> Condition {
+    let trimmed = url.trim_end_matches('/').to_string();
+    let with_slash = format!("{trimmed}/");
+    Condition::any()
+        .add(peer::Column::Url.eq(trimmed))
+        .add(peer::Column::Url.eq(with_slash))
+}
+
 /// Look up a peer by URL, tolerating the trailing-slash discrepancy between
-/// how URLs are stored at pairing time (raw, un-normalized) and how they are
-/// presented by callers (sometimes slash, sometimes not).
+/// how URLs are stored (not every path stores the bare origin) and how they
+/// are presented by callers (sometimes slash, sometimes not).
 async fn find_peer_by_url(
     db: &DatabaseConnection,
     url: &str,
 ) -> Result<Option<peer::Model>, StatusCode> {
-    let trimmed = url.trim_end_matches('/').to_string();
-    let with_slash = format!("{trimmed}/");
     peer::Entity::find()
-        .filter(
-            Condition::any()
-                .add(peer::Column::Url.eq(&trimmed))
-                .add(peer::Column::Url.eq(&with_slash)),
-        )
+        .filter(stored_under_url(url))
         .one(db)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
@@ -217,6 +249,57 @@ pub(crate) async fn is_peer_approved(db: &DatabaseConnection, peer: &peer::Model
         return true;
     }
     peer.connection_status == "accepted"
+}
+
+#[cfg(test)]
+mod peer_origin_tests {
+    use super::peer_origin;
+
+    #[test]
+    fn keeps_scheme_host_and_port() {
+        assert_eq!(
+            peer_origin("http://192.168.1.40:8000").as_deref(),
+            Ok("http://192.168.1.40:8000")
+        );
+        assert_eq!(
+            peer_origin("https://library.example.org").as_deref(),
+            Ok("https://library.example.org")
+        );
+        assert_eq!(
+            peer_origin("http://[fd00::1]:8000/").as_deref(),
+            Ok("http://[fd00::1]:8000")
+        );
+        assert_eq!(
+            peer_origin("http://Library.Example.org:80/").as_deref(),
+            Ok("http://library.example.org")
+        );
+    }
+
+    #[test]
+    fn drops_everything_else() {
+        for address in [
+            "http://192.168.1.40:8000/",
+            "http://192.168.1.40:8000/a/b",
+            "http://192.168.1.40:8000?c=d",
+            "http://192.168.1.40:8000/a?c=d#e",
+            "HTTP://192.168.1.40:8000/a",
+            "http://user:secret@192.168.1.40:8000/a",
+        ] {
+            assert_eq!(
+                peer_origin(address).as_deref(),
+                Ok("http://192.168.1.40:8000"),
+                "{address}"
+            );
+        }
+    }
+
+    #[test]
+    fn refuses_what_validate_url_refuses() {
+        assert!(peer_origin("http://169.254.169.254/latest").is_err());
+        assert!(peer_origin("ftp://192.168.1.1/file").is_err());
+        assert!(peer_origin("relay://some-library").is_err());
+        assert!(peer_origin("").is_err());
+    }
 }
 
 #[cfg(all(test, feature = "it-loopback"))]

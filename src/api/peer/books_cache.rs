@@ -40,12 +40,13 @@ pub async fn cover_proxy(
     State(db): State<DatabaseConnection>,
     axum::extract::Query(params): axum::extract::Query<CoverProxyQuery>,
 ) -> Result<axum::response::Response, StatusCode> {
-    let peer_url = validate_url(&params.peer_url).map_err(|_| StatusCode::BAD_REQUEST)?;
+    // The peer is looked up and reached by the origin of its address: the
+    // path of the request below is ours alone (ADR-026).
+    let peer_url = peer_origin(&params.peer_url).map_err(|_| StatusCode::BAD_REQUEST)?;
     if !is_plain_book_id(&params.book_id) {
         return Err(StatusCode::BAD_REQUEST);
     }
     ensure_registered_peer(&db, &peer_url).await?;
-    let peer_url = peer_url.trim_end_matches('/');
     let url = format!("{}/api/books/{}/cover", peer_url, params.book_id);
 
     let client = get_safe_client();

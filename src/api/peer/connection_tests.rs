@@ -1464,3 +1464,142 @@ async fn an_address_answering_for_another_library_restores_nothing_of_it() {
             .unwrap()
     );
 }
+
+// A peer is reached at fixed paths under its origin (ADR-026): the address
+// of a pairing request keeps its scheme, host and port, nothing else.
+
+#[tokio::test]
+async fn a_new_peer_is_stored_under_the_origin_of_its_address() {
+    let db = setup_db().await;
+    let status = receive_with(
+        &db,
+        request(
+            "Bibliotheque de demo",
+            "http://192.168.1.40:8000/a/b?c=d#e",
+            UUID_B,
+            (KEY_B_ED, KEY_B_X),
+            ("mailbox-store", "token-store"),
+        ),
+        Some(KEY_B_ED),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let peers = all_peers(&db).await;
+    assert_eq!(peers.len(), 1);
+    assert_eq!(peers[0].url, "http://192.168.1.40:8000");
+}
+
+#[tokio::test]
+async fn a_known_peer_moves_to_the_origin_of_its_new_address() {
+    let db = setup_db().await;
+    let id = insert_peer(
+        &db,
+        StoredPeer {
+            name: "Store app",
+            url: SHARED_URL,
+            library_uuid: Some(UUID_A),
+            keys: Some((KEY_A_ED, KEY_A_X)),
+            mailbox: Some(("mailbox-a", "token-a")),
+            stale_since: None,
+        },
+    )
+    .await;
+
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let recorder = asked.clone();
+    let status = register_connection_request(
+        db.clone(),
+        request(
+            "Store app",
+            "http://192.168.1.40:8000/a/b?c=d#e",
+            UUID_A,
+            (KEY_A_ED, KEY_A_X),
+            ("mailbox-a", "token-a"),
+        ),
+        move |url| {
+            recorder.lock().expect("lock").push(url);
+            async { Some(KEY_A_ED.to_string()) }
+        },
+    )
+    .await
+    .status();
+
+    assert_eq!(status, StatusCode::OK);
+    let asked = asked.lock().expect("lock").clone();
+    assert!(!asked.is_empty(), "the address is asked who it is");
+    assert!(
+        asked.iter().all(|url| url == "http://192.168.1.40:8000"),
+        "asked: {asked:?}"
+    );
+    assert_eq!(peer_by_id(&db, id).await.url, "http://192.168.1.40:8000");
+}
+
+#[tokio::test]
+async fn a_trailing_slash_is_not_an_address_change() {
+    let db = setup_db().await;
+    let id = insert_peer(
+        &db,
+        StoredPeer {
+            name: "Store app",
+            url: SHARED_URL,
+            library_uuid: Some(UUID_A),
+            keys: Some((KEY_A_ED, KEY_A_X)),
+            mailbox: Some(("mailbox-a", "token-a")),
+            stale_since: None,
+        },
+    )
+    .await;
+
+    receive(
+        &db,
+        request(
+            "Store app",
+            "http://192.168.1.25:8000/",
+            UUID_A,
+            (KEY_A_ED, KEY_A_X),
+            ("mailbox-a", "token-a"),
+        ),
+    )
+    .await;
+
+    assert_eq!(peer_by_id(&db, id).await.url, SHARED_URL);
+    assert_eq!(all_peers(&db).await.len(), 1);
+}
+
+#[tokio::test]
+async fn an_address_stored_with_a_trailing_slash_still_has_its_holder() {
+    let db = setup_db().await;
+    let holder = insert_peer(
+        &db,
+        StoredPeer {
+            name: "Store app",
+            url: "http://192.168.1.25:8000/",
+            library_uuid: Some(UUID_A),
+            keys: Some((KEY_A_ED, KEY_A_X)),
+            mailbox: Some(("mailbox-a", "token-a")),
+            stale_since: None,
+        },
+    )
+    .await;
+
+    // Another library asks for the same address, which does not answer as it.
+    let status = receive_with(
+        &db,
+        request(
+            "Bibliotheque de demo",
+            SHARED_URL,
+            UUID_B,
+            (KEY_B_ED, KEY_B_X),
+            ("mailbox-store", "token-store"),
+        ),
+        Some(KEY_A_ED),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(all_peers(&db).await.len(), 1);
+    assert_eq!(
+        peer_by_id(&db, holder).await.url,
+        "http://192.168.1.25:8000/"
+    );
+}

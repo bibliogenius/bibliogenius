@@ -397,3 +397,77 @@ async fn share_lend_and_reconnect(lender: &mut Instance, borrower: &Instance, le
     assert_eq!(status, 200, "sync right after the lender is back: {answer}");
     tokio::time::sleep(BACKGROUND_SENDS).await;
 }
+
+/// A peer is reached at its origin (ADR-026): whatever else its address
+/// carries when it is scanned, typed or announced, the pairing, the catalog
+/// preview and the loan request all land on the peer's own routes.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn an_address_carrying_more_than_its_origin_reaches_the_peer_at_its_origin() {
+    let _hub = fake_hub().await;
+    hub_gate::set_open(false);
+
+    let lender = Instance::start("lender").await;
+    let neighbour = Instance::start("neighbour").await;
+    let borrower = Instance::start("borrower").await;
+    let decorated = |instance: &Instance| format!("{}/a/b?c=d#e", instance.url());
+
+    // Pairing from this device: the peer answers and is stored by its origin.
+    let (status, answer) = call(
+        reqwest::Method::POST,
+        format!("{}/api/peers/connect", borrower.url()),
+        Some(json!({ "name": "lender", "url": decorated(&lender) })),
+    )
+    .await;
+    assert_eq!(status, 201, "connect: {answer}");
+    let stored = borrower
+        .peer_row(lender.node_id())
+        .await
+        .expect("the lender answered with its identity and was stored");
+    assert_eq!(stored.url, lender.url());
+
+    // A neighbour that is not paired: its catalog is previewed and a loan
+    // asked, both on its own routes.
+    book_service::create_book(
+        &neighbour.db,
+        Book {
+            title: "La Peste".to_string(),
+            isbn: Some("9782070360420".to_string()),
+            author: Some("Albert Camus".to_string()),
+            owned: Some(true),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("create book");
+
+    let (status, answer) = call(
+        reqwest::Method::POST,
+        format!("{}/api/peers/proxy_search", borrower.url()),
+        Some(json!({ "peer_url": decorated(&neighbour), "query": "" })),
+    )
+    .await;
+    assert_eq!(status, 200, "catalog preview: {answer}");
+    let previewed = answer.as_array().cloned().unwrap_or_default();
+    assert!(
+        find_title(&previewed, "La Peste").is_some(),
+        "the neighbour's book in the preview: {answer}"
+    );
+
+    let (status, answer) = call(
+        reqwest::Method::POST,
+        format!("{}/api/peers/request_by_url", borrower.url()),
+        Some(json!({
+            "peer_url": decorated(&neighbour),
+            "book_isbn": "9782070360420",
+            "book_title": "La Peste",
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "loan request: {answer}");
+    let received = rust_lib_app::models::p2p_request::Entity::find()
+        .all(&neighbour.db)
+        .await
+        .expect("neighbour requests");
+    assert_eq!(received.len(), 1, "the neighbour received the request");
+}
