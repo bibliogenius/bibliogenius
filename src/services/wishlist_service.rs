@@ -670,6 +670,26 @@ mod tests {
         assert!(matches[0].peer_url.is_some());
     }
 
+    /// A paired peer known here only through its directory row (no paired
+    /// cache row for the book) still resolves to the peer and its address.
+    /// The borrow request then takes the peer loan flow: without the
+    /// address it would go to the hub, which stores it readable (ADR-018).
+    #[tokio::test]
+    async fn directory_row_of_a_paired_peer_resolves_to_its_address() {
+        let db = test_db().await;
+        insert_wish(&db, "Wish", "9780000000007", false).await;
+        let peer_id = insert_peer(&db, "Marie", Some("node-uuid-7")).await;
+        insert_peer_book(&db, 0, Some("node-uuid-7"), "9780000000007", true).await;
+
+        let matches = matches_for_wishlist(&db, None).await.unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].source_ref_id, peer_id.to_string());
+        assert!(
+            matches[0].peer_url.is_some(),
+            "a paired peer must never fall back to the hub borrow path",
+        );
+    }
+
     /// A followed-but-not-paired library resolves to a "dir:{node}" ref
     /// with no peer URL (hub borrow path only).
     #[tokio::test]
