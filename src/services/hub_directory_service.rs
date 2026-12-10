@@ -92,8 +92,9 @@ pub struct HubProfile {
     #[serde(default)]
     pub allow_borrowing: Option<bool>,
     /// Whether the library appears in the public directory. Returned by
-    /// the upsert and recovery responses so a registration that left the
-    /// flag out mirrors the hub; absent on older hubs.
+    /// the upsert and recovery responses; the local copy follows it when it
+    /// says unlisted (see `Visibility::after_hub_answer`). Absent on older
+    /// hubs.
     #[serde(default)]
     pub is_listed: Option<bool>,
     pub last_seen_at: Option<String>,
@@ -414,6 +415,13 @@ pub struct RegisterParams {
     pub relay_mailbox_id: Option<String>,
     pub relay_write_token: Option<String>,
     pub avatar_config: Option<String>,
+    /// Take the hub's visibility flags as the owner's when this call sends
+    /// none. Set only by the app, once, right after it restored the write
+    /// token from the Keychain on a reinstall: the local row is then a
+    /// default, and the hub holds what the owner chose on the previous
+    /// installation. Every other call lets the hub's answer only close
+    /// the local flags.
+    pub adopt_hub_visibility: bool,
 }
 
 /// The settings to send back to a hub that just recreated this profile.
@@ -454,6 +462,51 @@ fn owner_settings_to_restore(
         requires_approval: previous.requires_approval,
         allow_borrowing: previous.allow_borrowing,
     })
+}
+
+/// The directory visibility the local copy keeps after a hub answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Visibility {
+    is_listed: bool,
+    requires_approval: bool,
+}
+
+impl Visibility {
+    /// What the hub creates and what a fresh local row says: unlisted,
+    /// approval required.
+    const CLOSED: Self = Self {
+        is_listed: false,
+        requires_approval: true,
+    };
+
+    /// The owner's choice: the flags this call sent, otherwise the local
+    /// copy, otherwise closed.
+    fn chosen_by_owner(
+        sent_listed: Option<bool>,
+        sent_approval: Option<bool>,
+        previous: Option<&DirectoryConfig>,
+    ) -> Self {
+        Self {
+            is_listed: sent_listed
+                .or(previous.map(|c| c.is_listed))
+                .unwrap_or(Self::CLOSED.is_listed),
+            requires_approval: sent_approval
+                .or(previous.map(|c| c.requires_approval))
+                .unwrap_or(Self::CLOSED.requires_approval),
+        }
+    }
+
+    /// The local copy after the hub answered: the hub may close what the
+    /// owner chose (unlist it, require approval), never open it. The local
+    /// flags decide whether the catalog leaves in clear (ADR-072 D8), and
+    /// only the owner may make that choice. A hub that does not return
+    /// `is_listed` (older hubs) leaves the owner's value.
+    fn after_hub_answer(self, hub_listed: Option<bool>, hub_approval: bool) -> Self {
+        Self {
+            is_listed: self.is_listed && hub_listed.unwrap_or(self.is_listed),
+            requires_approval: self.requires_approval || hub_approval,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1242,20 +1295,33 @@ impl HubDirectoryService {
                 .and_then(|c| c.last_catalog_pushed_at.clone())
         };
 
-        // The local copy of the visibility flags follows the hub: what it
-        // returns after the upsert is what it holds, whether this call set
-        // the flags or left them alone. An older hub that does not return
-        // `is_listed` falls back to what was sent, then to the previous
-        // local value, then to unlisted.
+        // The visibility flags are the owner's: what this call sent,
+        // otherwise the previous local value. The hub's answer may close
+        // them (unlisted, approval required), never open them. The one
+        // exception is the update that follows a Keychain restore, when it
+        // sets no flag: the hub's answer is then taken as the owner's.
+        let adopt = params.adopt_hub_visibility
+            && params.is_listed.is_none()
+            && params.requires_approval.is_none();
+        let visibility = if adopt {
+            Visibility::chosen_by_owner(
+                profile.is_listed,
+                Some(profile.requires_approval),
+                existing.as_ref(),
+            )
+        } else {
+            Visibility::chosen_by_owner(
+                params.is_listed,
+                params.requires_approval,
+                existing.as_ref(),
+            )
+            .after_hub_answer(profile.is_listed, profile.requires_approval)
+        };
         let config = DirectoryConfig {
             node_id: params.node_id,
             write_token,
-            is_listed: profile
-                .is_listed
-                .or(params.is_listed)
-                .or(existing.as_ref().map(|c| c.is_listed))
-                .unwrap_or(false),
-            requires_approval: profile.requires_approval,
+            is_listed: visibility.is_listed,
+            requires_approval: visibility.requires_approval,
             accept_from: params.accept_from,
             allow_borrowing: profile
                 .allow_borrowing
@@ -1287,8 +1353,8 @@ impl HubDirectoryService {
 
         // The owner's settings go back right away, so the purge changes
         // nothing for them. Best effort: the registration itself succeeded,
-        // and on failure the local copy keeps mirroring what the hub holds,
-        // its defaults.
+        // and on failure the local copy keeps the hub's defaults, which are
+        // closed (unlisted, approval required).
         let mut config = config;
         if let Some(settings) = settings_to_restore {
             tracing::info!(
@@ -1304,7 +1370,10 @@ impl HubDirectoryService {
                 Ok(restored) if restored.status().is_success() => {
                     match restored.json::<HubProfile>().await {
                         Ok(restored) => {
-                            config.requires_approval = restored.requires_approval;
+                            // What was sent back is the owner's previous
+                            // choice; the answer may only close it.
+                            config.requires_approval =
+                                settings.requires_approval || restored.requires_approval;
                             config.allow_borrowing =
                                 restored.allow_borrowing.unwrap_or(config.allow_borrowing);
                             Self::save_config(db, &config).await?;
@@ -1416,13 +1485,15 @@ impl HubDirectoryService {
         // On recovery the hub's cached catalog may have been dropped or
         // drifted; clear the local hash so the next sync re-pushes
         // unconditionally (ADR-027).
-        // The hub's values win when it returns them: after a purge the
-        // local row is a default, not the owner's settings.
+        // The visibility flags stay the owner's: the hub's answer may close
+        // them, never open them.
+        let visibility = Visibility::chosen_by_owner(None, None, Some(&existing))
+            .after_hub_answer(profile.is_listed, profile.requires_approval);
         let config = DirectoryConfig {
             node_id: node_id.to_string(),
             write_token,
-            is_listed: profile.is_listed.unwrap_or(existing.is_listed),
-            requires_approval: profile.requires_approval,
+            is_listed: visibility.is_listed,
+            requires_approval: visibility.requires_approval,
             accept_from: existing.accept_from,
             allow_borrowing: profile.allow_borrowing.unwrap_or(existing.allow_borrowing),
             recovery_code: profile.recovery_code,
@@ -2577,6 +2648,50 @@ impl HubDirectoryService {
 impl Default for HubDirectoryService {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod visibility_tests {
+    use super::Visibility;
+
+    const PUBLIC: Visibility = Visibility {
+        is_listed: true,
+        requires_approval: false,
+    };
+
+    #[test]
+    fn a_hub_answer_never_opens_a_closed_choice() {
+        assert_eq!(
+            Visibility::CLOSED.after_hub_answer(Some(true), false),
+            Visibility::CLOSED
+        );
+    }
+
+    #[test]
+    fn a_hub_answer_closes_an_open_choice() {
+        assert_eq!(
+            PUBLIC.after_hub_answer(Some(false), true),
+            Visibility::CLOSED
+        );
+        assert!(PUBLIC.after_hub_answer(Some(true), true).requires_approval);
+        assert!(!PUBLIC.after_hub_answer(Some(false), false).is_listed);
+    }
+
+    #[test]
+    fn a_hub_without_is_listed_leaves_the_owner_value() {
+        assert!(PUBLIC.after_hub_answer(None, false).is_listed);
+        assert!(!Visibility::CLOSED.after_hub_answer(None, false).is_listed);
+    }
+
+    #[test]
+    fn the_sent_flags_win_over_the_previous_local_value() {
+        let chosen = Visibility::chosen_by_owner(Some(true), Some(false), None);
+        assert_eq!(chosen, PUBLIC);
+        assert_eq!(
+            Visibility::chosen_by_owner(None, None, None),
+            Visibility::CLOSED
+        );
     }
 }
 

@@ -183,13 +183,13 @@ async fn register_recovers_on_401_with_local_recovery_code() {
     );
 }
 
-/// A registration that leaves the visibility flags out (relay refresh,
-/// rename, silent registration after a purge) sends no flag to the hub and
-/// takes the hub's answer as its local copy: a published library stays
-/// published locally too, even when the local row was a default.
+/// The profile update that follows a write token restored from the
+/// Keychain on a reinstall sends no flag to the hub and takes the hub's
+/// answer as its local copy: a published library stays published on the
+/// new installation, whose local row was a default.
 #[tokio::test(flavor = "multi_thread")]
 #[serial]
-async fn register_without_flags_mirrors_the_hub_profile_locally() {
+async fn register_after_keychain_restore_adopts_the_hub_visibility() {
     let db = setup_test_db().await;
     let node_id = "26e4b4d9-acff-42cb-8b25-0bf32457a232";
     // The local row says unlisted, approval required: a default left by a
@@ -215,6 +215,7 @@ async fn register_without_flags_mirrors_the_hub_profile_locally() {
         is_listed: None,
         requires_approval: None,
         allow_borrowing: None,
+        adopt_hub_visibility: true,
         ..base_params(node_id)
     };
     let result = HubDirectoryService::new()
@@ -618,4 +619,389 @@ async fn register_does_not_recurse_when_retry_also_fails() {
         Some("RC-NEW"),
         "rotated recovery_code must survive the retry failure",
     );
+}
+
+// ---------------------------------------------------------------------------
+// Visibility flags: only the owner opens, a hub answer may only close
+// ---------------------------------------------------------------------------
+
+/// Overwrite the local visibility flags of the seeded row.
+async fn set_local_visibility(db: &DatabaseConnection, listed: bool, requires_approval: bool) {
+    db.execute(Statement::from_string(
+        db.get_database_backend(),
+        format!(
+            "UPDATE hub_directory_config
+                SET is_listed = {}, requires_approval = {}
+              WHERE id = 1",
+            i32::from(listed),
+            i32::from(requires_approval),
+        ),
+    ))
+    .await
+    .expect("set local visibility");
+}
+
+fn public_profile_json(node_id: &str, write_token: Option<&str>) -> serde_json::Value {
+    let mut profile = profile_json(node_id, write_token);
+    profile["is_listed"] = serde_json::json!(true);
+    profile["requires_approval"] = serde_json::json!(false);
+    profile
+}
+
+async fn assert_stored_private(db: &DatabaseConnection) {
+    let stored = HubDirectoryService::get_config(db).await.unwrap().unwrap();
+    assert!(!stored.is_listed, "stored copy must stay unlisted");
+    assert!(
+        stored.requires_approval,
+        "stored copy must keep approval required"
+    );
+}
+
+/// A profile update that sets no visibility flag (rename, relay refresh)
+/// on a library the owner keeps private: whatever the hub answers, the
+/// local copy stays private.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn register_without_flags_never_opens_a_private_library() {
+    let db = setup_test_db().await;
+    let node_id = "26e4b4d9-acff-42cb-8b25-0bf32457a232";
+    seed_directory_config(&db, node_id, "good-token", Some("RC")).await;
+    mark_catalog_pushed(&db).await;
+
+    let hub = MockServer::start().await;
+    unsafe { std::env::set_var("HUB_URL", hub.uri()) };
+    Mock::given(method("POST"))
+        .and(path("/api/directory/profile"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(public_profile_json(node_id, None)))
+        .expect(1)
+        .mount(&hub)
+        .await;
+
+    let result = HubDirectoryService::new()
+        .register_or_update(&db, flagless_params(node_id))
+        .await
+        .expect("register_or_update");
+
+    assert!(!result.is_listed);
+    assert!(result.requires_approval);
+    assert_stored_private(&db).await;
+}
+
+/// The owner chose "private" in the settings: the hub cannot answer
+/// "public" and have the local copy believe it.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn register_with_private_flags_ignores_a_public_answer() {
+    let db = setup_test_db().await;
+    let node_id = "26e4b4d9-acff-42cb-8b25-0bf32457a232";
+    seed_directory_config(&db, node_id, "good-token", Some("RC")).await;
+    set_local_visibility(&db, true, false).await;
+
+    let hub = MockServer::start().await;
+    unsafe { std::env::set_var("HUB_URL", hub.uri()) };
+    Mock::given(method("POST"))
+        .and(path("/api/directory/profile"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(public_profile_json(node_id, None)))
+        .expect(1)
+        .mount(&hub)
+        .await;
+
+    // base_params sends is_listed = false, requires_approval = true.
+    let result = HubDirectoryService::new()
+        .register_or_update(&db, base_params(node_id))
+        .await
+        .expect("register_or_update");
+
+    assert!(!result.is_listed);
+    assert!(result.requires_approval);
+    assert_stored_private(&db).await;
+}
+
+/// The owner publishes: the flags were sent, the hub confirms, the local
+/// copy opens.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn register_with_public_flags_opens_the_library() {
+    let db = setup_test_db().await;
+    let node_id = "26e4b4d9-acff-42cb-8b25-0bf32457a232";
+    seed_directory_config(&db, node_id, "good-token", Some("RC")).await;
+
+    let hub = MockServer::start().await;
+    unsafe { std::env::set_var("HUB_URL", hub.uri()) };
+    Mock::given(method("POST"))
+        .and(path("/api/directory/profile"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(public_profile_json(node_id, None)))
+        .expect(1)
+        .mount(&hub)
+        .await;
+
+    let result = HubDirectoryService::new()
+        .register_or_update(
+            &db,
+            RegisterParams {
+                is_listed: Some(true),
+                requires_approval: Some(false),
+                ..base_params(node_id)
+            },
+        )
+        .await
+        .expect("register_or_update");
+
+    assert!(result.is_listed);
+    assert!(!result.requires_approval);
+}
+
+/// A public library stays public through a flag-less update: the hub keeps
+/// the owner's settings and the local copy keeps them too.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn register_without_flags_keeps_a_public_library_public() {
+    let db = setup_test_db().await;
+    let node_id = "26e4b4d9-acff-42cb-8b25-0bf32457a232";
+    seed_directory_config(&db, node_id, "good-token", Some("RC")).await;
+    set_local_visibility(&db, true, false).await;
+    mark_catalog_pushed(&db).await;
+
+    let hub = MockServer::start().await;
+    unsafe { std::env::set_var("HUB_URL", hub.uri()) };
+    Mock::given(method("POST"))
+        .and(path("/api/directory/profile"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(public_profile_json(node_id, None)))
+        .expect(1)
+        .mount(&hub)
+        .await;
+
+    let result = HubDirectoryService::new()
+        .register_or_update(&db, flagless_params(node_id))
+        .await
+        .expect("register_or_update");
+
+    assert!(result.is_listed);
+    assert!(!result.requires_approval);
+}
+
+/// The hub answers "unlisted, approval required" to a public library: the
+/// local copy closes with it, so the catalog is no longer pushed in clear.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn register_without_flags_follows_a_hub_that_closes() {
+    let db = setup_test_db().await;
+    let node_id = "26e4b4d9-acff-42cb-8b25-0bf32457a232";
+    seed_directory_config(&db, node_id, "good-token", Some("RC")).await;
+    set_local_visibility(&db, true, false).await;
+    mark_catalog_pushed(&db).await;
+
+    let hub = MockServer::start().await;
+    unsafe { std::env::set_var("HUB_URL", hub.uri()) };
+    let mut closed = profile_json(node_id, None);
+    closed["is_listed"] = serde_json::json!(false);
+    closed["requires_approval"] = serde_json::json!(true);
+    Mock::given(method("POST"))
+        .and(path("/api/directory/profile"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(closed))
+        .expect(1)
+        .mount(&hub)
+        .await;
+
+    let result = HubDirectoryService::new()
+        .register_or_update(&db, flagless_params(node_id))
+        .await
+        .expect("register_or_update");
+
+    assert!(!result.is_listed);
+    assert!(result.requires_approval);
+    assert_stored_private(&db).await;
+}
+
+/// A 401 sends the core through `/recover`: neither the recovery answer
+/// nor the retried upsert may open a private library.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn recovery_after_401_never_opens_a_private_library() {
+    let db = setup_test_db().await;
+    let node_id = "26e4b4d9-acff-42cb-8b25-0bf32457a232";
+    seed_directory_config(&db, node_id, "stale-token", Some("RC-OLD")).await;
+    mark_catalog_pushed(&db).await;
+
+    let hub = MockServer::start().await;
+    unsafe { std::env::set_var("HUB_URL", hub.uri()) };
+    Mock::given(method("POST"))
+        .and(path("/api/directory/profile"))
+        .and(header("authorization", "Bearer stale-token"))
+        .respond_with(ResponseTemplate::new(401))
+        .expect(1)
+        .mount(&hub)
+        .await;
+    let mut recovered = public_profile_json(node_id, Some("fresh-token"));
+    recovered["recovery_code"] = serde_json::json!("RC-NEW");
+    Mock::given(method("POST"))
+        .and(path("/api/directory/recover"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(recovered))
+        .expect(1)
+        .mount(&hub)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/directory/profile"))
+        .and(header("authorization", "Bearer fresh-token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(public_profile_json(node_id, None)))
+        .expect(1)
+        .mount(&hub)
+        .await;
+
+    let result = HubDirectoryService::new()
+        .register_or_update(&db, flagless_params(node_id))
+        .await
+        .expect("register_or_update");
+
+    assert!(!result.is_listed);
+    assert!(result.requires_approval);
+    assert_stored_private(&db).await;
+}
+
+/// `/recover` called on its own (the app's 401 handling) keeps the local
+/// flags closed when the hub answers "public".
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn recover_never_opens_a_private_library() {
+    let db = setup_test_db().await;
+    let node_id = "26e4b4d9-acff-42cb-8b25-0bf32457a232";
+    seed_directory_config(&db, node_id, "stale-token", Some("RC-OLD")).await;
+
+    let hub = MockServer::start().await;
+    unsafe { std::env::set_var("HUB_URL", hub.uri()) };
+    let mut recovered = public_profile_json(node_id, Some("fresh-token"));
+    recovered["recovery_code"] = serde_json::json!("RC-NEW");
+    Mock::given(method("POST"))
+        .and(path("/api/directory/recover"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(recovered))
+        .expect(1)
+        .mount(&hub)
+        .await;
+
+    let result = HubDirectoryService::new()
+        .recover(&db, node_id, "RC-OLD")
+        .await
+        .expect("recover");
+
+    assert!(!result.is_listed);
+    assert!(result.requires_approval);
+    assert_stored_private(&db).await;
+}
+
+/// A profile the hub recreated gets the owner's settings back; an answer
+/// that drops "approval required" does not reach the local copy.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn restoring_settings_after_recreation_never_drops_approval() {
+    let db = setup_test_db().await;
+    let node_id = "26e4b4d9-acff-42cb-8b25-0bf32457a232";
+    seed_directory_config(&db, node_id, "stale-token", Some("RC-OLD")).await;
+    mark_catalog_pushed(&db).await;
+
+    let hub = MockServer::start().await;
+    unsafe { std::env::set_var("HUB_URL", hub.uri()) };
+    let mut created = created_profile_json(node_id);
+    // Borrowing differs from the local row, so the settings go back.
+    created["allow_borrowing"] = serde_json::json!(false);
+    Mock::given(method("POST"))
+        .and(path("/api/directory/profile"))
+        .and(header("authorization", "Bearer stale-token"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(created))
+        .expect(1)
+        .mount(&hub)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/directory/profile"))
+        .and(header("authorization", "Bearer fresh-token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(public_profile_json(node_id, None)))
+        .expect(1)
+        .mount(&hub)
+        .await;
+
+    let result = HubDirectoryService::new()
+        .register_or_update(&db, flagless_params(node_id))
+        .await
+        .expect("register_or_update");
+
+    assert!(!result.is_listed);
+    assert!(result.requires_approval);
+    assert_stored_private(&db).await;
+}
+
+/// The owner had dropped approval: a profile the hub recreated with its
+/// defaults gets that choice back, and the local copy keeps it.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn restoring_settings_after_recreation_keeps_an_open_choice() {
+    let db = setup_test_db().await;
+    let node_id = "26e4b4d9-acff-42cb-8b25-0bf32457a232";
+    seed_directory_config(&db, node_id, "stale-token", Some("RC-OLD")).await;
+    set_local_visibility(&db, false, false).await;
+    mark_catalog_pushed(&db).await;
+
+    let hub = MockServer::start().await;
+    unsafe { std::env::set_var("HUB_URL", hub.uri()) };
+    Mock::given(method("POST"))
+        .and(path("/api/directory/profile"))
+        .and(header("authorization", "Bearer stale-token"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(created_profile_json(node_id)))
+        .expect(1)
+        .mount(&hub)
+        .await;
+    let mut restored = profile_json(node_id, None);
+    restored["is_listed"] = serde_json::json!(false);
+    restored["requires_approval"] = serde_json::json!(false);
+    Mock::given(method("POST"))
+        .and(path("/api/directory/profile"))
+        .and(header("authorization", "Bearer fresh-token"))
+        .and(body_partial_json(
+            serde_json::json!({ "requires_approval": false }),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(restored))
+        .expect(1)
+        .mount(&hub)
+        .await;
+
+    let result = HubDirectoryService::new()
+        .register_or_update(&db, flagless_params(node_id))
+        .await
+        .expect("register_or_update");
+
+    assert!(!result.requires_approval);
+    assert!(!result.is_listed);
+}
+
+/// Adopting the hub's flags never overrides a flag the call itself sends:
+/// an owner setting stays the owner's, and the answer may only close it.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn adopting_the_hub_visibility_never_overrides_a_sent_flag() {
+    let db = setup_test_db().await;
+    let node_id = "26e4b4d9-acff-42cb-8b25-0bf32457a232";
+    seed_directory_config(&db, node_id, "good-token", Some("RC")).await;
+
+    let hub = MockServer::start().await;
+    unsafe { std::env::set_var("HUB_URL", hub.uri()) };
+    Mock::given(method("POST"))
+        .and(path("/api/directory/profile"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(public_profile_json(node_id, None)))
+        .expect(1)
+        .mount(&hub)
+        .await;
+
+    // base_params sends is_listed = false, requires_approval = true.
+    let result = HubDirectoryService::new()
+        .register_or_update(
+            &db,
+            RegisterParams {
+                adopt_hub_visibility: true,
+                ..base_params(node_id)
+            },
+        )
+        .await
+        .expect("register_or_update");
+
+    assert!(!result.is_listed);
+    assert!(result.requires_approval);
+    assert_stored_private(&db).await;
 }

@@ -125,8 +125,9 @@ pub struct FrbRegisterParams {
     /// stays on the FFI struct to keep the Dart call sites compiling.
     pub book_count: i32,
     /// The three visibility settings. `None` leaves the hub's stored value
-    /// untouched; only a settings change sends `Some`. The local config
-    /// mirrors what the hub returns either way.
+    /// untouched; only a settings change sends `Some`. The hub's answer may
+    /// close the local copy of `is_listed` and `requires_approval`, never
+    /// open it, unless `adopt_hub_visibility` is set.
     pub is_listed: Option<bool>,
     pub requires_approval: Option<bool>,
     pub accept_from: String,
@@ -143,6 +144,9 @@ pub struct FrbRegisterParams {
     pub relay_mailbox_id: Option<String>,
     pub relay_write_token: Option<String>,
     pub avatar_config: Option<String>,
+    /// Set only on the profile update that follows a write token restored
+    /// from the Keychain: see `RegisterParams::adopt_hub_visibility`.
+    pub adopt_hub_visibility: bool,
 }
 
 impl From<FrbRegisterParams> for RegisterParams {
@@ -166,6 +170,7 @@ impl From<FrbRegisterParams> for RegisterParams {
             relay_mailbox_id: p.relay_mailbox_id,
             relay_write_token: p.relay_write_token,
             avatar_config: p.avatar_config,
+            adopt_hub_visibility: p.adopt_hub_visibility,
         }
     }
 }

@@ -10865,6 +10865,7 @@ impl SseDecode for crate::api::frb::FrbRegisterParams {
         let mut var_relayMailboxId = <Option<String>>::sse_decode(deserializer);
         let mut var_relayWriteToken = <Option<String>>::sse_decode(deserializer);
         let mut var_avatarConfig = <Option<String>>::sse_decode(deserializer);
+        let mut var_adoptHubVisibility = <bool>::sse_decode(deserializer);
         return crate::api::frb::FrbRegisterParams {
             node_id: var_nodeId,
             display_name: var_displayName,
@@ -10885,6 +10886,7 @@ impl SseDecode for crate::api::frb::FrbRegisterParams {
             relay_mailbox_id: var_relayMailboxId,
             relay_write_token: var_relayWriteToken,
             avatar_config: var_avatarConfig,
+            adopt_hub_visibility: var_adoptHubVisibility,
         };
     }
 }
@@ -14507,6 +14509,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::frb::FrbRegisterParams {
             self.relay_mailbox_id.into_into_dart().into_dart(),
             self.relay_write_token.into_into_dart().into_dart(),
             self.avatar_config.into_into_dart().into_dart(),
+            self.adopt_hub_visibility.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -15770,6 +15773,7 @@ impl SseEncode for crate::api::frb::FrbRegisterParams {
         <Option<String>>::sse_encode(self.relay_mailbox_id, serializer);
         <Option<String>>::sse_encode(self.relay_write_token, serializer);
         <Option<String>>::sse_encode(self.avatar_config, serializer);
+        <bool>::sse_encode(self.adopt_hub_visibility, serializer);
     }
 }
 
