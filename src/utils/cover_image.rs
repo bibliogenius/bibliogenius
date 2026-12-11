@@ -528,4 +528,59 @@ mod tests {
             "expected reddish pixel near bottom (no padding band), got {bottom:?}",
         );
     }
+
+    /// Marker codes of the segments a JPEG carries before its image data.
+    fn jpeg_header_markers(jpeg: &[u8]) -> Vec<u8> {
+        assert_eq!(jpeg[..2], [0xFF, 0xD8], "not a JPEG");
+        let mut markers = Vec::new();
+        let mut at = 2;
+        while at + 4 <= jpeg.len() {
+            assert_eq!(jpeg[at], 0xFF, "segment expected at offset {at}");
+            let marker = jpeg[at + 1];
+            markers.push(marker);
+            // Start of scan: what follows is image data, not segments.
+            if marker == 0xDA {
+                break;
+            }
+            let len = u16::from_be_bytes([jpeg[at + 2], jpeg[at + 3]]) as usize;
+            at += 2 + len;
+        }
+        markers
+    }
+
+    #[test]
+    fn a_thumbnail_carries_none_of_the_metadata_of_its_source() {
+        // A photo taken with a phone can hold the place it was taken at, the
+        // device and the date. A thumbnail is handed to peers, to the hub and
+        // to the account's other devices: it must be made of pixels alone.
+        // Only a JFIF header (APP0) may come before the image tables; EXIF and
+        // XMP (APP1), a colour profile (APP2), IPTC (APP13) and a comment
+        // (COM) must not survive.
+        let rgb = RgbImage::from_pixel(600, 400, image::Rgb([200, 50, 50]));
+        let jpeg_in = jpeg_with_exif_orientation(&rgb, 6);
+        assert!(
+            jpeg_header_markers(&jpeg_in).contains(&0xE1),
+            "the source must carry an EXIF segment for this test to mean anything",
+        );
+
+        let served = resize_to_jpeg_thumbnail(&jpeg_in).expect("resize");
+        let synced = resize_to_jpeg_thumbnail_for_sync(&jpeg_in)
+            .expect("resize for sync")
+            .expect("fits the sync cap");
+
+        for (name, out) in [("served", served), ("synced", synced)] {
+            let carried: Vec<u8> = jpeg_header_markers(&out)
+                .into_iter()
+                .filter(|m| (0xE1..=0xEF).contains(m) || *m == 0xFE)
+                .collect();
+            assert!(
+                carried.is_empty(),
+                "{name} thumbnail carries metadata segments: {carried:02X?}",
+            );
+            assert!(
+                !out.windows(4).any(|w| w == b"Exif"),
+                "{name} thumbnail still names an EXIF block",
+            );
+        }
+    }
 }
