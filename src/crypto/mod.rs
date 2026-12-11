@@ -9,6 +9,7 @@
 
 pub mod account_keys;
 pub mod catalog_key;
+pub mod cover_blob;
 pub mod device_registry;
 pub mod encryption;
 pub mod envelope;
