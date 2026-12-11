@@ -661,6 +661,13 @@ static PENDING_COVER_WITHDRAWALS: std::sync::Mutex<Vec<String>> = std::sync::Mut
 /// withdrawal that never reports back, so a push is never held for good.
 const WITHDRAWAL_WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// How long the hub copies of missing covers are left alone after one of
+/// their deletions failed (ADR-077 D4). They are deleted one request each,
+/// before the catalog push, and a push follows every book edit: without
+/// this, a library with hundreds of missing covers would send, or wait the
+/// 10 s timeout of, one failing request per cover at every push.
+const MISSING_COVER_DELETION_PAUSE: std::time::Duration = std::time::Duration::from_secs(60);
+
 fn withdrawal_pending(book_id: &str) -> bool {
     PENDING_COVER_WITHDRAWALS
         .lock()
@@ -747,6 +754,72 @@ pub enum CoverUpload {
     NoLongerPublic,
 }
 
+/// Why a cover upload attempt failed, and whether it got as far as reading
+/// the file: only a cover that is on this device keeps its hub address in
+/// the catalog when its upload fails (ADR-077).
+#[derive(Debug)]
+pub struct CoverUploadFailure {
+    reason: String,
+    local_file_read: bool,
+}
+
+impl CoverUploadFailure {
+    fn before_read(reason: String) -> Self {
+        Self {
+            reason,
+            local_file_read: false,
+        }
+    }
+
+    fn after_read(reason: String) -> Self {
+        Self {
+            reason,
+            local_file_read: true,
+        }
+    }
+}
+
+impl std::fmt::Display for CoverUploadFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+
+/// What the catalog entry of a book with a local cover can say after the
+/// upload attempt of one push.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalCoverOutcome {
+    /// The hub holds the cover as this push sends it (sent now, or earlier
+    /// in this run). Carries its address.
+    OnHub(String),
+    /// The upload failed although the file is on this device. Carries the
+    /// address the hub serves this book's cover at: the entry keeps it
+    /// (ADR-077), so a reader keeps the image it cached, or gets the hub's
+    /// 404, instead of an entry with no cover until a later push.
+    UploadFailed(String),
+    /// Nothing to advertise: the file is not on this device, the book is
+    /// no longer public, or the address cannot be built.
+    NoAddress,
+}
+
+impl LocalCoverOutcome {
+    /// The address, only when the hub holds this push's upload.
+    pub fn uploaded(self) -> Option<String> {
+        match self {
+            Self::OnHub(address) => Some(address),
+            Self::UploadFailed(_) | Self::NoAddress => None,
+        }
+    }
+
+    /// The address the catalog entry carries, upload gone through or not.
+    pub fn catalog_address(self) -> Option<String> {
+        match self {
+            Self::OnHub(address) | Self::UploadFailed(address) => Some(address),
+            Self::NoAddress => None,
+        }
+    }
+}
+
 /// Outcome of [`HubDirectoryService::revoke_follow_for_peer`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FollowRevocation {
@@ -776,6 +849,13 @@ pub struct HubDirectoryService {
     /// still needs and re-uploading them, which is the cost this exists to
     /// avoid.
     uploaded_covers: std::sync::Mutex<std::collections::HashMap<String, UploadedCover>>,
+    /// Books whose hub cover this run already deleted because the local
+    /// file is missing (ADR-077 D4), so each push does not delete it again.
+    /// In memory like `uploaded_covers`, and bounded the same way: at most
+    /// one entry per catalogued book naming a local cover.
+    missing_covers_deleted: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// When such a deletion last failed, see [`MISSING_COVER_DELETION_PAUSE`].
+    missing_cover_deletion_failed_at: std::sync::Mutex<Option<std::time::Instant>>,
 }
 
 impl HubDirectoryService {
@@ -789,6 +869,8 @@ impl HubDirectoryService {
         Self {
             http_client,
             uploaded_covers: std::sync::Mutex::new(std::collections::HashMap::new()),
+            missing_covers_deleted: std::sync::Mutex::new(std::collections::HashSet::new()),
+            missing_cover_deletion_failed_at: std::sync::Mutex::new(None),
         }
     }
 
@@ -798,6 +880,12 @@ impl HubDirectoryService {
     pub fn forget_uploaded_covers(&self) {
         if let Ok(mut cache) = self.uploaded_covers.lock() {
             cache.clear();
+        }
+        if let Ok(mut deleted) = self.missing_covers_deleted.lock() {
+            deleted.clear();
+        }
+        if let Ok(mut failed_at) = self.missing_cover_deletion_failed_at.lock() {
+            *failed_at = None;
         }
     }
 
@@ -862,6 +950,11 @@ impl HubDirectoryService {
         sent_as: CoverSentAs,
         hub_url: &str,
     ) {
+        // The hub holds a cover again: if its file goes missing later, that
+        // copy has to be deleted in turn.
+        if let Ok(mut deleted) = self.missing_covers_deleted.lock() {
+            deleted.remove(book_id);
+        }
         if let Ok(mut cache) = self.uploaded_covers.lock() {
             cache.insert(
                 book_id.to_string(),
@@ -1960,7 +2053,7 @@ impl HubDirectoryService {
         covers_dir: Option<&std::path::Path>,
         stored_cover: &str,
         mode: &CoverSendMode<'_>,
-    ) -> Result<CoverUpload, String> {
+    ) -> Result<CoverUpload, CoverUploadFailure> {
         let sent_as = mode.sent_as();
         // `books.cover_url` is replicated raw across devices (ADR-011), so its
         // value is not necessarily one this device wrote: a paired device can
@@ -1988,11 +2081,16 @@ impl HubDirectoryService {
             // id would escape `covers_dir` through `join`. The derivation and
             // its allowlist live in `cover_url` so the read side asks about the
             // very file this reads, and neither can drift from the other.
-            Some(dir) => crate::utils::cover_url::own_local_cover_path(dir, book_id)
-                .ok_or_else(|| format!("refused unsafe book id {book_id}"))?,
+            Some(dir) => {
+                crate::utils::cover_url::own_local_cover_path(dir, book_id).ok_or_else(|| {
+                    CoverUploadFailure::before_read(format!("refused unsafe book id {book_id}"))
+                })?
+            }
             None => {
                 if stored_cover.split(['/', '\\']).any(|seg| seg == "..") {
-                    return Err(format!("refused traversal path for book {book_id}"));
+                    return Err(CoverUploadFailure::before_read(format!(
+                        "refused traversal path for book {book_id}"
+                    )));
                 }
                 std::path::PathBuf::from(stored_cover)
             }
@@ -2027,19 +2125,25 @@ impl HubDirectoryService {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && covers_dir.is_some() => {
                 return Ok(CoverUpload::Missing);
             }
-            Err(e) => return Err(format!("read {}: {e}", path.display())),
+            Err(e) => {
+                return Err(CoverUploadFailure::before_read(format!(
+                    "read {}: {e}",
+                    path.display()
+                )));
+            }
         };
 
         let jpeg_bytes = tokio::task::spawn_blocking(move || {
             crate::utils::cover_image::resize_to_jpeg_thumbnail(&bytes)
         })
         .await
-        .map_err(|e| format!("spawn: {e}"))??;
+        .map_err(|e| CoverUploadFailure::after_read(format!("spawn: {e}")))?
+        .map_err(CoverUploadFailure::after_read)?;
 
         let Some(hub_url) = self
             .upload_cover_as(db, book_id, jpeg_bytes, mode)
             .await
-            .map_err(|e| format!("upload: {e}"))?
+            .map_err(|e| CoverUploadFailure::after_read(format!("upload: {e}")))?
         else {
             return Ok(CoverUpload::NoLongerPublic);
         };
@@ -2089,19 +2193,41 @@ impl HubDirectoryService {
         stored_cover: &str,
         mode: &CoverSendMode<'_>,
     ) -> Option<String> {
+        self.local_cover_for_catalog(db, book_id, covers_dir, stored_cover, mode)
+            .await
+            .uploaded()
+    }
+
+    /// The upload attempt of one local cover for the catalog push under
+    /// way, with the same bookkeeping as [`Self::process_local_cover_upload`],
+    /// and what the catalog entry can say afterwards (ADR-077):
+    ///
+    /// - a failed upload keeps the hub address of a cover that is on this
+    ///   device, in both modes;
+    /// - in encrypted mode, a cover whose local file is missing is deleted
+    ///   from the hub, where it may still sit as a clear JPEG sent before
+    ///   the catalog was encrypted (D4).
+    pub async fn local_cover_for_catalog(
+        &self,
+        db: &DatabaseConnection,
+        book_id: &str,
+        covers_dir: Option<&std::path::Path>,
+        stored_cover: &str,
+        mode: &CoverSendMode<'_>,
+    ) -> LocalCoverOutcome {
         match self
             .resize_and_upload_cover(db, book_id, covers_dir, stored_cover, mode)
             .await
         {
             Ok(CoverUpload::Sent(hub_url)) => {
                 Self::clear_hub_cover_upload_failure(db, book_id).await;
-                Some(hub_url)
+                LocalCoverOutcome::OnHub(hub_url)
             }
             // Nothing was sent, so nothing needs clearing: the upload this hit
             // replays already cleared the flag, and a failure since would have
             // evicted the entry. Saves one DB write per cover on a loop that
             // runs 5s behind every book edit.
-            Ok(CoverUpload::AlreadySent(hub_url)) => Some(hub_url),
+            Ok(CoverUpload::AlreadySent(hub_url)) => LocalCoverOutcome::OnHub(hub_url),
             // Nothing to upload and nothing to report. Flagging an absence
             // would pin a permanent "cover not synced" badge on every book a
             // paired device catalogued with a photo, on a device that never
@@ -2114,9 +2240,12 @@ impl HubDirectoryService {
                      nothing to upload until the cover lane delivers them"
                 );
                 Self::clear_hub_cover_upload_failure(db, book_id).await;
-                None
+                if matches!(mode, CoverSendMode::Encrypted(_)) {
+                    self.delete_hub_copy_of_missing_cover(db, book_id).await;
+                }
+                LocalCoverOutcome::NoAddress
             }
-            Ok(CoverUpload::NoLongerPublic) => None,
+            Ok(CoverUpload::NoLongerPublic) => LocalCoverOutcome::NoAddress,
             Err(e) => {
                 tracing::error!("cover upload failed for book {book_id}: {e}");
                 // Drop any entry for this book, so the retry really re-uploads
@@ -2125,7 +2254,54 @@ impl HubDirectoryService {
                 // never come down again this run.
                 self.forget_uploaded_cover(book_id);
                 Self::mark_hub_cover_upload_failure(db, book_id).await;
-                None
+                if !e.local_file_read {
+                    return LocalCoverOutcome::NoAddress;
+                }
+                // Same address as a successful upload returns, built the
+                // way the answers to peers build it.
+                match crate::models::Book::hub_cover_prefix(db).await {
+                    Some(prefix) => LocalCoverOutcome::UploadFailed(format!("{prefix}/{book_id}")),
+                    None => LocalCoverOutcome::NoAddress,
+                }
+            }
+        }
+    }
+
+    /// Deletes the hub copy of a cover whose local file is missing, once
+    /// per run (ADR-077 D4). Best effort: a deletion that fails is tried
+    /// again at a later push, once [`MISSING_COVER_DELETION_PAUSE`] has
+    /// passed, and is not a failure shown on the book.
+    async fn delete_hub_copy_of_missing_cover(&self, db: &DatabaseConnection, book_id: &str) {
+        let already = self
+            .missing_covers_deleted
+            .lock()
+            .map(|deleted| deleted.contains(book_id))
+            .unwrap_or(false);
+        let paused = self
+            .missing_cover_deletion_failed_at
+            .lock()
+            .map(|failed_at| {
+                failed_at.is_some_and(|at| at.elapsed() < MISSING_COVER_DELETION_PAUSE)
+            })
+            .unwrap_or(false);
+        if already || paused {
+            return;
+        }
+        // Ordered with the other cover writes of this book, see `COVER_WRITES`.
+        let _ordered = COVER_WRITES.lock().await;
+        match self.delete_cover(db, book_id).await {
+            Ok(()) => {
+                if let Ok(mut deleted) = self.missing_covers_deleted.lock() {
+                    deleted.insert(book_id.to_string());
+                }
+            }
+            Err(e) => {
+                // Worth a warning: the hub may still serve that copy in
+                // clear next to an encrypted catalog.
+                tracing::warn!("hub copy of the missing cover of book {book_id} not deleted: {e}");
+                if let Ok(mut failed_at) = self.missing_cover_deletion_failed_at.lock() {
+                    *failed_at = Some(std::time::Instant::now());
+                }
             }
         }
     }

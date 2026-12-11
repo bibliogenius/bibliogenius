@@ -22,7 +22,7 @@ use rust_lib_app::crypto::errors::CryptoError;
 use rust_lib_app::db;
 use rust_lib_app::models::book;
 use rust_lib_app::services::hub_cover_send::CoverSendMode;
-use rust_lib_app::services::hub_directory_service::HubDirectoryService;
+use rust_lib_app::services::hub_directory_service::{HubDirectoryService, LocalCoverOutcome};
 use sea_orm::{ConnectionTrait, DatabaseConnection, EntityTrait, Set, Statement};
 use serial_test::serial;
 use wiremock::matchers::{method, path_regex};
@@ -740,6 +740,17 @@ struct CoverFixture {
 
 impl CoverFixture {
     async fn new(tag: &str) -> Self {
+        Self::with_upload_status(tag, 200).await
+    }
+
+    /// Same library, with a hub that answers `status` to every cover upload.
+    async fn with_upload_status(tag: &str, status: u16) -> Self {
+        Self::with_statuses(tag, status, 204).await
+    }
+
+    /// Same library, with the hub's answers to a cover upload and to a
+    /// cover deletion.
+    async fn with_statuses(tag: &str, upload: u16, deletion: u16) -> Self {
         let db = setup_db_with_hub_config().await;
         let book_id = insert_book(&db, tag).await;
         let covers_dir =
@@ -752,7 +763,12 @@ impl CoverFixture {
         unsafe { std::env::set_var("HUB_URL", hub.uri()) };
         Mock::given(method("POST"))
             .and(path_regex(r"^/api/directory/my-node/covers/[^/]+$"))
-            .respond_with(ResponseTemplate::new(200))
+            .respond_with(ResponseTemplate::new(upload))
+            .mount(&hub)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path_regex(r"^/api/directory/my-node/covers/[^/]+$"))
+            .respond_with(ResponseTemplate::new(deletion))
             .mount(&hub)
             .await;
         Self {
@@ -773,6 +789,41 @@ impl CoverFixture {
             mode,
         )
         .await
+    }
+
+    /// What the catalog entry of the book can say after an upload attempt.
+    async fn for_catalog(
+        &self,
+        svc: &HubDirectoryService,
+        mode: &CoverSendMode<'_>,
+    ) -> LocalCoverOutcome {
+        svc.local_cover_for_catalog(
+            &self.db,
+            &self.book_id,
+            Some(self.covers_dir.as_path()),
+            self.stored.to_str().expect("utf-8 path"),
+            mode,
+        )
+        .await
+    }
+
+    fn address(&self) -> String {
+        format!(
+            "{}/api/directory/my-node/covers/{}",
+            self.hub.uri(),
+            self.book_id
+        )
+    }
+
+    /// Method of each request the hub received on the cover path, in order.
+    async fn methods(&self) -> Vec<String> {
+        self.hub
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| r.method.to_string())
+            .collect()
     }
 
     /// Content type and body of each cover the hub received, in order.
@@ -956,4 +1007,173 @@ async fn the_default_upload_is_clear_and_shares_the_clear_memory() {
     assert_eq!(received.len(), 1);
     assert_eq!(received[0].0, "image/jpeg");
     assert!(received[0].1.starts_with(&JPEG_MAGIC));
+}
+
+/// ADR-077 "a failed upload keeps the address": the catalog entry of a
+/// cover that is on this device carries its hub address whether or not this
+/// run's upload went through, in both modes. A reader then keeps what it
+/// cached, or gets the hub's 404, instead of losing the address.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_failed_upload_keeps_the_address_for_the_catalog() {
+    let fx = CoverFixture::with_upload_status("KeepsAddress", 500).await;
+    let key = CoverKey::derive(&CatalogKey::generate()).unwrap();
+    let svc = HubDirectoryService::new();
+
+    let clear = fx.for_catalog(&svc, &CoverSendMode::Clear).await;
+    assert_eq!(clear, LocalCoverOutcome::UploadFailed(fx.address()));
+    assert_eq!(clear.clone().catalog_address(), Some(fx.address()));
+    assert_eq!(clear.uploaded(), None, "the upload itself still failed");
+    assert!(
+        read_failure_flag(&fx.db, &fx.book_id).await.is_some(),
+        "the failure stays shown on the book"
+    );
+
+    let encrypted = fx.for_catalog(&svc, &CoverSendMode::Encrypted(&key)).await;
+    assert_eq!(encrypted, LocalCoverOutcome::UploadFailed(fx.address()));
+    // Nothing was remembered: each attempt reached the hub.
+    assert_eq!(fx.methods().await, ["POST", "POST"]);
+}
+
+/// The kept address is the very one a successful upload returns, so the
+/// catalog does not change when the retry goes through.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn the_kept_address_is_the_one_a_successful_upload_returns() {
+    let fx = CoverFixture::new("SameAddress").await;
+
+    let sent = fx
+        .for_catalog(&HubDirectoryService::new(), &CoverSendMode::Clear)
+        .await;
+
+    assert_eq!(sent, LocalCoverOutcome::OnHub(fx.address()));
+    assert_eq!(sent.clone().catalog_address(), Some(fx.address()));
+    assert_eq!(sent.uploaded(), Some(fx.address()));
+}
+
+/// No address without the file: an absent cover, a path that leads nowhere
+/// and a refused path have nothing the hub could serve under this book.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_cover_that_is_not_on_this_device_gets_no_address() {
+    let fx = CoverFixture::with_upload_status("NoAddress", 500).await;
+    let svc = HubDirectoryService::new();
+
+    // App mode, bytes not delivered yet.
+    std::fs::remove_file(&fx.stored).expect("remove cover file");
+    assert_eq!(
+        fx.for_catalog(&svc, &CoverSendMode::Clear).await,
+        LocalCoverOutcome::NoAddress
+    );
+
+    // Server mode: a stored path that leads nowhere, then a traversal.
+    for stored in ["/nonexistent/bg/cover.jpg", "../../etc/hosts"] {
+        let outcome = svc
+            .local_cover_for_catalog(&fx.db, &fx.book_id, None, stored, &CoverSendMode::Clear)
+            .await;
+        assert_eq!(outcome, LocalCoverOutcome::NoAddress, "{stored}");
+    }
+    assert!(
+        fx.methods().await.is_empty(),
+        "nothing was read, nothing sent"
+    );
+}
+
+/// ADR-077 D4: the hub's orphan cleaner keeps the cover of every book that
+/// names a local cover, even when the file is gone, so a clear JPEG sent
+/// before the catalog was encrypted would stay readable by anyone. In
+/// encrypted mode the owner deletes that hub copy, once per run. A clear
+/// push leaves it alone, as before.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn in_encrypted_mode_a_cover_whose_file_is_missing_is_deleted_from_the_hub() {
+    let fx = CoverFixture::new("MissingDeleted").await;
+    std::fs::remove_file(&fx.stored).expect("remove cover file");
+    let key = CoverKey::derive(&CatalogKey::generate()).unwrap();
+    let svc = HubDirectoryService::new();
+
+    assert_eq!(
+        fx.for_catalog(&svc, &CoverSendMode::Clear).await,
+        LocalCoverOutcome::NoAddress
+    );
+    assert!(
+        fx.methods().await.is_empty(),
+        "a clear push deletes nothing"
+    );
+
+    for _ in 0..2 {
+        assert_eq!(
+            fx.for_catalog(&svc, &CoverSendMode::Encrypted(&key)).await,
+            LocalCoverOutcome::NoAddress
+        );
+    }
+    assert_eq!(
+        fx.methods().await,
+        ["DELETE"],
+        "one deletion for the run, not one per push"
+    );
+    assert_eq!(
+        read_failure_flag(&fx.db, &fx.book_id).await,
+        None,
+        "an absence is still not a failure"
+    );
+}
+
+/// The memory of that deletion ends when the cover is uploaded again: a
+/// file that came back and then went missing once more is deleted again.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_cover_that_came_back_and_left_again_is_deleted_again() {
+    let fx = CoverFixture::new("MissingAgain").await;
+    let key = CoverKey::derive(&CatalogKey::generate()).unwrap();
+    let mode = CoverSendMode::Encrypted(&key);
+    let svc = HubDirectoryService::new();
+
+    std::fs::remove_file(&fx.stored).expect("remove cover file");
+    fx.for_catalog(&svc, &mode).await;
+    write_png_at(&fx.stored, 64, 96);
+    assert_eq!(
+        fx.for_catalog(&svc, &mode).await,
+        LocalCoverOutcome::OnHub(fx.address())
+    );
+    std::fs::remove_file(&fx.stored).expect("remove cover file");
+    fx.for_catalog(&svc, &mode).await;
+
+    assert_eq!(fx.methods().await, ["DELETE", "POST", "DELETE"]);
+}
+
+/// A hub that fails one deletion is left alone for a while: a library with
+/// hundreds of missing covers must not send, or wait for, one failing
+/// request per cover at every push.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_failed_deletion_pauses_the_deletion_of_the_other_missing_covers() {
+    let fx = CoverFixture::with_statuses("DeletionPause", 200, 500).await;
+    std::fs::remove_file(&fx.stored).expect("remove cover file");
+    let other_book = insert_book(&fx.db, "DeletionPause Two").await;
+    let key = CoverKey::derive(&CatalogKey::generate()).unwrap();
+    let mode = CoverSendMode::Encrypted(&key);
+    let svc = HubDirectoryService::new();
+
+    // Two pushes over two books whose cover file is missing.
+    for _ in 0..2 {
+        for book_id in [&fx.book_id, &other_book] {
+            let outcome = svc
+                .local_cover_for_catalog(
+                    &fx.db,
+                    book_id,
+                    Some(fx.covers_dir.as_path()),
+                    &format!("{book_id}.jpg"),
+                    &mode,
+                )
+                .await;
+            assert_eq!(outcome, LocalCoverOutcome::NoAddress);
+        }
+    }
+
+    assert_eq!(
+        fx.methods().await,
+        ["DELETE"],
+        "after one failed deletion the others wait"
+    );
 }

@@ -186,13 +186,13 @@ async fn build_hub_catalog(
         id_to_index.insert(book_id_val, idx);
     }
 
-    // Upload local cover thumbnails to the hub. A failure here leaves
-    // `entries[idx].cover_url = None`, so the peer sees no cover for this
-    // book until the next sync retries (naturally: the next sync re-iterates
-    // all owned books and re-attempts the upload, the new catalog payload
-    // includes the now-filled cover_url so its hash differs and the push
-    // goes through). Logged at ERROR so the failure is diagnosable rather
-    // than drowned in warn-level noise.
+    // Upload local cover thumbnails to the hub. An entry carries the hub
+    // address of its cover whenever the file is on this device, whether or
+    // not this run's upload went through (ADR-077): a reader then keeps the
+    // image it cached, or gets the hub's 404 and shows a placeholder, where
+    // a missing address used to take the cover away until a later push.
+    // The next sync re-iterates all owned books and re-attempts the upload.
+    // A failure is logged at ERROR and stays shown on the book.
     // `path` is the raw `books.cover_url` value; the upload resolves it
     // against the current covers directory rather than opening it directly,
     // the same way the peer-facing endpoint does. On iOS the absolute prefix
@@ -207,8 +207,9 @@ async fn build_hub_catalog(
     let cover_book_ids: Vec<String> = local_covers.iter().map(|(bid, _, _)| bid.clone()).collect();
     for (bid, path, updated_at) in &local_covers {
         if let Some(hub_url) = svc
-            .process_local_cover_upload_as(db, bid, covers_dir, path, covers)
+            .local_cover_for_catalog(db, bid, covers_dir, path, covers)
             .await
+            .catalog_address()
             && let Some(&idx) = id_to_index.get(bid)
         {
             // Append the canonical ?v=tag so peers bust their
