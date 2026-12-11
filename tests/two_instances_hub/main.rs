@@ -7,7 +7,10 @@
 //! offline reader, and the withdrawal of a registration (ADR-073 D4): what
 //! the hub keeps, the silence that follows, the LAN that keeps working,
 //! registering again, a hub that does not answer, and the answer the hub
-//! gives for a profile it already deleted.
+//! gives for a profile it already deleted; and a borrow request between the
+//! two paired libraries, accepted over the LAN, accepted while the borrower
+//! is offline (the confirmation through the relay), and refused at once for
+//! a book already out.
 //!
 //! Not part of `cargo test`: the target needs the `it-loopback` feature and
 //! a hub started with `make it-up` in bibliogenius-hub.
@@ -778,5 +781,145 @@ async fn a_profile_the_hub_already_deleted_reads_as_not_confirmed() {
         .await,
         "0|0|0|0",
         "and the recovery attempt recreated nothing on the hub"
+    );
+}
+
+// ── Borrowing between paired libraries ───────────────────────────────────
+
+/// The book the reader borrows from the owner.
+const LOAN_ISBN: &str = "9782070360420";
+const LOAN_TITLE: &str = "The Plague";
+
+/// The state of an accepted loan on both databases: the owner's request
+/// accepted, its copy loaned under one active loan; the reader's request
+/// accepted and linked to it, the book held without being owned, through
+/// a borrowed copy that names the owner as lender.
+async fn assert_loan_recorded_on_both_sides(owner: &Instance, reader: &Instance, owner_book: &str) {
+    let incoming = owner.incoming_requests().await;
+    assert_eq!(incoming.len(), 1, "one request on the owner: {incoming:?}");
+    assert_eq!(incoming[0].status, "accepted");
+    let lender_copies = owner.copies_of(owner_book).await;
+    assert_eq!(lender_copies.len(), 1);
+    assert_eq!(lender_copies[0].status, "loaned", "the owner's copy is out");
+    let loans = owner.loans_of(&lender_copies[0].id).await;
+    assert_eq!(loans.len(), 1, "one loan on the owner's copy: {loans:?}");
+    assert_eq!(loans[0].status, "active");
+
+    let outgoing = reader.outgoing_requests().await;
+    assert_eq!(outgoing.len(), 1, "one request on the reader: {outgoing:?}");
+    assert_eq!(outgoing[0].status, "accepted");
+    assert_eq!(
+        outgoing[0].lender_request_id.as_deref(),
+        Some(incoming[0].id.as_str()),
+        "the reader's request knows the owner's"
+    );
+    let books = reader.books_with_isbn(LOAN_ISBN).await;
+    assert_eq!(books.len(), 1, "one book on the reader: {books:?}");
+    assert!(!books[0].owned, "a borrowed book is not owned");
+    assert_eq!(outgoing[0].book_id.as_deref(), Some(books[0].id.as_str()));
+    let borrowed = reader.copies_of(&books[0].id).await;
+    assert_eq!(borrowed.len(), 1, "one copy on the reader: {borrowed:?}");
+    assert_eq!(borrowed[0].status, "borrowed");
+    let owner_on_reader = reader.peer_row(owner.node_id()).await.expect("owner row");
+    assert_eq!(borrowed[0].lender_peer_id, Some(owner_on_reader.id));
+    assert_eq!(
+        borrowed[0].lender_library_uuid.as_deref(),
+        Some(owner.node_id())
+    );
+}
+
+/// The reader asks the owner for its book and waits for the owner's
+/// decision: the request is recorded on both sides, still pending.
+/// Returns the owner's book id and the owner's request id.
+async fn request_waiting_on_the_owner(owner: &Instance, reader: &Instance) -> (String, String) {
+    let owner_book = owner.add_book(LOAN_TITLE, LOAN_ISBN, "available").await;
+    let answer = reader
+        .request_book(owner, LOAN_ISBN, LOAN_TITLE, &owner_book)
+        .await;
+    assert_eq!(answer["status"], "pending", "{answer}");
+    let incoming = owner.incoming_requests().await;
+    assert_eq!(incoming.len(), 1, "{incoming:?}");
+    assert_eq!(incoming[0].status, "pending");
+    assert_eq!(incoming[0].book_id.as_deref(), Some(owner_book.as_str()));
+    let outgoing = reader.outgoing_requests().await;
+    assert_eq!(outgoing.len(), 1, "{outgoing:?}");
+    assert_eq!(outgoing[0].status, "pending");
+    (owner_book, incoming[0].id.clone())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_borrow_request_accepted_over_the_lan_records_the_loan_on_both_sides() {
+    let (_hub, logs, owner, reader) = paired_libraries().await;
+    let (owner_book, request_id) = request_waiting_on_the_owner(&owner, &reader).await;
+    logs.wait_for(
+        &format!("E2EE: Loan request created: {request_id}"),
+        Duration::from_secs(1),
+    )
+    .await;
+
+    owner.answer_request(&request_id, "accepted").await;
+    logs.wait_for("E2EE: Loan confirmation sent to", Duration::from_secs(1))
+        .await;
+    assert_loan_recorded_on_both_sides(&owner, &reader, &owner_book).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_borrow_accepted_while_the_reader_is_offline_reaches_it_through_the_relay() {
+    let (_hub, logs, owner, reader) = paired_libraries().await;
+    let (owner_book, request_id) = request_waiting_on_the_owner(&owner, &reader).await;
+
+    // The reader's device sleeps before the owner decides: the
+    // confirmation can only wait in its mailbox.
+    reader.go_offline();
+    owner.answer_request(&request_id, "accepted").await;
+    assert_eq!(
+        reader.outgoing_requests().await[0].status,
+        "pending",
+        "nothing reached the reader on the LAN"
+    );
+    assert!(
+        reader.books_with_isbn(LOAN_ISBN).await.is_empty(),
+        "no borrowed book before the relay is read"
+    );
+
+    reader.poll_relay().await;
+    logs.wait_for(
+        &format!("E2EE: Loan confirmation for '{LOAN_TITLE}'"),
+        Duration::from_secs(1),
+    )
+    .await;
+    assert_loan_recorded_on_both_sides(&owner, &reader, &owner_book).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_borrow_request_for_a_book_already_out_is_refused_at_once() {
+    let (_hub, logs, owner, reader) = paired_libraries().await;
+    let owner_book = owner.add_book(LOAN_TITLE, LOAN_ISBN, "loaned").await;
+
+    let answer = reader
+        .request_book(&owner, LOAN_ISBN, LOAN_TITLE, &owner_book)
+        .await;
+    assert_eq!(answer["status"], "rejected", "{answer}");
+    assert_eq!(answer["reason"], "no_available_copy", "{answer}");
+    // The plaintext fallback gives the same answer: the log line shows the
+    // lender read the request under E2EE.
+    logs.wait_for("E2EE: Loan request auto-rejected:", Duration::from_secs(1))
+        .await;
+
+    let incoming = owner.incoming_requests().await;
+    assert_eq!(incoming.len(), 1, "{incoming:?}");
+    assert_eq!(incoming[0].status, "rejected");
+    let copies = owner.copies_of(&owner_book).await;
+    assert_eq!(copies[0].status, "loaned", "the owner's copy is untouched");
+    assert!(owner.loans_of(&copies[0].id).await.is_empty(), "no loan");
+    let outgoing = reader.outgoing_requests().await;
+    assert_eq!(outgoing.len(), 1, "{outgoing:?}");
+    assert_eq!(outgoing[0].status, "rejected");
+    assert!(
+        reader.books_with_isbn(LOAN_ISBN).await.is_empty(),
+        "no book appears on the reader"
     );
 }

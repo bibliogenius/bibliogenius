@@ -181,7 +181,13 @@ withdrawal of a registration (ADR-073 D4: profile, catalog, follows and
 mailbox gone from the hub, nothing more sent behind the closed gate, the
 LAN still answering, registering again, a hub that does not answer, and
 the "not confirmed" the hub's answer gives for a profile it already
-deleted). What needs
+deleted), and a borrow request between the two paired libraries, sent
+through the app's own handler and accepted through the lender's: over the
+LAN, then with the borrower offline so the confirmation waits in its relay
+mailbox, each time checking both databases (lender's copy loaned under an
+active loan, borrower's request accepted and a borrowed copy on a book it
+does not own), plus the immediate refusal of a book already out. The
+book's return is not replayed. What needs
 a device stays in the manual recipe: sleep, Keychain, mDNS, the real hub
 switch, a reader reinstalled under new keys. The reader joins the readers
 list through the bootstrap of the first encrypted push, not through the

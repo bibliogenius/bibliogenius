@@ -18,7 +18,9 @@ use axum::routing::{delete, post, put};
 use rust_lib_app::api;
 use rust_lib_app::crypto::envelope::ClearMessage;
 use rust_lib_app::infrastructure::AppState;
-use rust_lib_app::models::{peer, relay_config};
+use rust_lib_app::models::{
+    book, copy, loan, p2p_outgoing_request, p2p_request, peer, relay_config,
+};
 use rust_lib_app::services::IdentityService;
 use rust_lib_app::services::hub_catalog_key_store::CatalogKeyStore;
 use rust_lib_app::services::hub_catalog_sync::{CatalogSyncMode, HubCatalogToPush};
@@ -27,7 +29,7 @@ use rust_lib_app::services::hub_directory_service::{
 };
 use rust_lib_app::services::nudge_events::NudgeSource;
 use rust_lib_app::services::relay_poller;
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
+use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set};
 use tower::ServiceExt;
 
 /// Where `make it-up` publishes the throwaway hub.
@@ -631,6 +633,127 @@ impl Instance {
             Some(serde_json::json!({ "status": "accepted" })),
         )
         .await;
+    }
+
+    /// An owned book with a single copy in `copy_status` ("available" to
+    /// lend it, "loaned" for a book already out). Returns the book id.
+    pub async fn add_book(&self, title: &str, isbn: &str, copy_status: &str) -> String {
+        let now = chrono::Utc::now().to_rfc3339();
+        let book_id = book::ActiveModel {
+            title: Set(title.to_string()),
+            isbn: Set(Some(isbn.to_string())),
+            owned: Set(true),
+            created_at: Set(now.clone()),
+            updated_at: Set(now.clone()),
+            ..Default::default()
+        }
+        .insert(&self.db)
+        .await
+        .unwrap_or_else(|e| panic!("[{}] book insert failed: {e}", self.name))
+        .id;
+        let library_id = rust_lib_app::utils::library_helpers::resolve_library_id(&self.db)
+            .await
+            .unwrap_or_else(|e| panic!("[{}] no library: {e}", self.name));
+        copy::ActiveModel {
+            book_id: Set(book_id.clone()),
+            library_id: Set(library_id),
+            status: Set(copy_status.to_string()),
+            is_temporary: Set(false),
+            created_at: Set(now.clone()),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(&self.db)
+        .await
+        .unwrap_or_else(|e| panic!("[{}] copy insert failed: {e}", self.name));
+        book_id
+    }
+
+    /// Asks `lender` for one of its books through the handler the app calls
+    /// from a peer's shelf. Returns the handler's answer.
+    pub async fn request_book(
+        &self,
+        lender: &Instance,
+        isbn: &str,
+        title: &str,
+        book_id: &str,
+    ) -> serde_json::Value {
+        let app = Router::new()
+            .route(
+                "/peers/request_by_url",
+                post(api::peer::request_book_by_url),
+            )
+            .with_state(self.state.clone());
+        self.owner_call(
+            app,
+            "POST",
+            "/peers/request_by_url",
+            Some(serde_json::json!({
+                "peer_url": lender.url(),
+                "book_isbn": isbn,
+                "book_title": title,
+                "book_id": book_id,
+            })),
+        )
+        .await
+    }
+
+    /// Answers an incoming borrow request ("accepted", "rejected"), the
+    /// lender's gesture in the requests screen.
+    pub async fn answer_request(&self, request_id: &str, status: &str) {
+        let app = Router::new()
+            .route("/peers/requests/:id", put(api::peer::update_request_status))
+            .with_state(self.state.clone());
+        self.owner_call(
+            app,
+            "PUT",
+            &format!("/peers/requests/{request_id}"),
+            Some(serde_json::json!({ "status": status })),
+        )
+        .await;
+    }
+
+    /// The borrow requests this library received.
+    pub async fn incoming_requests(&self) -> Vec<p2p_request::Model> {
+        p2p_request::Entity::find()
+            .all(&self.db)
+            .await
+            .expect("p2p_requests query")
+    }
+
+    /// The borrow requests this library sent.
+    pub async fn outgoing_requests(&self) -> Vec<p2p_outgoing_request::Model> {
+        p2p_outgoing_request::Entity::find()
+            .all(&self.db)
+            .await
+            .expect("p2p_outgoing_requests query")
+    }
+
+    /// The books of this library with an ISBN of `isbn`.
+    pub async fn books_with_isbn(&self, isbn: &str) -> Vec<book::Model> {
+        book::Entity::find()
+            .filter(book::Column::Isbn.eq(isbn))
+            .all(&self.db)
+            .await
+            .expect("books query")
+    }
+
+    /// The copies of `book_id`.
+    pub async fn copies_of(&self, book_id: &str) -> Vec<copy::Model> {
+        copy::Entity::find()
+            .filter(copy::Column::BookId.eq(book_id))
+            .all(&self.db)
+            .await
+            .expect("copies query")
+    }
+
+    /// The loans recorded on `copy_id`.
+    pub async fn loans_of(&self, copy_id: &str) -> Vec<loan::Model> {
+        loan::Entity::find()
+            .filter(loan::Column::CopyId.eq(copy_id))
+            .all(&self.db)
+            .await
+            .expect("loans query")
     }
 
     /// Sends an E2EE message to `peer`, direct first then by relay, waiting
