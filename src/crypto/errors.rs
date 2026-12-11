@@ -24,6 +24,10 @@ pub enum CryptoError {
     /// The ciphertext names a key other than the one held (ADR-072: an
     /// outdated wrap after a rotation).
     KeyIdMismatch,
+    /// The key exchange gave a shared secret that does not depend on our
+    /// own key (a low-order public key, the all-zero key for instance):
+    /// anyone could derive the same encryption key (ADR-076 D2).
+    NonContributoryKey,
 }
 
 impl fmt::Display for CryptoError {
@@ -39,6 +43,7 @@ impl fmt::Display for CryptoError {
             Self::UnknownSender => write!(f, "unknown sender"),
             Self::IdentityNotAvailable => write!(f, "identity not available"),
             Self::KeyIdMismatch => write!(f, "key id mismatch"),
+            Self::NonContributoryKey => write!(f, "non-contributory key exchange"),
         }
     }
 }

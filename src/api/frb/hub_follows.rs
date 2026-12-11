@@ -241,6 +241,10 @@ pub async fn hub_directory_unfollow(node_id: String) -> Result<(), String> {
 // ---------------------------------------------------------------------------
 
 /// Creates a hub-mediated borrow request for a book from a followed library.
+/// Sealed for both libraries when the lender can open it (ADR-076).
+/// Fails with "borrow_duplicate" when a pending request for the same book
+/// toward this library exists, "borrow_pending_limit" when the hub holds the
+/// maximum of pending requests toward it.
 pub async fn hub_directory_create_borrow_request(
     lender_node_id: String,
     isbn: String,
@@ -248,7 +252,13 @@ pub async fn hub_directory_create_borrow_request(
 ) -> Result<FrbHubBorrowRequest, String> {
     let db = hub_db()?;
     hub_directory_svc()
-        .create_borrow_request(db, &lender_node_id, &isbn, &book_title)
+        .create_borrow_request(
+            db,
+            &lender_node_id,
+            &isbn,
+            &book_title,
+            identity_x25519_secret(),
+        )
         .await
         .map(FrbHubBorrowRequest::from)
         .map_err(|e| e.to_string())
@@ -258,7 +268,7 @@ pub async fn hub_directory_create_borrow_request(
 pub async fn hub_directory_incoming_borrow_requests() -> Result<Vec<FrbHubBorrowRequest>, String> {
     let db = hub_db()?;
     hub_directory_svc()
-        .incoming_borrow_requests(db)
+        .incoming_borrow_requests(db, identity_x25519_secret())
         .await
         .map(|v| v.into_iter().map(FrbHubBorrowRequest::from).collect())
         .map_err(|e| e.to_string())
@@ -268,20 +278,22 @@ pub async fn hub_directory_incoming_borrow_requests() -> Result<Vec<FrbHubBorrow
 pub async fn hub_directory_outgoing_borrow_requests() -> Result<Vec<FrbHubBorrowRequest>, String> {
     let db = hub_db()?;
     hub_directory_svc()
-        .outgoing_borrow_requests(db)
+        .outgoing_borrow_requests(db, identity_x25519_secret())
         .await
         .map(|v| v.into_iter().map(FrbHubBorrowRequest::from).collect())
         .map_err(|e| e.to_string())
 }
 
 /// Resolves a borrow request. resolution: "accept" | "reject"
+/// The duplicates shown as this request get the same answer (ADR-076 D4).
+/// Fails with "borrow_unreadable" when accepting an unreadable request.
 pub async fn hub_directory_resolve_borrow_request(
     request_id: i64,
     resolution: String,
 ) -> Result<FrbHubBorrowRequest, String> {
     let db = hub_db()?;
     hub_directory_svc()
-        .resolve_borrow_request(db, request_id, &resolution)
+        .resolve_borrow_request(db, request_id, &resolution, identity_x25519_secret())
         .await
         .map(FrbHubBorrowRequest::from)
         .map_err(|e| e.to_string())

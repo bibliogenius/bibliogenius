@@ -10163,6 +10163,8 @@ impl SseDecode for crate::api::frb::FrbHubBorrowRequest {
         let mut var_resolvedAt = <Option<String>>::sse_decode(deserializer);
         let mut var_requesterDisplayName = <Option<String>>::sse_decode(deserializer);
         let mut var_lenderDisplayName = <Option<String>>::sse_decode(deserializer);
+        let mut var_sealed = <bool>::sse_decode(deserializer);
+        let mut var_unreadable = <bool>::sse_decode(deserializer);
         return crate::api::frb::FrbHubBorrowRequest {
             id: var_id,
             requester_node_id: var_requesterNodeId,
@@ -10174,6 +10176,8 @@ impl SseDecode for crate::api::frb::FrbHubBorrowRequest {
             resolved_at: var_resolvedAt,
             requester_display_name: var_requesterDisplayName,
             lender_display_name: var_lenderDisplayName,
+            sealed: var_sealed,
+            unreadable: var_unreadable,
         };
     }
 }
@@ -13620,6 +13624,8 @@ impl flutter_rust_bridge::IntoDart for crate::api::frb::FrbHubBorrowRequest {
             self.resolved_at.into_into_dart().into_dart(),
             self.requester_display_name.into_into_dart().into_dart(),
             self.lender_display_name.into_into_dart().into_dart(),
+            self.sealed.into_into_dart().into_dart(),
+            self.unreadable.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -15346,6 +15352,8 @@ impl SseEncode for crate::api::frb::FrbHubBorrowRequest {
         <Option<String>>::sse_encode(self.resolved_at, serializer);
         <Option<String>>::sse_encode(self.requester_display_name, serializer);
         <Option<String>>::sse_encode(self.lender_display_name, serializer);
+        <bool>::sse_encode(self.sealed, serializer);
+        <bool>::sse_encode(self.unreadable, serializer);
     }
 }
 

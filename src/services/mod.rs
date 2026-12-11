@@ -30,6 +30,7 @@ pub mod game_finish;
 pub mod gamification_service;
 pub mod household_import;
 pub mod household_service;
+pub mod hub_borrow_seal;
 pub mod hub_catalog_e2ee;
 pub mod hub_catalog_key_store;
 pub mod hub_catalog_readers;

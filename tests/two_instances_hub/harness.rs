@@ -809,6 +809,8 @@ impl Instance {
             relay_mailbox_id: relay.as_ref().map(|r| r.mailbox_uuid.clone()),
             relay_write_token: relay.as_ref().map(|r| r.write_token.clone()),
             avatar_config: None,
+            // The key above is the loaded identity's, as the FFI sends it.
+            declare_sealed_borrow: true,
             adopt_hub_visibility: false,
         };
         self.svc

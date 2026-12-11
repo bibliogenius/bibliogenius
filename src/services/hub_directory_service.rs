@@ -36,6 +36,15 @@ pub enum HubDirectoryError {
     CatalogInvalid(String),
     /// The hub gate is closed (ADR-073): the request was not sent.
     HubSilenced,
+    /// A pending request for the same book toward the same library already
+    /// exists (ADR-076 D4): nothing was sent. Displays as its code.
+    BorrowDuplicate,
+    /// The hub holds the maximum of pending requests of this pair (ADR-076
+    /// D4). Displays as its code.
+    BorrowPendingLimit,
+    /// An unreadable request cannot be accepted (ADR-076 D6). Displays as
+    /// its code.
+    BorrowUnreadable,
 }
 
 impl From<crate::services::hub_gate::HubSilenced> for HubDirectoryError {
@@ -54,6 +63,10 @@ impl std::fmt::Display for HubDirectoryError {
             Self::CatalogKeyUnavailable(e) => write!(f, "Catalog key unavailable: {e}"),
             Self::CatalogInvalid(e) => write!(f, "Catalog invalid: {e}"),
             Self::HubSilenced => f.write_str(crate::services::hub_gate::HUB_SILENCED_MESSAGE),
+            // Bare codes: the app translates them.
+            Self::BorrowDuplicate => f.write_str("borrow_duplicate"),
+            Self::BorrowPendingLimit => f.write_str("borrow_pending_limit"),
+            Self::BorrowUnreadable => f.write_str("borrow_unreadable"),
         }
     }
 }
@@ -131,6 +144,10 @@ pub struct HubProfile {
     /// One-time recovery code (returned once on first registration and on recovery).
     #[serde(default)]
     pub recovery_code: Option<String>,
+    /// The library runs a build that opens sealed borrow requests (ADR-076
+    /// D5). Absent from older hubs: a requester then sends in clear.
+    #[serde(default)]
+    pub sealed_borrow: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -377,6 +394,21 @@ pub struct HubBorrowRequest {
     pub requester_display_name: Option<String>,
     #[serde(default)]
     pub lender_display_name: Option<String>,
+    #[serde(default)]
+    pub expires_at: Option<String>,
+    /// The copy sealed for the caller (ADR-076 D1). Consumed by the core
+    /// when it opens the row, never passed on.
+    #[serde(default, skip_serializing)]
+    pub sealed_payload: Option<String>,
+    /// The request reached the hub sealed. Set by the core, never read
+    /// from the hub's answer.
+    #[serde(skip_deserializing)]
+    pub sealed: bool,
+    /// The sealed copy could not be opened or failed the reader's checks
+    /// (ADR-076 D3, D6): `isbn` and `book_title` are then empty. Set by the
+    /// core, never read from the hub's answer.
+    #[serde(skip_deserializing)]
+    pub unreadable: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -415,6 +447,12 @@ pub struct RegisterParams {
     pub relay_mailbox_id: Option<String>,
     pub relay_write_token: Option<String>,
     pub avatar_config: Option<String>,
+    /// Declare the capability to open sealed borrow requests (ADR-076 D5).
+    /// Set only by the FFI, when the identity secret is loaded and
+    /// `x25519_public_key` is its public half: a key the app read from the
+    /// database while the identity could not be decrypted must not
+    /// advertise a capability the core cannot honour.
+    pub declare_sealed_borrow: bool,
     /// Take the hub's visibility flags as the owner's when this call sends
     /// none. Set only by the app, once, right after it restored the write
     /// token from the Keychain on a reinstall: the local row is then a
@@ -1115,8 +1153,15 @@ impl HubDirectoryService {
             Some(id) => serde_json::Value::Number(id.into()),
             None => serde_json::Value::Null,
         };
+        // ADR-076 D5: the capability to open sealed borrow requests travels
+        // with the key that opens them, and only when the caller says the
+        // identity behind that key is loaded. The hub reads an absent
+        // `sealed_borrow` as false, so a body without it withdraws it.
         if let Some(ref key) = params.x25519_public_key {
             body["x25519_public_key"] = serde_json::Value::String(key.clone());
+            if params.declare_sealed_borrow {
+                body["sealed_borrow"] = serde_json::Value::Bool(true);
+            }
         }
         if let Some(ref url) = params.website {
             body["website"] = serde_json::Value::String(url.clone());
@@ -2441,27 +2486,105 @@ impl HubDirectoryService {
     // -----------------------------------------------------------------------
 
     /// Creates a hub-mediated borrow request.
+    ///
+    /// ADR-076: refuses a duplicate of a pending request first (D4), then
+    /// reads the lender's profile afresh and seals the book for both
+    /// parties when the lender declares it can open it, else sends it in
+    /// clear (D5). A profile that cannot be read sends nothing.
+    /// `identity` is this device's X25519 secret: it seals and opens the
+    /// requester's own copy.
     pub async fn create_borrow_request(
         &self,
         db: &DatabaseConnection,
         lender_node_id: &str,
         isbn: &str,
         book_title: &str,
+        identity: Option<&x25519_dalek::StaticSecret>,
     ) -> Result<HubBorrowRequest, HubDirectoryError> {
+        use crate::services::hub_borrow_seal as seal;
+
         let cfg = Self::get_config(db)
             .await?
             .ok_or(HubDirectoryError::NotRegistered)?;
         let hub_url = Self::hub_base_url_for_request()?;
+
+        let outgoing = self.outgoing_borrow_requests(db, identity).await?;
+        if seal::has_pending_duplicate(&outgoing, lender_node_id, isbn, chrono::Utc::now()) {
+            return Err(HubDirectoryError::BorrowDuplicate);
+        }
+
+        let lender = self.get_profile(db, lender_node_id).await?;
+        let body = match seal::lender_sealing_key(&lender) {
+            Some(lender_key) => {
+                // Without its own key the device could neither seal its
+                // copy nor read the answer: it sends nothing rather than
+                // fall back on clear toward a lender that can open.
+                let secret = identity.ok_or_else(|| {
+                    HubDirectoryError::Config("identity not available".to_string())
+                })?;
+                let own_key = x25519_dalek::PublicKey::from(secret).to_bytes();
+                let copies = seal::seal_borrow_request(
+                    &cfg.node_id,
+                    lender_node_id,
+                    &lender_key,
+                    &own_key,
+                    isbn,
+                    book_title,
+                )
+                .map_err(|e| HubDirectoryError::Config(e.to_string()))?;
+                serde_json::json!({
+                    "lender_node_id": lender_node_id,
+                    "sealed_for_lender": copies.for_lender,
+                    "sealed_for_requester": copies.for_requester,
+                })
+            }
+            None => serde_json::json!({
+                "lender_node_id": lender_node_id,
+                "isbn": isbn,
+                "book_title": book_title,
+            }),
+        };
 
         let response = self
             .http_client
             .post(format!("{hub_url}/api/directory/borrow"))
             .header("Authorization", format!("Bearer {}", cfg.write_token))
-            .json(&serde_json::json!({
-                "lender_node_id": lender_node_id,
-                "isbn": isbn,
-                "book_title": book_title,
-            }))
+            .json(&body)
+            .send()
+            .await?;
+
+        let status = response.status().as_u16();
+        if status >= 400 {
+            let msg = response.text().await.unwrap_or_default();
+            return Err(seal::borrow_create_error(status, msg));
+        }
+
+        let created: HubBorrowRequest = response
+            .json()
+            .await
+            .map_err(|e| HubDirectoryError::Network(e.to_string()))?;
+        Ok(seal::open_borrow_row(
+            created,
+            seal::BorrowRole::Requester,
+            identity,
+        ))
+    }
+
+    /// GET one of the two borrow lists, rows as the hub serves them.
+    async fn fetch_borrow_list(
+        &self,
+        db: &DatabaseConnection,
+        which: &str,
+    ) -> Result<Vec<HubBorrowRequest>, HubDirectoryError> {
+        let cfg = Self::get_config(db)
+            .await?
+            .ok_or(HubDirectoryError::NotRegistered)?;
+        let hub_url = Self::hub_base_url_for_request()?;
+
+        let response = self
+            .http_client
+            .get(format!("{hub_url}/api/directory/borrow/{which}"))
+            .header("Authorization", format!("Bearer {}", cfg.write_token))
             .send()
             .await?;
 
@@ -2471,82 +2594,62 @@ impl HubDirectoryService {
             return Err(HubDirectoryError::Hub(status, msg));
         }
 
-        response
+        #[derive(Deserialize)]
+        struct BorrowPage {
+            items: Vec<HubBorrowRequest>,
+        }
+        let page: BorrowPage = response
             .json()
             .await
-            .map_err(|e| HubDirectoryError::Network(e.to_string()))
+            .map_err(|e| HubDirectoryError::Network(e.to_string()))?;
+        Ok(page.items)
     }
 
-    /// Fetches incoming (pending) borrow requests for the local library as lender.
+    /// Incoming requests, each opened with the lender's key (ADR-076).
+    async fn incoming_borrow_requests_opened(
+        &self,
+        db: &DatabaseConnection,
+        identity: Option<&x25519_dalek::StaticSecret>,
+    ) -> Result<Vec<HubBorrowRequest>, HubDirectoryError> {
+        use crate::services::hub_borrow_seal as seal;
+        Ok(self
+            .fetch_borrow_list(db, "incoming")
+            .await?
+            .into_iter()
+            .map(|r| seal::open_borrow_row(r, seal::BorrowRole::Lender, identity))
+            .collect())
+    }
+
+    /// Fetches incoming (pending) borrow requests for the local library as
+    /// lender, opened. Pending requests of one requester for one ISBN come
+    /// out as one, the oldest (ADR-076 D4).
     pub async fn incoming_borrow_requests(
         &self,
         db: &DatabaseConnection,
+        identity: Option<&x25519_dalek::StaticSecret>,
     ) -> Result<Vec<HubBorrowRequest>, HubDirectoryError> {
-        let cfg = Self::get_config(db)
-            .await?
-            .ok_or(HubDirectoryError::NotRegistered)?;
-        let hub_url = Self::hub_base_url_for_request()?;
-
-        let response = self
-            .http_client
-            .get(format!("{hub_url}/api/directory/borrow/incoming"))
-            .header("Authorization", format!("Bearer {}", cfg.write_token))
-            .send()
-            .await?;
-
-        let status = response.status().as_u16();
-        if status >= 400 {
-            let msg = response.text().await.unwrap_or_default();
-            return Err(HubDirectoryError::Hub(status, msg));
-        }
-
-        #[derive(Deserialize)]
-        struct BorrowPage {
-            items: Vec<HubBorrowRequest>,
-        }
-        let page: BorrowPage = response
-            .json()
-            .await
-            .map_err(|e| HubDirectoryError::Network(e.to_string()))?;
-        Ok(page.items)
+        let rows = self.incoming_borrow_requests_opened(db, identity).await?;
+        Ok(crate::services::hub_borrow_seal::collapse_incoming_duplicates(rows))
     }
 
-    /// Fetches outgoing borrow requests sent by the local library as requester.
+    /// Fetches outgoing borrow requests sent by the local library as
+    /// requester, each opened with its own key (ADR-076).
     pub async fn outgoing_borrow_requests(
         &self,
         db: &DatabaseConnection,
+        identity: Option<&x25519_dalek::StaticSecret>,
     ) -> Result<Vec<HubBorrowRequest>, HubDirectoryError> {
-        let cfg = Self::get_config(db)
+        use crate::services::hub_borrow_seal as seal;
+        Ok(self
+            .fetch_borrow_list(db, "outgoing")
             .await?
-            .ok_or(HubDirectoryError::NotRegistered)?;
-        let hub_url = Self::hub_base_url_for_request()?;
-
-        let response = self
-            .http_client
-            .get(format!("{hub_url}/api/directory/borrow/outgoing"))
-            .header("Authorization", format!("Bearer {}", cfg.write_token))
-            .send()
-            .await?;
-
-        let status = response.status().as_u16();
-        if status >= 400 {
-            let msg = response.text().await.unwrap_or_default();
-            return Err(HubDirectoryError::Hub(status, msg));
-        }
-
-        #[derive(Deserialize)]
-        struct BorrowPage {
-            items: Vec<HubBorrowRequest>,
-        }
-        let page: BorrowPage = response
-            .json()
-            .await
-            .map_err(|e| HubDirectoryError::Network(e.to_string()))?;
-        Ok(page.items)
+            .into_iter()
+            .map(|r| seal::open_borrow_row(r, seal::BorrowRole::Requester, identity))
+            .collect())
     }
 
-    /// Resolves a borrow request (accept or reject). Only the lender can resolve.
-    pub async fn resolve_borrow_request(
+    /// PATCH one borrow request.
+    async fn resolve_one_borrow_request(
         &self,
         db: &DatabaseConnection,
         request_id: i64,
@@ -2575,6 +2678,59 @@ impl HubDirectoryService {
             .json()
             .await
             .map_err(|e| HubDirectoryError::Network(e.to_string()))
+    }
+
+    /// Resolves a borrow request (accept or reject). Only the lender can resolve.
+    ///
+    /// ADR-076 D4: the other pending requests of the same requester for the
+    /// same ISBN, shown as this one, get the same answer, one call each; one
+    /// that fails stays pending and shows up again at the next refresh.
+    /// D6: an unreadable request may be refused, not accepted.
+    pub async fn resolve_borrow_request(
+        &self,
+        db: &DatabaseConnection,
+        request_id: i64,
+        resolution: &str,
+        identity: Option<&x25519_dalek::StaticSecret>,
+    ) -> Result<HubBorrowRequest, HubDirectoryError> {
+        use crate::services::hub_borrow_seal as seal;
+
+        // ADR-076 D6: an acceptance goes only to a request the core has
+        // read and opened; when that cannot be checked, nothing is sent.
+        // A refusal still goes to the request the lender chose.
+        let accepting = resolution == "accept";
+        let mut duplicates = Vec::new();
+        match self.incoming_borrow_requests_opened(db, identity).await {
+            Ok(rows) => match rows.iter().find(|r| r.id == request_id) {
+                Some(target) => {
+                    if target.unreadable && accepting {
+                        return Err(HubDirectoryError::BorrowUnreadable);
+                    }
+                    duplicates = seal::duplicates_of(&rows, target);
+                }
+                None if accepting => return Err(HubDirectoryError::BorrowUnreadable),
+                None => {}
+            },
+            Err(e) if accepting => return Err(e),
+            Err(e) => tracing::warn!("Hub: borrow duplicates not looked up: {e}"),
+        }
+
+        let resolved = self
+            .resolve_one_borrow_request(db, request_id, resolution)
+            .await?;
+        for duplicate in duplicates {
+            if let Err(e) = self
+                .resolve_one_borrow_request(db, duplicate, resolution)
+                .await
+            {
+                tracing::warn!("Hub: duplicate borrow request {duplicate} left pending: {e}");
+            }
+        }
+        Ok(seal::open_borrow_row(
+            resolved,
+            seal::BorrowRole::Lender,
+            identity,
+        ))
     }
 
     /// Cancels a borrow request. Only the requester can cancel.
@@ -3058,6 +3214,53 @@ mod register_body_tests {
         assert!(body.get("requires_approval").is_none());
         assert!(body.get("allow_borrowing").is_none());
         assert_eq!(body["accept_from"], serde_json::json!("anyone"));
+    }
+
+    #[test]
+    fn every_body_with_the_key_declares_the_sealed_borrow_capability() {
+        // ADR-076 D5: the hub resets `sealed_borrow` on any body without it,
+        // so it must ride on every registration that carries the identity's
+        // key, and only on those: the capability never stands without its
+        // key, nor with a key whose identity is not loaded.
+        let key = "ab".repeat(32);
+        for params in [
+            base_params(),
+            RegisterParams {
+                is_listed: None,
+                requires_approval: None,
+                allow_borrowing: None,
+                relay_url: Some("https://relay.example".to_string()),
+                ..base_params()
+            },
+        ] {
+            let with_key = RegisterParams {
+                x25519_public_key: Some(key.clone()),
+                declare_sealed_borrow: true,
+                ..params.clone()
+            };
+            let body = HubDirectoryService::build_register_body(&with_key, 0);
+            assert_eq!(body["sealed_borrow"], serde_json::json!(true));
+            assert_eq!(body["x25519_public_key"], serde_json::json!(key));
+
+            // The key alone, read from the database while the identity is
+            // not loaded, declares nothing.
+            let key_only = RegisterParams {
+                declare_sealed_borrow: false,
+                ..with_key.clone()
+            };
+            let body = HubDirectoryService::build_register_body(&key_only, 0);
+            assert!(body.get("sealed_borrow").is_none());
+            assert_eq!(body["x25519_public_key"], serde_json::json!(key));
+
+            let without_key = RegisterParams {
+                x25519_public_key: None,
+                declare_sealed_borrow: true,
+                ..params
+            };
+            let body = HubDirectoryService::build_register_body(&without_key, 0);
+            assert!(body.get("sealed_borrow").is_none());
+            assert!(body.get("x25519_public_key").is_none());
+        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use aes_gcm::{
     Aes256Gcm, Nonce,
-    aead::{Aead, KeyInit},
+    aead::{Aead, KeyInit, Payload},
 };
 use hkdf::Hkdf;
 use rand::RngCore;
@@ -62,6 +62,53 @@ pub fn decrypt_aes_gcm(
 
     cipher
         .decrypt(nonce, ciphertext)
+        .map_err(|_| CryptoError::DecryptionFailed)
+}
+
+/// Encrypt plaintext with AES-256-GCM, authenticating `aad` with it.
+///
+/// The associated data is not encrypted and not part of the output: the
+/// receiver must supply the same bytes, or decryption fails.
+pub fn encrypt_aes_gcm_with_aad(
+    key: &[u8; 32],
+    plaintext: &[u8],
+    aad: &[u8],
+) -> Result<([u8; 12], Vec<u8>), CryptoError> {
+    let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| CryptoError::KeyDerivationFailed)?;
+    let nonce_bytes = generate_nonce();
+    let nonce = Nonce::from_slice(&nonce_bytes);
+
+    let ciphertext = cipher
+        .encrypt(
+            nonce,
+            Payload {
+                msg: plaintext,
+                aad,
+            },
+        )
+        .map_err(|_| CryptoError::DecryptionFailed)?;
+
+    Ok((nonce_bytes, ciphertext))
+}
+
+/// Decrypt AES-256-GCM ciphertext produced with [`encrypt_aes_gcm_with_aad`].
+pub fn decrypt_aes_gcm_with_aad(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    ciphertext: &[u8],
+    aad: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| CryptoError::KeyDerivationFailed)?;
+    let nonce = Nonce::from_slice(nonce);
+
+    cipher
+        .decrypt(
+            nonce,
+            Payload {
+                msg: ciphertext,
+                aad,
+            },
+        )
         .map_err(|_| CryptoError::DecryptionFailed)
 }
 

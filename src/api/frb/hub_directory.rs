@@ -170,6 +170,8 @@ impl From<FrbRegisterParams> for RegisterParams {
             relay_mailbox_id: p.relay_mailbox_id,
             relay_write_token: p.relay_write_token,
             avatar_config: p.avatar_config,
+            // Set by `hub_directory_register` from the loaded identity only.
+            declare_sealed_borrow: false,
             adopt_hub_visibility: p.adopt_hub_visibility,
         }
     }
@@ -254,6 +256,11 @@ pub struct FrbHubBorrowRequest {
     pub resolved_at: Option<String>,
     pub requester_display_name: Option<String>,
     pub lender_display_name: Option<String>,
+    /// The request went through the hub sealed (ADR-076). Not shown.
+    pub sealed: bool,
+    /// The sealed copy could not be opened: `isbn` and `book_title` are
+    /// empty, the screens show "content unavailable" (ADR-076 D6).
+    pub unreadable: bool,
 }
 
 impl From<HubBorrowRequest> for FrbHubBorrowRequest {
@@ -269,6 +276,8 @@ impl From<HubBorrowRequest> for FrbHubBorrowRequest {
             resolved_at: r.resolved_at,
             requester_display_name: r.requester_display_name,
             lender_display_name: r.lender_display_name,
+            sealed: r.sealed,
+            unreadable: r.unreadable,
         }
     }
 }
@@ -376,8 +385,19 @@ pub async fn hub_directory_register(
     params: FrbRegisterParams,
 ) -> Result<FrbDirectoryConfig, String> {
     let db = hub_db()?;
+    let mut params: RegisterParams = params.into();
+    // ADR-076 D5: the body declares the capability to open sealed borrow
+    // requests next to the key that opens them. That key is the identity's
+    // current one, the key the core opens with, whatever the app sent; with
+    // no identity loaded the core cannot open, so nothing is declared.
+    if let Some(secret) = identity_x25519_secret() {
+        params.x25519_public_key = Some(hex::encode(
+            x25519_dalek::PublicKey::from(secret).as_bytes(),
+        ));
+        params.declare_sealed_borrow = true;
+    }
     hub_directory_svc()
-        .register_or_update(db, params.into())
+        .register_or_update(db, params)
         .await
         .map(FrbDirectoryConfig::from)
         .map_err(|e| e.to_string())

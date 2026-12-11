@@ -10,7 +10,9 @@
 //! gives for a profile it already deleted; and a borrow request between the
 //! two paired libraries, accepted over the LAN, accepted while the borrower
 //! is offline (the confirmation through the relay), and refused at once for
-//! a book already out.
+//! a book already out; and a borrow request through the hub between a
+//! follower and a library it is not paired with, sealed for the two of
+//! them (ADR-076).
 //!
 //! Not part of `cargo test`: the target needs the `it-loopback` feature and
 //! a hub started with `make it-up` in bibliogenius-hub.
@@ -921,5 +923,135 @@ async fn a_borrow_request_for_a_book_already_out_is_refused_at_once() {
     assert!(
         reader.books_with_isbn(LOAN_ISBN).await.is_empty(),
         "no book appears on the reader"
+    );
+}
+
+/// ADR-076: a follower that is not paired asks through the hub. Both builds
+/// declare the capability, so the request is sealed: the hub row holds no
+/// ISBN and no title, the owner reads both and accepts, the reader sees the
+/// acceptance with the title.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_hub_borrow_request_between_unpaired_libraries_is_sealed() {
+    let (hub, _logs, owner, reader) = two_libraries().await;
+    owner.register("Owner library", true, false).await;
+    reader.register("Reader library", false, false).await;
+    // The registration sent the capability with the current key.
+    let declared = hub
+        .psql(&format!(
+            "SELECT sealed_borrow, x25519_public_key FROM library_profiles WHERE node_id = '{}'",
+            owner.node_id()
+        ))
+        .await;
+    assert_eq!(declared, format!("t|{}", owner.x25519_public_hex()));
+    // The owner's borrowing switch, as the settings screen sets it.
+    hub.psql(&format!(
+        "UPDATE library_profiles SET allow_borrowing = true WHERE node_id = '{}'",
+        owner.node_id()
+    ))
+    .await;
+    reader.follow(&owner).await;
+
+    // The X25519 secret the FFI passes in, rebuilt the way the harness does
+    // for catalogs.
+    let secret = |i: &Instance| {
+        use zeroize::Zeroize;
+        let (mut ed25519_bytes, mut x25519_bytes) = i
+            .state
+            .identity_service
+            .identity()
+            .expect("identity")
+            .export_secret_bytes();
+        let secret = x25519_dalek::StaticSecret::from(x25519_bytes);
+        ed25519_bytes.zeroize();
+        x25519_bytes.zeroize();
+        secret
+    };
+    let (owner_secret, reader_secret) = (secret(&owner), secret(&reader));
+    let isbn = "9782070360024";
+    let title = "L'Etranger";
+
+    let sent = reader
+        .svc
+        .create_borrow_request(
+            &reader.db,
+            owner.node_id(),
+            isbn,
+            title,
+            Some(&reader_secret),
+        )
+        .await
+        .expect("request sent");
+    assert!(sent.sealed && !sent.unreadable, "{sent:?}");
+
+    let row = hub
+        .psql(&format!(
+            "SELECT isbn, book_title, sealed_for_lender IS NOT NULL, sealed_for_requester IS NOT NULL
+               FROM borrow_requests WHERE id = {}",
+            sent.id
+        ))
+        .await;
+    assert_eq!(row, "||t|t", "the hub row holds no book");
+    let dump = hub
+        .psql("SELECT row_to_json(b)::text FROM borrow_requests b")
+        .await;
+    assert!(!dump.contains(isbn) && !dump.contains("Etranger"), "{dump}");
+
+    let incoming = owner
+        .svc
+        .incoming_borrow_requests(&owner.db, Some(&owner_secret))
+        .await
+        .expect("incoming");
+    assert_eq!(incoming.len(), 1);
+    assert_eq!(
+        (incoming[0].isbn.as_str(), incoming[0].book_title.as_str()),
+        (isbn, title)
+    );
+
+    owner
+        .svc
+        .resolve_borrow_request(&owner.db, incoming[0].id, "accept", Some(&owner_secret))
+        .await
+        .expect("accepted");
+
+    let outgoing = reader
+        .svc
+        .outgoing_borrow_requests(&reader.db, Some(&reader_secret))
+        .await
+        .expect("outgoing");
+    assert_eq!(outgoing.len(), 1);
+    assert_eq!(outgoing[0].status, "accepted");
+    assert_eq!(outgoing[0].book_title, title);
+
+    // A second request for the same book, hyphenated, never reaches the hub.
+    let before = hub.psql("SELECT count(*) FROM borrow_requests").await;
+    let again = reader
+        .svc
+        .create_borrow_request(
+            &reader.db,
+            owner.node_id(),
+            "978-2-07-036002-4",
+            title,
+            Some(&reader_secret),
+        )
+        .await;
+    // The first one was accepted, so this is not a duplicate any more: it goes.
+    assert!(again.is_ok(), "{again:?}");
+    let duplicate = reader
+        .svc
+        .create_borrow_request(
+            &reader.db,
+            owner.node_id(),
+            isbn,
+            title,
+            Some(&reader_secret),
+        )
+        .await;
+    assert!(duplicate.is_err());
+    assert_eq!(duplicate.unwrap_err().to_string(), "borrow_duplicate");
+    let after = hub.psql("SELECT count(*) FROM borrow_requests").await;
+    assert_eq!(
+        after.parse::<i32>().unwrap(),
+        before.parse::<i32>().unwrap() + 1
     );
 }
