@@ -41,32 +41,59 @@ async fn beacon_sync_failure(result: Result<i32, String>) -> Result<i32, String>
     result
 }
 
+/// Whether an encrypted push also encrypts its cover photos (ADR-077). Off:
+/// the app decides it push by push (D5: every reader and every paired peer
+/// must run a build that opens an encrypted cover) and does not say so yet,
+/// and a hub that predates the format refuses anything but a JPEG.
+const ENCRYPT_COVERS_OF_AN_ENCRYPTED_PUSH: bool = false;
+
 /// Inner worker for the two sync entry points: builds the enriched catalog
 /// here (the covers directory and the identity are process-wide in FFI
 /// mode) and hands the push to the service. Kept separate so the public
 /// entry points can beacon any failure for diagnosis without changing the
 /// FFI contract.
+///
+/// An encrypted push resolves its key (creation or rotation) before the
+/// catalog is built, because building uploads the covers (ADR-077): they
+/// go out under the key of the catalog that follows them.
 async fn hub_directory_sync_catalog_inner(encrypted: bool) -> Result<i32, String> {
+    use crate::crypto::cover_blob::CoverKey;
+    use crate::services::hub_cover_send::CoverSendMode;
+
     let db = hub_db()?;
-    let built = build_hub_catalog(db).await?;
-    let library_uuid;
-    let mode = if encrypted {
-        library_uuid = identity_library_uuid()?;
-        CatalogSyncMode::Encrypted {
-            store: catalog_key_store(),
-            library_uuid: &library_uuid,
-        }
+    let svc = hub_directory_svc();
+    if !encrypted {
+        let built = build_hub_catalog(db, &CoverSendMode::Clear).await?;
+        return svc
+            .sync_catalog(db, &built, CatalogSyncMode::Clear)
+            .await
+            .map(|(count, _)| count);
+    }
+
+    let library_uuid = identity_library_uuid()?;
+    let key = svc
+        .catalog_key_for_encrypted_push(db, catalog_key_store(), &library_uuid)
+        .await
+        .map_err(|e| e.to_string())?;
+    let cover_key;
+    let covers = if ENCRYPT_COVERS_OF_AN_ENCRYPTED_PUSH {
+        cover_key = CoverKey::derive(&key).map_err(|e| format!("cover key: {e}"))?;
+        CoverSendMode::Encrypted(&cover_key)
     } else {
-        CatalogSyncMode::Clear
+        CoverSendMode::Clear
     };
-    hub_directory_svc()
-        .sync_catalog(db, &built, mode)
+    let built = build_hub_catalog(db, &covers).await?;
+    svc.sync_catalog(db, &built, CatalogSyncMode::Encrypted { key: &key })
         .await
         .map(|(count, _)| count)
 }
 
-/// Collects the catalog entries and uploads the local covers.
-async fn build_hub_catalog(db: &sea_orm::DatabaseConnection) -> Result<HubCatalogToPush, String> {
+/// Collects the catalog entries and uploads the local covers, as `covers`
+/// says: in clear, or encrypted under the cover key of the push (ADR-077).
+async fn build_hub_catalog(
+    db: &sea_orm::DatabaseConnection,
+    covers: &crate::services::hub_cover_send::CoverSendMode<'_>,
+) -> Result<HubCatalogToPush, String> {
     use crate::models::book::Entity as BookEntity;
     use crate::services::hub_directory_service::public_catalog_condition;
     use sea_orm::{EntityTrait, QueryFilter};
@@ -180,7 +207,7 @@ async fn build_hub_catalog(db: &sea_orm::DatabaseConnection) -> Result<HubCatalo
     let cover_book_ids: Vec<String> = local_covers.iter().map(|(bid, _, _)| bid.clone()).collect();
     for (bid, path, updated_at) in &local_covers {
         if let Some(hub_url) = svc
-            .process_local_cover_upload(db, bid, covers_dir, path)
+            .process_local_cover_upload_as(db, bid, covers_dir, path, covers)
             .await
             && let Some(&idx) = id_to_index.get(bid)
         {

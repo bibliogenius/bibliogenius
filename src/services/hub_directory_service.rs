@@ -14,6 +14,8 @@ use reqwest::Client;
 use sea_orm::{ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, Statement};
 use serde::{Deserialize, Serialize};
 
+use super::hub_cover_send::{CoverSendMode, CoverSentAs};
+
 // ---------------------------------------------------------------------------
 // Error type
 // ---------------------------------------------------------------------------
@@ -717,6 +719,10 @@ struct UploadedCover {
     /// replaced within the same second would then be masked.
     modified: std::time::SystemTime,
     len: u64,
+    /// What the cover was sent as: in clear, or under which key (ADR-077).
+    /// A hit counts only when this matches the push under way, so a
+    /// rotation or a change of mode inside one run sends the cover again.
+    sent_as: CoverSentAs,
     /// The URL the upload returned, replayed verbatim on a hit. The catalog
     /// builder fills its entry from this value, so a hit MUST answer with the
     /// URL and not merely report success: `None` would push a catalog with no
@@ -810,7 +816,8 @@ impl HubDirectoryService {
     }
 
     /// The URL already returned for this exact file, if it was uploaded during
-    /// this run and has not been touched since.
+    /// this run, as what the push under way sends (`sent_as`), and has not
+    /// been touched since.
     ///
     /// The entry is also checked against the hub currently configured. The
     /// remembered URL carries the hub host and the node id, and a registration
@@ -830,6 +837,7 @@ impl HubDirectoryService {
         book_id: &str,
         modified: std::time::SystemTime,
         len: u64,
+        sent_as: &CoverSentAs,
     ) -> Option<String> {
         if take_hub_cover_deleted(book_id) {
             self.forget_uploaded_cover(book_id);
@@ -839,8 +847,11 @@ impl HubDirectoryService {
         let prefix = format!("{current_hub}/api/directory/");
         let cache = self.uploaded_covers.lock().ok()?;
         let hit = cache.get(book_id)?;
-        (hit.modified == modified && hit.len == len && hit.hub_url.starts_with(&prefix))
-            .then(|| hit.hub_url.clone())
+        (hit.modified == modified
+            && hit.len == len
+            && hit.sent_as == *sent_as
+            && hit.hub_url.starts_with(&prefix))
+        .then(|| hit.hub_url.clone())
     }
 
     fn remember_uploaded_cover(
@@ -848,6 +859,7 @@ impl HubDirectoryService {
         book_id: &str,
         modified: std::time::SystemTime,
         len: u64,
+        sent_as: CoverSentAs,
         hub_url: &str,
     ) {
         if let Ok(mut cache) = self.uploaded_covers.lock() {
@@ -856,6 +868,7 @@ impl HubDirectoryService {
                 UploadedCover {
                     modified,
                     len,
+                    sent_as,
                     hub_url: hub_url.to_string(),
                 },
             );
@@ -1736,7 +1749,7 @@ impl HubDirectoryService {
             .await;
     }
 
-    /// Uploads a cover thumbnail to the hub.
+    /// Uploads a cover thumbnail to the hub, in clear.
     ///
     /// Returns the public URL where the cover can be fetched.
     pub async fn upload_cover(
@@ -1744,6 +1757,22 @@ impl HubDirectoryService {
         db: &DatabaseConnection,
         book_id: &str,
         jpeg_bytes: Vec<u8>,
+    ) -> Result<Option<String>, HubDirectoryError> {
+        self.upload_cover_as(db, book_id, jpeg_bytes, &CoverSendMode::Clear)
+            .await
+    }
+
+    /// Uploads a cover thumbnail to the hub as `mode` says: the JPEG itself,
+    /// or a blob encrypted for the readers of the catalog (ADR-077). The
+    /// address is the same either way.
+    ///
+    /// Returns the URL where the cover can be fetched.
+    pub async fn upload_cover_as(
+        &self,
+        db: &DatabaseConnection,
+        book_id: &str,
+        jpeg_bytes: Vec<u8>,
+        mode: &CoverSendMode<'_>,
     ) -> Result<Option<String>, HubDirectoryError> {
         let waiting_since = std::time::Instant::now();
         while withdrawal_pending(book_id) && waiting_since.elapsed() < WITHDRAWAL_WAIT_LIMIT {
@@ -1760,13 +1789,18 @@ impl HubDirectoryService {
         let hub_url = Self::hub_base_url_for_request()?;
 
         let url = format!("{hub_url}/api/directory/{}/covers/{book_id}", cfg.node_id);
+        // Bound to the node id and the book id of the path just built: the
+        // reader reads the same two values from the cover address.
+        let (body, content_type) = mode
+            .body(&cfg.node_id, book_id, jpeg_bytes)
+            .map_err(|e| HubDirectoryError::Config(format!("cover encryption: {e}")))?;
 
         let response = self
             .http_client
             .post(&url)
             .header("Authorization", format!("Bearer {}", cfg.write_token))
-            .header("Content-Type", "image/jpeg")
-            .body(jpeg_bytes)
+            .header("Content-Type", content_type)
+            .body(body)
             .send()
             .await?;
 
@@ -1899,7 +1933,8 @@ impl HubDirectoryService {
     }
 
     /// Reads a local cover file, resizes it to a JPEG thumbnail and uploads it
-    /// to the hub, UNLESS this run already sent that exact file. Shared pipeline
+    /// to the hub as `mode` says (ADR-077), UNLESS this run already sent that
+    /// exact file the same way: in clear, or under the same key. Shared pipeline
     /// so LAN peer responses and hub-stored covers stay pixel-for-pixel
     /// identical.
     ///
@@ -1924,7 +1959,9 @@ impl HubDirectoryService {
         book_id: &str,
         covers_dir: Option<&std::path::Path>,
         stored_cover: &str,
+        mode: &CoverSendMode<'_>,
     ) -> Result<CoverUpload, String> {
+        let sent_as = mode.sent_as();
         // `books.cover_url` is replicated raw across devices (ADR-011), so its
         // value is not necessarily one this device wrote: a paired device can
         // store any readable path there, and these bytes are POSTed to the hub
@@ -1970,7 +2007,7 @@ impl HubDirectoryService {
             .and_then(|meta| meta.modified().ok().map(|when| (when, meta.len())));
 
         if let Some((modified, len)) = identity
-            && let Some(hub_url) = self.cached_cover_url(book_id, modified, len)
+            && let Some(hub_url) = self.cached_cover_url(book_id, modified, len, &sent_as)
         {
             return Ok(CoverUpload::AlreadySent(hub_url));
         }
@@ -2000,7 +2037,7 @@ impl HubDirectoryService {
         .map_err(|e| format!("spawn: {e}"))??;
 
         let Some(hub_url) = self
-            .upload_cover(db, book_id, jpeg_bytes)
+            .upload_cover_as(db, book_id, jpeg_bytes, mode)
             .await
             .map_err(|e| format!("upload: {e}"))?
         else {
@@ -2008,7 +2045,7 @@ impl HubDirectoryService {
         };
 
         if let Some((modified, len)) = identity {
-            self.remember_uploaded_cover(book_id, modified, len, &hub_url);
+            self.remember_uploaded_cover(book_id, modified, len, sent_as, &hub_url);
         }
         Ok(CoverUpload::Sent(hub_url))
     }
@@ -2021,6 +2058,9 @@ impl HubDirectoryService {
     ///
     /// A cover whose bytes are not on this device is neither: it clears the
     /// flag and returns `None` without touching the network.
+    ///
+    /// Sends in clear; a catalog push that encrypts its covers calls
+    /// [`Self::process_local_cover_upload_as`].
     pub async fn process_local_cover_upload(
         &self,
         db: &DatabaseConnection,
@@ -2028,8 +2068,29 @@ impl HubDirectoryService {
         covers_dir: Option<&std::path::Path>,
         stored_cover: &str,
     ) -> Option<String> {
+        self.process_local_cover_upload_as(
+            db,
+            book_id,
+            covers_dir,
+            stored_cover,
+            &CoverSendMode::Clear,
+        )
+        .await
+    }
+
+    /// [`Self::process_local_cover_upload`] with the way the covers of the
+    /// push under way are sent (ADR-077): in clear, or encrypted under the
+    /// cover key of that push.
+    pub async fn process_local_cover_upload_as(
+        &self,
+        db: &DatabaseConnection,
+        book_id: &str,
+        covers_dir: Option<&std::path::Path>,
+        stored_cover: &str,
+        mode: &CoverSendMode<'_>,
+    ) -> Option<String> {
         match self
-            .resize_and_upload_cover(db, book_id, covers_dir, stored_cover)
+            .resize_and_upload_cover(db, book_id, covers_dir, stored_cover, mode)
             .await
         {
             Ok(CoverUpload::Sent(hub_url)) => {
@@ -3091,6 +3152,7 @@ mod purge_local_config_tests {
             "book-1",
             std::time::SystemTime::now(),
             10,
+            CoverSentAs::Clear,
             "https://hub.example.org/api/directory/node/covers/book-1",
         );
 
@@ -3460,8 +3522,11 @@ mod follow_revocation_tests {
         let sync = HubDirectoryService::new();
         let when = std::time::SystemTime::now();
         let url = format!("{}/api/directory/test-node/covers/book-gone", server.uri());
-        sync.remember_uploaded_cover("book-gone", when, 10, &url);
-        assert_eq!(sync.cached_cover_url("book-gone", when, 10), Some(url));
+        sync.remember_uploaded_cover("book-gone", when, 10, CoverSentAs::Clear, &url);
+        assert_eq!(
+            sync.cached_cover_url("book-gone", when, 10, &CoverSentAs::Clear),
+            Some(url)
+        );
 
         HubDirectoryService::new()
             .delete_cover(&db, "book-gone")
@@ -3469,7 +3534,7 @@ mod follow_revocation_tests {
             .unwrap();
 
         assert_eq!(
-            sync.cached_cover_url("book-gone", when, 10),
+            sync.cached_cover_url("book-gone", when, 10, &CoverSentAs::Clear),
             None,
             "the next sync must upload the cover again"
         );

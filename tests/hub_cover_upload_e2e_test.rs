@@ -16,8 +16,12 @@ use std::io::{Cursor, Write};
 use std::path::PathBuf;
 
 use image::{DynamicImage, ImageFormat, RgbImage};
+use rust_lib_app::crypto::catalog_key::CatalogKey;
+use rust_lib_app::crypto::cover_blob::{CoverKey, is_cover_blob};
+use rust_lib_app::crypto::errors::CryptoError;
 use rust_lib_app::db;
 use rust_lib_app::models::book;
+use rust_lib_app::services::hub_cover_send::CoverSendMode;
 use rust_lib_app::services::hub_directory_service::HubDirectoryService;
 use sea_orm::{ConnectionTrait, DatabaseConnection, EntityTrait, Set, Statement};
 use serial_test::serial;
@@ -720,4 +724,236 @@ async fn absent_cover_bytes_neither_flag_nor_reach_the_hub() {
         0,
         "nothing to send means nothing must be sent"
     );
+}
+
+// ── Covers encrypted for the readers of the catalog (ADR-077) ─────────
+
+/// A registered library with one book, its cover file on disk and a fake hub
+/// that accepts every cover upload.
+struct CoverFixture {
+    db: DatabaseConnection,
+    book_id: String,
+    covers_dir: PathBuf,
+    stored: PathBuf,
+    hub: MockServer,
+}
+
+impl CoverFixture {
+    async fn new(tag: &str) -> Self {
+        let db = setup_db_with_hub_config().await;
+        let book_id = insert_book(&db, tag).await;
+        let covers_dir =
+            std::env::temp_dir().join(format!("bg_covers_{tag}_{}", std::process::id()));
+        std::fs::create_dir_all(&covers_dir).expect("create covers dir");
+        let stored = covers_dir.join(format!("{book_id}.jpg"));
+        write_png_at(&stored, 64, 96);
+
+        let hub = MockServer::start().await;
+        unsafe { std::env::set_var("HUB_URL", hub.uri()) };
+        Mock::given(method("POST"))
+            .and(path_regex(r"^/api/directory/my-node/covers/[^/]+$"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&hub)
+            .await;
+        Self {
+            db,
+            book_id,
+            covers_dir,
+            stored,
+            hub,
+        }
+    }
+
+    async fn send(&self, svc: &HubDirectoryService, mode: &CoverSendMode<'_>) -> Option<String> {
+        svc.process_local_cover_upload_as(
+            &self.db,
+            &self.book_id,
+            Some(self.covers_dir.as_path()),
+            self.stored.to_str().expect("utf-8 path"),
+            mode,
+        )
+        .await
+    }
+
+    /// Content type and body of each cover the hub received, in order.
+    async fn received(&self) -> Vec<(String, Vec<u8>)> {
+        self.hub
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| {
+                let content_type = r
+                    .headers
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default()
+                    .to_string();
+                (content_type, r.body)
+            })
+            .collect()
+    }
+}
+
+impl Drop for CoverFixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.covers_dir);
+    }
+}
+
+const JPEG_MAGIC: [u8; 3] = [0xff, 0xd8, 0xff];
+
+/// The hub stores bytes it cannot open, and a reader that holds the catalog
+/// key (from its wrap) gets back exactly the thumbnail a clear upload sends.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn an_encrypted_cover_is_not_a_jpeg_on_the_hub_and_a_reader_gets_the_image_back() {
+    let fx = CoverFixture::new("Encrypted").await;
+    let catalog_key = CatalogKey::generate();
+    let cover_key = CoverKey::derive(&catalog_key).unwrap();
+
+    let url = fx
+        .send(
+            &HubDirectoryService::new(),
+            &CoverSendMode::Encrypted(&cover_key),
+        )
+        .await;
+    // The reference: the same file sent in clear by another run.
+    let clear_url = fx
+        .send(&HubDirectoryService::new(), &CoverSendMode::Clear)
+        .await;
+
+    let received = fx.received().await;
+    assert_eq!(received.len(), 2);
+    let (blob_type, blob) = &received[0];
+    let (jpeg_type, jpeg) = &received[1];
+    assert_eq!(jpeg_type, "image/jpeg");
+    assert!(jpeg.starts_with(&JPEG_MAGIC));
+
+    assert_eq!(blob_type, "application/octet-stream");
+    assert!(is_cover_blob(blob), "the hub must receive a BGK1 blob");
+    assert!(!blob.starts_with(&JPEG_MAGIC));
+    assert_eq!(blob.len(), jpeg.len() + 48);
+    // The address of a cover does not say how it is stored.
+    assert_eq!(
+        url,
+        Some(format!(
+            "{}/api/directory/my-node/covers/{}",
+            fx.hub.uri(),
+            fx.book_id
+        ))
+    );
+    assert_eq!(url, clear_url);
+
+    // The reader rebuilds the catalog key from its wrap and derives the
+    // cover key; the node id and the book id are those of the address.
+    let readers_key = CoverKey::derive(&CatalogKey::from_parts(
+        *catalog_key.key_id(),
+        *catalog_key.export_secret(),
+    ))
+    .unwrap();
+    assert_eq!(
+        &readers_key.decrypt("my-node", &fx.book_id, blob).unwrap(),
+        jpeg
+    );
+    assert_eq!(read_failure_flag(&fx.db, &fx.book_id).await, None);
+}
+
+/// ADR-077 D3: the remembered upload names the key it went out under. Under
+/// the same key an unchanged cover is sent once; after a rotation it is sent
+/// again, and the old key does not open the new blob.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn after_a_rotation_the_cover_is_sent_again_under_the_new_key() {
+    let fx = CoverFixture::new("Rotated").await;
+    let old_key = CoverKey::derive(&CatalogKey::generate()).unwrap();
+    let new_key = CoverKey::derive(&CatalogKey::generate()).unwrap();
+    let svc = HubDirectoryService::new();
+
+    let first = fx.send(&svc, &CoverSendMode::Encrypted(&old_key)).await;
+    let replayed = fx.send(&svc, &CoverSendMode::Encrypted(&old_key)).await;
+    assert!(first.is_some());
+    assert_eq!(replayed, first, "a hit replays the same address");
+    assert_eq!(
+        fx.received().await.len(),
+        1,
+        "under the same key an unchanged cover is sent once per run"
+    );
+
+    let after_rotation = fx.send(&svc, &CoverSendMode::Encrypted(&new_key)).await;
+    assert_eq!(
+        after_rotation, first,
+        "a rotation does not change the address"
+    );
+
+    let received = fx.received().await;
+    assert_eq!(
+        received.len(),
+        2,
+        "a cover remembered under the old key must be sent again"
+    );
+    let blob = &received[1].1;
+    assert!(new_key.decrypt("my-node", &fx.book_id, blob).is_ok());
+    assert!(matches!(
+        old_key.decrypt("my-node", &fx.book_id, blob),
+        Err(CryptoError::KeyIdMismatch)
+    ));
+
+    // And the new key is remembered in turn.
+    fx.send(&svc, &CoverSendMode::Encrypted(&new_key)).await;
+    assert_eq!(fx.received().await.len(), 2);
+}
+
+/// ADR-077 D2, D4, D5: a change of mode inside one run sends the cover
+/// again, in either direction.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_change_of_mode_within_one_run_sends_the_cover_again() {
+    let fx = CoverFixture::new("ModeChange").await;
+    let key = CoverKey::derive(&CatalogKey::generate()).unwrap();
+    let svc = HubDirectoryService::new();
+
+    fx.send(&svc, &CoverSendMode::Clear).await;
+    fx.send(&svc, &CoverSendMode::Encrypted(&key)).await;
+    fx.send(&svc, &CoverSendMode::Clear).await;
+    fx.send(&svc, &CoverSendMode::Clear).await;
+
+    let kinds: Vec<&str> = fx
+        .received()
+        .await
+        .iter()
+        .map(|(_, body)| {
+            if is_cover_blob(body) {
+                "encrypted"
+            } else if body.starts_with(&JPEG_MAGIC) {
+                "clear"
+            } else {
+                "other"
+            }
+        })
+        .collect();
+    assert_eq!(kinds, ["clear", "encrypted", "clear"]);
+}
+
+/// The entry point the existing callers use still sends a clear JPEG, and
+/// shares its memory with the explicit clear mode.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn the_default_upload_is_clear_and_shares_the_clear_memory() {
+    let fx = CoverFixture::new("DefaultClear").await;
+    let svc = HubDirectoryService::new();
+
+    svc.process_local_cover_upload(
+        &fx.db,
+        &fx.book_id,
+        Some(fx.covers_dir.as_path()),
+        fx.stored.to_str().expect("utf-8 path"),
+    )
+    .await;
+    fx.send(&svc, &CoverSendMode::Clear).await;
+
+    let received = fx.received().await;
+    assert_eq!(received.len(), 1);
+    assert_eq!(received[0].0, "image/jpeg");
+    assert!(received[0].1.starts_with(&JPEG_MAGIC));
 }

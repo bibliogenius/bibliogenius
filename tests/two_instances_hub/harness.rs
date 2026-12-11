@@ -831,11 +831,16 @@ impl Instance {
             entries,
             cover_book_ids: vec![],
         };
+        // The key first, as the FFI sync does: the covers of an encrypted
+        // push are sent under it before the catalog (ADR-077).
+        let key;
         let mode = if encrypted {
-            CatalogSyncMode::Encrypted {
-                store: &self.key_store,
-                library_uuid: &self.library_uuid,
-            }
+            key = self
+                .svc
+                .catalog_key_for_encrypted_push(&self.db, &self.key_store, &self.library_uuid)
+                .await
+                .unwrap_or_else(|e| panic!("[{}] catalog key failed: {e}", self.name));
+            CatalogSyncMode::Encrypted { key: &key }
         } else {
             CatalogSyncMode::Clear
         };

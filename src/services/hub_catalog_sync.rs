@@ -4,7 +4,7 @@
 
 use sea_orm::DatabaseConnection;
 
-use crate::services::hub_catalog_key_store::CatalogKeyStore;
+use crate::crypto::catalog_key::CatalogKey;
 use crate::services::hub_directory_service::{
     CatalogEntry, CatalogPushMode, HubDirectoryService, PushCatalogOutcome,
 };
@@ -26,11 +26,12 @@ pub struct HubCatalogToPush {
 pub enum CatalogSyncMode<'a> {
     Clear,
     Encrypted {
-        /// At-rest store of the catalog key.
-        store: &'a CatalogKeyStore,
-        /// The library uuid the identity was initialized with: the key is
-        /// stored under the same Argon2 protection as the identity keys.
-        library_uuid: &'a str,
+        /// The key of this push, resolved by the caller with
+        /// [`HubDirectoryService::catalog_key_for_encrypted_push`] BEFORE
+        /// it builds the catalog (ADR-077): the covers uploaded while
+        /// building are encrypted under the same key as the catalog that
+        /// follows, and a rotation cannot fall between the two.
+        key: &'a CatalogKey,
     },
 }
 
@@ -41,10 +42,11 @@ impl HubDirectoryService {
     /// changed (ADR-027) and the outcome says so, while the entry count is
     /// returned either way so the app clears its dirty flag.
     ///
-    /// Encrypted: the key is created on first use, and rotated first when a
-    /// reader left since it was made (D4). Covers are uploaded exactly as
-    /// for a clear push (D5), and their book ids travel in clear so the hub
-    /// can garbage collect them. Once the hub confirms it holds the
+    /// Encrypted: the caller resolved the key first (created on first use,
+    /// rotated when a reader left since it was made, D4), then uploaded the
+    /// covers, in clear or under the cover key derived from it (ADR-077).
+    /// Their book ids travel in clear so the hub can garbage collect them.
+    /// Once the hub confirms it holds the
     /// ciphertext (stored, or 304 on an unchanged digest), every reader on
     /// the owner's list receives its wrap of the key toward its pinned key,
     /// and any other active follower loses the wrap it held (D3); a locally
@@ -58,30 +60,23 @@ impl HubDirectoryService {
         catalog: &HubCatalogToPush,
         mode: CatalogSyncMode<'_>,
     ) -> Result<(i32, PushCatalogOutcome), String> {
-        let (store, library_uuid) = match mode {
+        let key = match mode {
             CatalogSyncMode::Clear => {
                 return self.push_and_log(db, catalog, CatalogPushMode::Clear).await;
             }
-            CatalogSyncMode::Encrypted {
-                store,
-                library_uuid,
-            } => (store, library_uuid),
+            CatalogSyncMode::Encrypted { key } => key,
         };
-        let key = self
-            .catalog_key_for_encrypted_push(db, store, library_uuid)
-            .await
-            .map_err(|e| e.to_string())?;
         let (count, outcome) = self
             .push_and_log(
                 db,
                 catalog,
                 CatalogPushMode::Encrypted {
-                    key: &key,
+                    key,
                     cover_book_ids: catalog.cover_book_ids.clone(),
                 },
             )
             .await?;
-        self.wrap_catalog_key_after_push(db, &key, outcome)
+        self.wrap_catalog_key_after_push(db, key, outcome)
             .await
             .map_err(|e| format!("catalog key wraps: {e}"))?;
         Ok((count, outcome))
@@ -239,16 +234,14 @@ mod tests {
         followers_mock(200).mount(&server).await;
         mount_push_accepted(&server).await;
         let store = CatalogKeyStore::new();
+        let svc = HubDirectoryService::new();
 
-        let (count, outcome) = HubDirectoryService::new()
-            .sync_catalog(
-                &db,
-                &catalog(),
-                CatalogSyncMode::Encrypted {
-                    store: &store,
-                    library_uuid: LIBRARY_UUID,
-                },
-            )
+        let key = svc
+            .catalog_key_for_encrypted_push(&db, &store, LIBRARY_UUID)
+            .await
+            .unwrap();
+        let (count, outcome) = svc
+            .sync_catalog(&db, &catalog(), CatalogSyncMode::Encrypted { key: &key })
             .await
             .unwrap();
 
@@ -275,16 +268,14 @@ mod tests {
         followers_mock(500).mount(&server).await;
         mount_push_accepted(&server).await;
         let store = CatalogKeyStore::new();
+        let svc = HubDirectoryService::new();
 
-        let err = HubDirectoryService::new()
-            .sync_catalog(
-                &db,
-                &catalog(),
-                CatalogSyncMode::Encrypted {
-                    store: &store,
-                    library_uuid: LIBRARY_UUID,
-                },
-            )
+        let key = svc
+            .catalog_key_for_encrypted_push(&db, &store, LIBRARY_UUID)
+            .await
+            .unwrap();
+        let err = svc
+            .sync_catalog(&db, &catalog(), CatalogSyncMode::Encrypted { key: &key })
             .await
             .unwrap_err();
 

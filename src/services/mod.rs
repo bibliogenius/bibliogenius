@@ -35,6 +35,7 @@ pub mod hub_catalog_e2ee;
 pub mod hub_catalog_key_store;
 pub mod hub_catalog_readers;
 pub mod hub_catalog_sync;
+pub mod hub_cover_send;
 pub mod hub_directory_service;
 pub mod hub_gate;
 pub mod hub_withdrawal;
