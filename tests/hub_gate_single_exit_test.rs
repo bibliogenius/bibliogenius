@@ -147,6 +147,9 @@ fn the_ungated_reader_of_the_hub_address_is_used_to_compare_only() {
             ("api/peer/relay_config.rs", 1),
             // Its own reader and `AccountSyncClient::new`.
             ("services/account_sync_client.rs", 2),
+            // `hub_cover_address`: tells whether an address is a cover of
+            // our hub, also while the gate is closed (ADR-077 D6).
+            ("services/hub_cover_read.rs", 1),
             // `cached_cover_url`, the definition, and the gated reader.
             ("services/hub_directory_service.rs", 3),
         ],

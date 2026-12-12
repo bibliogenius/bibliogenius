@@ -292,6 +292,7 @@ fn owner_routes() -> Router<AppState> {
             post(peer::cleanup_stale_peer_books),
         ) // TTL cleanup for privacy
         .route("/peers/cover-proxy", get(peer::cover_proxy))
+        .route("/peers/hub-cover", get(peer::hub_cover)) // Hub cover, decrypted for the reader (ADR-077)
         .route("/peers/proxy_search", post(peer::proxy_search)) // Local fan-out; calls peers' /peers/search
         .route("/peers/return_book", post(peer::return_borrowed_book)) // Borrower-initiated return
         .route("/peers/request_by_url", post(peer::request_book_by_url)) // Send request by URL

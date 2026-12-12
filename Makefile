@@ -20,11 +20,14 @@ test:
 	@echo "🧪 Running API Regression Tests..."
 	@./tests/verify_filters.sh
 
-# Unit tests that need a local mock server behind `validate_url` (see
-# TESTING.md). Not part of `make test`: needs the it-loopback feature, no
-# Docker. Runs first in `test-two-instances`.
+# Tests that need a local mock server behind `validate_url` (see
+# TESTING.md): unit tests of the peer sync, and the hub cover route with
+# its fallback to a paired peer (ADR-077 D6). Not part of `make test`:
+# needs the it-loopback feature, no Docker. Runs first in
+# `test-two-instances`.
 test-loopback:
 	@cargo test --features it-loopback --lib plain_http_identity_gate
+	@cargo test --features it-loopback --test hub_cover_route_test
 
 # Two unregistered backends paired over loopback against a fake hub that
 # must see no request (ADR-073). Needs the it-loopback feature, no Docker.

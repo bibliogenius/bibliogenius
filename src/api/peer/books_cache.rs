@@ -20,44 +20,35 @@ pub struct CoverProxyQuery {
     pub book_id: String,
 }
 
-/// Whether `book_id` can be placed in the path of the request to the peer:
-/// letters, digits and dashes only (a uuid or an integer), so it can neither
-/// leave `/api/books/{id}/cover` nor carry a query.
-fn is_plain_book_id(book_id: &str) -> bool {
-    !book_id.is_empty()
-        && book_id.len() <= 64
-        && book_id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-')
+/// Why a peer gave no cover.
+pub(crate) enum PeerCoverRefusal {
+    /// The peer did not answer, or its answer could not be read.
+    Unreachable,
+    /// The peer answered another status than success.
+    Status,
+    /// The answer is larger than a cover may be.
+    TooLarge,
 }
 
-/// GET /api/peers/cover-proxy?peer_url={url}&book_id={id}
-///
-/// Proxies a cover image fetch through the local Rust backend so that
-/// Flutter does not make direct HTTP calls to the peer (which fail on
-/// iOS/macOS due to firewall, ATS, or NAT issues).
-pub async fn cover_proxy(
-    State(db): State<DatabaseConnection>,
-    axum::extract::Query(params): axum::extract::Query<CoverProxyQuery>,
-) -> Result<axum::response::Response, StatusCode> {
-    // The peer is looked up and reached by the origin of its address: the
-    // path of the request below is ours alone (ADR-026).
-    let peer_url = peer_origin(&params.peer_url).map_err(|_| StatusCode::BAD_REQUEST)?;
-    if !is_plain_book_id(&params.book_id) {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-    ensure_registered_peer(&db, &peer_url).await?;
-    let url = format!("{}/api/books/{}/cover", peer_url, params.book_id);
+/// Fetches the cover of `book_id` from the peer at `peer_origin`: its
+/// content type and its bytes. The caller vouches for both arguments: an
+/// origin obtained from [`peer_origin`] for a registered peer, and a plain
+/// book id.
+pub(crate) async fn fetch_cover_from_peer(
+    peer_origin: &str,
+    book_id: &str,
+) -> Result<(String, axum::body::Bytes), PeerCoverRefusal> {
+    let url = format!("{peer_origin}/api/books/{book_id}/cover");
 
     let client = get_safe_client();
     let resp = client
         .get(&url)
         .send()
         .await
-        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+        .map_err(|_| PeerCoverRefusal::Unreachable)?;
 
     if !resp.status().is_success() {
-        return Err(StatusCode::NOT_FOUND);
+        return Err(PeerCoverRefusal::Status);
     }
 
     let content_type = resp
@@ -74,14 +65,43 @@ pub async fn cover_proxy(
     if let Some(cl) = resp.content_length()
         && cl as usize > MAX_COVER_BYTES
     {
-        return Err(StatusCode::BAD_GATEWAY);
+        return Err(PeerCoverRefusal::TooLarge);
     }
 
-    let bytes = resp.bytes().await.map_err(|_| StatusCode::BAD_GATEWAY)?;
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|_| PeerCoverRefusal::Unreachable)?;
 
     if bytes.len() > MAX_COVER_BYTES {
-        return Err(StatusCode::BAD_GATEWAY);
+        return Err(PeerCoverRefusal::TooLarge);
     }
+
+    Ok((content_type, bytes))
+}
+
+/// GET /api/peers/cover-proxy?peer_url={url}&book_id={id}
+///
+/// Proxies a cover image fetch through the local Rust backend so that
+/// Flutter does not make direct HTTP calls to the peer (which fail on
+/// iOS/macOS due to firewall, ATS, or NAT issues).
+pub async fn cover_proxy(
+    State(db): State<DatabaseConnection>,
+    axum::extract::Query(params): axum::extract::Query<CoverProxyQuery>,
+) -> Result<axum::response::Response, StatusCode> {
+    // The peer is looked up and reached by the origin of its address: the
+    // path of the request below is ours alone (ADR-026).
+    let peer_url = peer_origin(&params.peer_url).map_err(|_| StatusCode::BAD_REQUEST)?;
+    if !crate::services::hub_cover_read::is_plain_id(&params.book_id) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    ensure_registered_peer(&db, &peer_url).await?;
+    let (content_type, bytes) = fetch_cover_from_peer(&peer_url, &params.book_id)
+        .await
+        .map_err(|refusal| match refusal {
+            PeerCoverRefusal::Status => StatusCode::NOT_FOUND,
+            PeerCoverRefusal::Unreachable | PeerCoverRefusal::TooLarge => StatusCode::BAD_GATEWAY,
+        })?;
 
     axum::response::Response::builder()
         .status(StatusCode::OK)

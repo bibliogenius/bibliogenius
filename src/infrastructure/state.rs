@@ -43,6 +43,14 @@ type PeerRelayFailures = Arc<dashmap::DashMap<i32, std::time::Instant>>;
 /// their row when it did.
 type PeersWithNewKeys = Arc<dashmap::DashMap<i32, String>>;
 
+/// Peers that did not answer a cover request on the local network, with
+/// the time of the failure. Kept apart from [`PeerDirectFailures`]: a cover
+/// that did not load must not send the peer's messages to the relay.
+type PeerCoverFailures = Arc<dashmap::DashMap<i32, std::time::Instant>>;
+
+/// How long a peer that did not answer a cover request is left alone.
+const PEER_COVER_UNREACHABLE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Guard against concurrent `poll_once()` executions.
 /// Multiple callers (timer, WS nudge, poll_now endpoint, peer.rs) could overlap
 /// and fetch the same relay messages before acks go through, causing double processing.
@@ -94,6 +102,8 @@ pub struct AppState {
     /// Cache of peers whose relay round-trip recently timed out.
     /// Used by the leaderboard refresh to skip unresponsive peers entirely.
     peer_relay_failures: PeerRelayFailures,
+    /// Peers that recently did not answer a cover request (ADR-077 D6).
+    peer_cover_failures: PeerCoverFailures,
     /// Peers that must be paired again: a sync answers so at once, instead
     /// of waiting on a relay the peer cannot answer under its new keys.
     peers_with_new_keys: PeersWithNewKeys,
@@ -145,6 +155,7 @@ impl AppState {
             hub_directory: Arc::new(HubDirectoryService::new()),
             peer_direct_failures: Arc::new(dashmap::DashMap::new()),
             peer_relay_failures: Arc::new(dashmap::DashMap::new()),
+            peer_cover_failures: Arc::new(dashmap::DashMap::new()),
             peers_with_new_keys: Arc::new(dashmap::DashMap::new()),
             relay_poll_lock: Arc::new(tokio::sync::Mutex::new(())),
             leaderboard_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -240,6 +251,26 @@ impl AppState {
             // Expired -- remove lazily
             drop(entry);
             self.peer_direct_failures.remove(&peer_id);
+        }
+        false
+    }
+
+    /// Remembers that a peer did not answer a cover request, so the other
+    /// covers of the same screen do not each wait for it (ADR-077 D6).
+    pub fn mark_peer_cover_unreachable(&self, peer_id: i32) {
+        self.peer_cover_failures
+            .insert(peer_id, std::time::Instant::now());
+    }
+
+    /// Whether a peer did not answer a cover request within the last
+    /// [`PEER_COVER_UNREACHABLE_TTL`]. Expired entries are removed lazily.
+    pub fn is_peer_cover_unreachable(&self, peer_id: i32) -> bool {
+        if let Some(entry) = self.peer_cover_failures.get(&peer_id) {
+            if entry.value().elapsed() < PEER_COVER_UNREACHABLE_TTL {
+                return true;
+            }
+            drop(entry);
+            self.peer_cover_failures.remove(&peer_id);
         }
         false
     }
@@ -376,6 +407,30 @@ mod tests {
 
         state.clear_peer_direct_failed(42);
         assert!(!state.is_peer_direct_unreachable(42));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_peer_that_gave_no_cover_is_left_alone_for_a_minute_only() {
+        let state = test_state().await;
+        assert!(!state.is_peer_cover_unreachable(42));
+
+        state.mark_peer_cover_unreachable(42);
+        assert!(state.is_peer_cover_unreachable(42));
+        assert!(!state.is_peer_cover_unreachable(99));
+        // Apart from the mark the messages go by.
+        assert!(!state.is_peer_direct_unreachable(42));
+
+        let just_under = PEER_COVER_UNREACHABLE_TTL - std::time::Duration::from_secs(1);
+        state
+            .peer_cover_failures
+            .insert(42, std::time::Instant::now() - just_under);
+        assert!(state.is_peer_cover_unreachable(42));
+
+        state
+            .peer_cover_failures
+            .insert(42, std::time::Instant::now() - PEER_COVER_UNREACHABLE_TTL);
+        assert!(!state.is_peer_cover_unreachable(42));
+        assert!(!state.peer_cover_failures.contains_key(&42));
     }
 
     #[tokio::test(flavor = "multi_thread")]

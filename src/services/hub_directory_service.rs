@@ -856,6 +856,9 @@ pub struct HubDirectoryService {
     missing_covers_deleted: std::sync::Mutex<std::collections::HashSet<String>>,
     /// When such a deletion last failed, see [`MISSING_COVER_DELETION_PAUSE`].
     missing_cover_deletion_failed_at: std::sync::Mutex<Option<std::time::Instant>>,
+    /// Reader side (ADR-077): the cover keys of the followed libraries,
+    /// in memory for the run, never on disk.
+    pub(crate) reader_cover_keys: super::hub_cover_read::ReaderCoverKeys,
 }
 
 impl HubDirectoryService {
@@ -871,6 +874,7 @@ impl HubDirectoryService {
             uploaded_covers: std::sync::Mutex::new(std::collections::HashMap::new()),
             missing_covers_deleted: std::sync::Mutex::new(std::collections::HashSet::new()),
             missing_cover_deletion_failed_at: std::sync::Mutex::new(None),
+            reader_cover_keys: Default::default(),
         }
     }
 

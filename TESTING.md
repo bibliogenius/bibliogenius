@@ -203,7 +203,9 @@ and a hub started from `bibliogenius-hub`.
 
 `make test-two-instances` first runs `make test-loopback`: the unit tests of
 `src/api/peer/sync.rs` that put a mock server at a peer's address (which
-answers may change a peer row or its cached catalog). They need the same
+answers may change a peer row or its cached catalog), then
+`tests/hub_cover_route_test.rs`, whose fallback to a paired peer (ADR-077
+D6) puts a mock server at that peer's address too. They need the same
 feature but no Docker, so `make test-loopback` also runs on its own.
 
 ```bash
