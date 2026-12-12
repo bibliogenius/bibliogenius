@@ -4922,12 +4922,15 @@ fn wire__crate__api__frb__hub_directory_sync_catalog_encrypted_impl(
             };
             let mut deserializer =
                 flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_encrypt_covers = <bool>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| async move {
                 transform_result_sse::<_, String>(
                     (move || async move {
-                        let output_ok =
-                            crate::api::frb::hub_directory_sync_catalog_encrypted().await?;
+                        let output_ok = crate::api::frb::hub_directory_sync_catalog_encrypted(
+                            api_encrypt_covers,
+                        )
+                        .await?;
                         Ok(output_ok)
                     })()
                     .await,

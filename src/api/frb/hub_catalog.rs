@@ -13,7 +13,7 @@
 /// Local cover images are resized and uploaded as thumbnails (best-effort).
 /// Returns the number of entries pushed.
 pub async fn hub_directory_sync_catalog() -> Result<i32, String> {
-    beacon_sync_failure(hub_directory_sync_catalog_inner(false).await).await
+    beacon_sync_failure(hub_directory_sync_catalog_inner(CatalogPush::Clear).await).await
 }
 
 /// Same catalog, pushed as a ciphertext under this library's catalog key
@@ -22,8 +22,15 @@ pub async fn hub_directory_sync_catalog() -> Result<i32, String> {
 /// and the clear push (D8); see `HubDirectoryService::sync_catalog` for
 /// the key, the covers and the wraps. Returns the number of entries pushed,
 /// or an error when the ciphertext went out but the wraps did not.
-pub async fn hub_directory_sync_catalog_encrypted() -> Result<i32, String> {
-    beacon_sync_failure(hub_directory_sync_catalog_inner(true).await).await
+///
+/// `encrypt_covers` says whether the cover photos of this push go out
+/// encrypted too (ADR-077). The caller decides it push by push (D5): every
+/// follower and every paired peer must run a build that opens an encrypted
+/// cover, and the hub must accept the format, which one that predates it
+/// refuses. With `false` they are sent as JPEGs, as under a clear catalog.
+pub async fn hub_directory_sync_catalog_encrypted(encrypt_covers: bool) -> Result<i32, String> {
+    let push = CatalogPush::Encrypted { encrypt_covers };
+    beacon_sync_failure(hub_directory_sync_catalog_inner(push).await).await
 }
 
 /// Best-effort diagnostic beacon: a sync that fails before/at the push is
@@ -41,11 +48,13 @@ async fn beacon_sync_failure(result: Result<i32, String>) -> Result<i32, String>
     result
 }
 
-/// Whether an encrypted push also encrypts its cover photos (ADR-077). Off:
-/// the app decides it push by push (D5: every reader and every paired peer
-/// must run a build that opens an encrypted cover) and does not say so yet,
-/// and a hub that predates the format refuses anything but a JPEG.
-const ENCRYPT_COVERS_OF_AN_ENCRYPTED_PUSH: bool = false;
+/// What one push sends: the three states of ADR-077 D5. Covers are never
+/// encrypted under a clear catalog, which this type cannot express.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CatalogPush {
+    Clear,
+    Encrypted { encrypt_covers: bool },
+}
 
 /// Inner worker for the two sync entry points: builds the enriched catalog
 /// here (the covers directory and the identity are process-wide in FFI
@@ -56,19 +65,22 @@ const ENCRYPT_COVERS_OF_AN_ENCRYPTED_PUSH: bool = false;
 /// An encrypted push resolves its key (creation or rotation) before the
 /// catalog is built, because building uploads the covers (ADR-077): they
 /// go out under the key of the catalog that follows them.
-async fn hub_directory_sync_catalog_inner(encrypted: bool) -> Result<i32, String> {
+async fn hub_directory_sync_catalog_inner(push: CatalogPush) -> Result<i32, String> {
     use crate::crypto::cover_blob::CoverKey;
     use crate::services::hub_cover_send::CoverSendMode;
 
     let db = hub_db()?;
     let svc = hub_directory_svc();
-    if !encrypted {
-        let built = build_hub_catalog(db, &CoverSendMode::Clear).await?;
-        return svc
-            .sync_catalog(db, &built, CatalogSyncMode::Clear)
-            .await
-            .map(|(count, _)| count);
-    }
+    let encrypt_covers = match push {
+        CatalogPush::Clear => {
+            let built = build_hub_catalog(db, &CoverSendMode::Clear).await?;
+            return svc
+                .sync_catalog(db, &built, CatalogSyncMode::Clear)
+                .await
+                .map(|(count, _)| count);
+        }
+        CatalogPush::Encrypted { encrypt_covers } => encrypt_covers,
+    };
 
     let library_uuid = identity_library_uuid()?;
     let key = svc
@@ -76,7 +88,7 @@ async fn hub_directory_sync_catalog_inner(encrypted: bool) -> Result<i32, String
         .await
         .map_err(|e| e.to_string())?;
     let cover_key;
-    let covers = if ENCRYPT_COVERS_OF_AN_ENCRYPTED_PUSH {
+    let covers = if encrypt_covers {
         cover_key = CoverKey::derive(&key).map_err(|e| format!("cover key: {e}"))?;
         CoverSendMode::Encrypted(&cover_key)
     } else {
