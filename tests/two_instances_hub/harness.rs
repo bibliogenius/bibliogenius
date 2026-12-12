@@ -13,9 +13,11 @@ use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::Body;
-use axum::http::Request;
+use axum::extract::ConnectInfo;
+use axum::http::{Request, StatusCode};
 use axum::routing::{delete, post, put};
 use rust_lib_app::api;
+use rust_lib_app::crypto::cover_blob::CoverKey;
 use rust_lib_app::crypto::envelope::ClearMessage;
 use rust_lib_app::infrastructure::AppState;
 use rust_lib_app::models::{
@@ -24,6 +26,7 @@ use rust_lib_app::models::{
 use rust_lib_app::services::IdentityService;
 use rust_lib_app::services::hub_catalog_key_store::CatalogKeyStore;
 use rust_lib_app::services::hub_catalog_sync::{CatalogSyncMode, HubCatalogToPush};
+use rust_lib_app::services::hub_cover_send::CoverSendMode;
 use rust_lib_app::services::hub_directory_service::{
     CatalogEntry, DirectoryConfig, HubDirectoryService, PushCatalogOutcome, RegisterParams,
 };
@@ -127,6 +130,25 @@ impl Hub {
         .await
         .trim_end()
         .to_string()
+    }
+
+    /// What the hub serves at a cover address to anyone who asks, without
+    /// a token: the content type and the stored bytes.
+    pub async fn stored_cover(&self, address: &str) -> (String, Vec<u8>) {
+        let response = reqwest::get(address).await.expect("cover request");
+        assert!(
+            response.status().is_success(),
+            "no cover at {address}: {}",
+            response.status()
+        );
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        let bytes = response.bytes().await.expect("cover body").to_vec();
+        (content_type, bytes)
     }
 
     /// What the hub stores for `node_id`'s catalog, as the recipe's C1 and
@@ -667,6 +689,68 @@ impl Instance {
         .await
         .unwrap_or_else(|e| panic!("[{}] copy insert failed: {e}", self.name));
         book_id
+    }
+
+    /// Records that `book_id` has a cover held as a file on this device,
+    /// the only kind of cover sent to the hub. No file is written: the
+    /// harness sends the bytes itself ([`Self::send_encrypted_cover`]).
+    pub async fn give_local_cover(&self, book_id: &str) {
+        book::ActiveModel {
+            id: Set(book_id.to_string()),
+            cover_url: Set(Some(format!("/var/covers/{book_id}.jpg"))),
+            ..Default::default()
+        }
+        .update(&self.db)
+        .await
+        .unwrap_or_else(|e| panic!("[{}] cover path not recorded: {e}", self.name));
+    }
+
+    /// Sends `jpeg` to the hub as the cover of `book_id`, encrypted under
+    /// the cover key of the next encrypted push (ADR-077). The key is
+    /// resolved first, as the FFI sync does before its cover loop: created
+    /// at the first call, rotated when a reader left. Returns the cover
+    /// address. The catalog builder and the FFI function are not replayed.
+    pub async fn send_encrypted_cover(&self, book_id: &str, jpeg: &[u8]) -> String {
+        let key = self
+            .svc
+            .catalog_key_for_encrypted_push(&self.db, &self.key_store, &self.library_uuid)
+            .await
+            .unwrap_or_else(|e| panic!("[{}] catalog key failed: {e}", self.name));
+        let cover_key = CoverKey::derive(&key)
+            .unwrap_or_else(|e| panic!("[{}] cover key failed: {e}", self.name));
+        self.svc
+            .upload_cover_as(
+                &self.db,
+                book_id,
+                jpeg.to_vec(),
+                &CoverSendMode::Encrypted(&cover_key),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("[{}] cover upload failed: {e}", self.name))
+            .unwrap_or_else(|| panic!("[{}] the book is not public", self.name))
+    }
+
+    /// Asks this backend's own reading route for a hub cover, as the app's
+    /// image widget does over the local port: the full router, a caller on
+    /// this machine. Returns the status and the body.
+    pub async fn read_hub_cover(&self, address: &str) -> (StatusCode, Vec<u8>) {
+        let encoded: String = url::form_urlencoded::byte_serialize(address.as_bytes()).collect();
+        let mut request = Request::builder()
+            .uri(format!("/peers/hub-cover?url={encoded}"))
+            .body(Body::empty())
+            .expect("request");
+        let caller: SocketAddr = "127.0.0.1:50000".parse().expect("caller address");
+        request.extensions_mut().insert(ConnectInfo(caller));
+        let response = api::api_router_with_state(self.state.clone())
+            .oneshot(request)
+            .await
+            .expect("response");
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body")
+            .to_vec();
+        (status, body)
     }
 
     /// Asks `lender` for one of its books through the handler the app calls

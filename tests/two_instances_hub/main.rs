@@ -14,7 +14,10 @@
 //! follower and a library it is not paired with, sealed for the two of
 //! them (ADR-076), whose acceptance records the loan on both devices, is
 //! refused without an available copy, and records nothing for a request
-//! sent in clear (ADR-078).
+//! sent in clear (ADR-078); and a cover photo sent encrypted (ADR-077),
+//! read through the hub by the reader that holds the wrap while the owner
+//! is off the local network, closed to it after a rotation, and named by
+//! an answer that came back through the relay.
 //!
 //! Not part of `cargo test`: the target needs the `it-loopback` feature and
 //! a hub started with `make it-up` in bibliogenius-hub.
@@ -1294,4 +1297,154 @@ async fn an_accepted_clear_hub_borrow_request_records_no_loan() {
     assert!(read[0].loan_not_recorded && !read[0].loan_just_recorded);
     assert!(reader.borrowed_copies().await.is_empty());
     assert!(reader.books_with_isbn(HUB_LOAN_ISBN).await.is_empty());
+}
+
+// ── Encrypted cover photos (ADR-077) ─────────────────────────────────────
+
+const COVER_ISBN: &str = "9782253004226";
+const COVER_TITLE: &str = "Germinal";
+
+/// The smallest body the hub and the reading route take for a JPEG: the
+/// plaintext of the ADR-077 test vector.
+const COVER_JPEG: &[u8] = &[
+    0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0xff, 0xd9,
+];
+
+/// The key id a cover blob names in clear: 16 bytes after the `BGK1` magic.
+fn cover_key_id(blob: &[u8]) -> &[u8] {
+    &blob[4..20]
+}
+
+/// Two paired libraries, the reader an approved follower, and one public
+/// book of the owner whose cover is on the hub, encrypted, under the key of
+/// the catalog pushed right after it. Returns the book id and the address
+/// the upload answered.
+async fn library_with_an_encrypted_cover()
+-> (Hub, &'static Logs, Instance, Instance, String, String) {
+    let (hub, logs, owner, reader) = paired_libraries().await;
+    reader.follow(&owner).await;
+    owner.approve_follow_from(reader.node_id()).await;
+    let book_id = owner.add_book(COVER_TITLE, COVER_ISBN, "available").await;
+    owner.give_local_cover(&book_id).await;
+
+    // The key first, then the cover, then the catalog and the wraps.
+    let address = owner.send_encrypted_cover(&book_id, COVER_JPEG).await;
+    let (_, outcome) = owner.push(vec![entry(COVER_ISBN, COVER_TITLE)], true).await;
+    assert_eq!(outcome, PushCatalogOutcome::Pushed);
+    (hub, logs, owner, reader, book_id, address)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn an_encrypted_cover_is_read_through_the_hub_by_the_reader_that_holds_the_wrap() {
+    let (hub, _logs, owner, reader, book_id, address) = library_with_an_encrypted_cover().await;
+
+    // The hub holds bytes it cannot show, and says so.
+    let (content_type, stored) = hub.stored_cover(&address).await;
+    assert!(stored.starts_with(b"BGK1"), "an encrypted blob on the hub");
+    assert!(
+        !stored.windows(COVER_JPEG.len()).any(|w| w == COVER_JPEG),
+        "the image is nowhere in clear in what the hub stores"
+    );
+    assert_eq!(content_type, "application/octet-stream");
+
+    // Off the local network: the owner's device answers nothing, so the
+    // fallback to the paired peer (D6) cannot stand in for the hub.
+    owner.go_offline();
+    let (status, body) = reader.read_hub_cover(&address).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(body, COVER_JPEG, "the reader gets the owner's image back");
+
+    // The reader leaves: the key rotates before the covers of the next
+    // push, the hub holds no follow of the ex-reader, hence no wrap of the
+    // new key, and the key it kept from before does not open the cover
+    // sent again. Not a 404, which would tell its image cache the cover
+    // was withdrawn. The route does not ask the hub for keys again here
+    // (once a minute per library): what closes the cover to the ex-reader
+    // is the absence of a wrap, read on the hub.
+    reader.unfollow(&owner).await;
+    owner.send_encrypted_cover(&book_id, COVER_JPEG).await;
+    owner.push(vec![entry(COVER_ISBN, COVER_TITLE)], true).await;
+    let (_, rotated) = hub.stored_cover(&address).await;
+    assert_ne!(
+        cover_key_id(&rotated),
+        cover_key_id(&stored),
+        "the cover is under another key"
+    );
+    assert!(
+        hub.follow_state(reader.node_id(), owner.node_id())
+            .await
+            .is_none(),
+        "no follow of the ex-reader on the hub, so no wrap of the new key"
+    );
+    let (status, body) = reader.read_hub_cover(&address).await;
+    assert_eq!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+    assert!(body.is_empty(), "nothing of the cover in the refusal");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_relayed_answer_names_a_cover_its_reader_opens_with_the_wrap() {
+    let (hub, logs, owner, reader, book_id, _address) = library_with_an_encrypted_cover().await;
+    let owner_on_reader = reader
+        .peer_row(owner.node_id())
+        .await
+        .expect("the reader stored the owner");
+
+    // The owner is off the local network: the request and its answer can
+    // only cross the relay. Each side reads its mailbox, as the app's timer
+    // does, until the answer is in.
+    owner.go_offline();
+    let asking = reader.send_e2ee(
+        &owner_on_reader,
+        "book_sync_request",
+        serde_json::json!({}),
+        Duration::from_secs(20),
+    );
+    tokio::pin!(asking);
+    let reply = loop {
+        tokio::select! {
+            reply = &mut asking => break reply,
+            _ = tokio::time::sleep(Duration::from_millis(500)) => {
+                owner.poll_relay().await;
+                reader.poll_relay().await;
+            }
+        }
+    };
+    let reply = reply
+        .expect("send")
+        .expect("E2EE path taken")
+        .expect("answered through the relay");
+    // The name the sender gives an answer taken from its mailbox; a direct
+    // answer is a "book_sync_response".
+    assert_eq!(reply.message_type, "book_sync_request_response");
+    assert!(
+        logs.line_with("trying relay for 'book_sync_request'")
+            .is_some(),
+        "the request left through the relay"
+    );
+
+    // The answer names the cover by its hub address, version tag included,
+    // never by a path of the owner's device.
+    let books = reply.payload["books"].as_array().expect("books");
+    let cover = books
+        .iter()
+        .find(|b| b["id"] == book_id.as_str())
+        .and_then(|b| b["cover_url"].as_str())
+        .expect("the book and its cover in the relayed answer");
+    let on_the_hub = format!(
+        "{}/api/directory/{}/covers/{book_id}",
+        hub.url,
+        owner.node_id()
+    );
+    assert!(cover.starts_with(&on_the_hub), "{cover}");
+    assert!(cover.contains("?v="), "{cover}");
+
+    // That address, as received, names an encrypted blob, and it opens
+    // with the wrap the reader holds.
+    let (_, stored) = hub.stored_cover(cover).await;
+    assert!(stored.starts_with(b"BGK1"), "an encrypted blob on the hub");
+    let (status, body) = reader.read_hub_cover(cover).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(body, COVER_JPEG);
 }

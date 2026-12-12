@@ -187,7 +187,17 @@ LAN, then with the borrower offline so the confirmation waits in its relay
 mailbox, each time checking both databases (lender's copy loaned under an
 active loan, borrower's request accepted and a borrowed copy on a book it
 does not own), plus the immediate refusal of a book already out. The
-book's return is not replayed. What needs
+book's return is not replayed. It also holds an encrypted cover photo
+(ADR-077): sent under the key of the push, stored by the hub as a blob it
+cannot show, read by the approved reader through its own reading route
+while the owner is off the local network, and named by a book answer that
+came back through the relay. After the reader leaves, the cover is sent
+again under another key, the hub holds no follow of that reader, and its
+route answers an error that is not a 404 with the key it kept. The cover
+is sent through the service: the catalog builder, the FFI function of the
+app and the memory of uploads are not replayed, the push names no cover
+(so the hub's sweep of orphan covers does not run), and no cover file
+exists on the owner's side. What needs
 a device stays in the manual recipe: sleep, Keychain, mDNS, the real hub
 switch, a reader reinstalled under new keys. The reader joins the readers
 list through the bootstrap of the first encrypted push, not through the
