@@ -30,6 +30,7 @@ pub mod game_finish;
 pub mod gamification_service;
 pub mod household_import;
 pub mod household_service;
+pub mod hub_borrow_loans;
 pub mod hub_borrow_seal;
 pub mod hub_catalog_e2ee;
 pub mod hub_catalog_key_store;
@@ -62,6 +63,8 @@ mod relay_burst_tests;
 mod relay_cancel_tests;
 #[cfg(test)]
 mod relay_catalog_size_tests;
+#[cfg(test)]
+mod relay_empty_poll_tests;
 #[cfg(test)]
 mod relay_late_delivery_tests;
 pub mod relay_poller;

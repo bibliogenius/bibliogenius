@@ -18,6 +18,11 @@ pub struct ReturnBorrowedBookPayload {
     pub copy_id: String,
 }
 
+/// The `reason` of the return of a copy borrowed through the directory
+/// (ADR-078 D7): the lender is not notified because nothing is exchanged,
+/// each library records the return on its own device.
+pub(crate) const DIRECTORY_LOAN_REASON: &str = "directory_loan";
+
 /// Outcome of a borrower-initiated return.
 ///
 /// The local copy is removed on every path, so HTTP 200 says nothing useful on
@@ -34,6 +39,8 @@ pub(crate) fn return_outcome(
 ) -> axum::response::Response {
     let message = if lender_notified {
         "Book returned successfully"
+    } else if reason == Some(DIRECTORY_LOAN_REASON) {
+        "Book returned; a directory loan is recorded by each library on its own"
     } else {
         "Copy removed locally; the lender was not notified"
     };
@@ -82,6 +89,24 @@ pub async fn return_borrowed_book(
                 .into_response();
         }
     };
+
+    // A copy borrowed through the directory (ADR-078 D7) has no paired
+    // lender and no outgoing request of its own: looking for one would find
+    // an accepted request to a paired peer on the same book, mark that loan
+    // returned and notify a peer that lent nothing. The return is local on
+    // each side, so the copy goes, the book stays, and the outcome says
+    // that nobody was to be notified, which is not a failure.
+    if the_copy.borrow_source.as_deref() == Some(crate::domain::BorrowSource::Directory.as_str()) {
+        if let Err(e) = copy::Entity::delete_by_id(payload.copy_id).exec(&db).await {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+        retain_returned_book(&db, the_copy.book_id).await;
+        return return_outcome(false, Some(DIRECTORY_LOAN_REASON));
+    }
 
     let book_isbn = match book::Entity::find_by_id(the_copy.book_id.clone())
         .one(&db)
@@ -574,6 +599,110 @@ mod retain_returned_book_tests {
             .expect("query");
 
         assert_eq!(found.map(|r| r.id), Some("loan-alice".to_string()));
+    }
+
+    /// A copy borrowed through the directory, on a book row that also holds a
+    /// loan from a paired peer (ADR-078 D7).
+    async fn insert_directory_copy(db: &DatabaseConnection, book_id: &str) -> copy::Model {
+        let lib_id = crate::utils::library_helpers::resolve_library_id(db)
+            .await
+            .expect("library");
+        let now = chrono::Utc::now().to_rfc3339();
+        copy::ActiveModel {
+            book_id: Set(book_id.to_string()),
+            library_id: Set(lib_id),
+            status: Set("borrowed".to_string()),
+            is_temporary: Set(true),
+            lender_peer_id: Set(None),
+            lender_library_uuid: Set(Some("node-of-a-directory-library".to_string())),
+            borrow_source: Set(Some("directory".to_string())),
+            created_at: Set(now.clone()),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("insert copy")
+    }
+
+    /// Without a paired lender, the return of a directory copy would take the
+    /// accepted request of a paired peer on the same book, mark that loan
+    /// returned and notify a peer that lent nothing. It looks for no request
+    /// at all: the copy goes, the book stays, nobody is notified.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn returning_a_directory_copy_leaves_a_paired_peer_s_loan_alone() {
+        let db = setup().await;
+        let alice = insert_test_peer(&db, "alice").await;
+        let shared_book = insert_book(&db, "Le Livre", Some("978-same")).await;
+        insert_request(&db, "loan-alice", alice, "978-same", Some(&shared_book)).await;
+        let from_alice = insert_borrowed_copy(&db, &shared_book, Some(alice)).await;
+        let from_directory = insert_directory_copy(&db, &shared_book).await;
+
+        let response = return_borrowed_book(
+            State(crate::infrastructure::AppState::new(db.clone())),
+            Json(ReturnBorrowedBookPayload {
+                copy_id: from_directory.id.clone(),
+            }),
+        )
+        .await
+        .into_response();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let outcome: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(outcome["lender_notified"], false);
+        assert_eq!(outcome["reason"], "directory_loan");
+
+        let alice_loan = crate::models::p2p_outgoing_request::Entity::find_by_id("loan-alice")
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(alice_loan.status, "accepted", "the peer's loan was closed");
+        let left: Vec<String> = copy::Entity::find()
+            .all(&db)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(left, vec![from_alice.id], "only the directory copy goes");
+        assert!(
+            book::Entity::find_by_id(shared_book.as_str())
+                .one(&db)
+                .await
+                .unwrap()
+                .is_some(),
+            "the book stays"
+        );
+    }
+
+    /// The two rules of the peer flow that identify a loan by its lender
+    /// never take a directory copy for a peer copy without a lender.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_peer_rules_ignore_a_directory_copy() {
+        let db = setup().await;
+        let alice = insert_test_peer(&db, "alice").await;
+        let book_id = insert_book(&db, "Le Livre", Some("978-same")).await;
+        let from_directory = insert_directory_copy(&db, &book_id).await;
+
+        // Not the "one copy without a lender per book row" of a peer loan.
+        assert!(
+            crate::api::peer::find_peer_borrowed_copy(&db, &book_id, None)
+                .await
+                .is_none()
+        );
+        // Not purged when a paired peer reclaims that book.
+        crate::services::loan_service::purge_copies_lent_by(&db, &book_id, alice).await;
+        assert!(
+            copy::Entity::find_by_id(from_directory.id)
+                .one(&db)
+                .await
+                .unwrap()
+                .is_some()
+        );
     }
 
     /// The nominal losing scenario before this fix: borrow a book from a peer,

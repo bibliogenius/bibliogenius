@@ -6,16 +6,28 @@
 //! nothing. What comes back: the core opens each party's copy, marks what it
 //! cannot open, refuses a duplicate before any POST, and answers the
 //! duplicates of an incoming request together.
+//!
+//! ADR-078: accepting a sealed request lends a copy before the acceptance
+//! is sent, to a contact named after the requester, and is undone when the
+//! hub does not take it; a clear request changes its status only; the
+//! duplicates of an acceptance are refused; the requester records an
+//! accepted request once, and only through the read the app asks for.
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use rust_lib_app::db;
+use rust_lib_app::infrastructure::AppState;
+use rust_lib_app::models::{book, contact, copy, loan, p2p_request, peer};
+use rust_lib_app::services::hub_borrow_loans::BorrowLoanLabels;
 use rust_lib_app::services::hub_borrow_seal::{
     BorrowRole, borrow_context, open_borrow_copy, seal_borrow_request,
 };
 use rust_lib_app::services::hub_directory_service::{
     HubDirectoryError, HubDirectoryService, RegisterParams,
 };
-use sea_orm::DatabaseConnection;
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
+    Set,
+};
 use serial_test::serial;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
@@ -152,6 +164,111 @@ async fn posted_bodies(hub: &MockServer) -> Vec<serde_json::Value> {
         .filter(|r| r.method.as_str() == "POST" && r.url.path() == "/api/directory/borrow")
         .map(|r| serde_json::from_slice(&r.body).unwrap())
         .collect()
+}
+
+fn labels() -> BorrowLoanLabels {
+    BorrowLoanLabels::default()
+}
+
+/// The hub's answer to a resolution: the row with its new status.
+async fn mount_resolve(hub: &MockServer) {
+    Mock::given(method("PATCH"))
+        .respond_with(|req: &Request| {
+            let id: i64 = req.url.path().rsplit('/').next().unwrap().parse().unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+            let status = match body["resolution"].as_str() {
+                Some("accept") => "accepted",
+                _ => "rejected",
+            };
+            let mut answered = row(id, "node-r", "", "", None);
+            answered["status"] = serde_json::json!(status);
+            ResponseTemplate::new(200).set_body_json(answered)
+        })
+        .mount(hub)
+        .await;
+}
+
+/// The resolutions the hub received, by request id.
+async fn answers(hub: &MockServer) -> Vec<(i64, String)> {
+    let mut answers: Vec<(i64, String)> = hub
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.method.as_str() == "PATCH")
+        .map(|r| {
+            let id = r.url.path().rsplit('/').next().unwrap().parse().unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+            (id, body["resolution"].as_str().unwrap().to_string())
+        })
+        .collect();
+    answers.sort();
+    answers
+}
+
+/// A book of the local library with one copy in `status`. Returns the
+/// book id and the copy id.
+async fn add_book(
+    db: &DatabaseConnection,
+    title: &str,
+    isbn: &str,
+    status: &str,
+) -> (String, String) {
+    let now = chrono::Utc::now().to_rfc3339();
+    let library_id = rust_lib_app::utils::library_helpers::resolve_library_id(db)
+        .await
+        .expect("library");
+    let book = book::ActiveModel {
+        title: Set(title.to_string()),
+        isbn: Set(Some(isbn.to_string())),
+        owned: Set(true),
+        created_at: Set(now.clone()),
+        updated_at: Set(now.clone()),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .expect("book");
+    let copy = copy::ActiveModel {
+        book_id: Set(book.id.clone()),
+        library_id: Set(library_id),
+        status: Set(status.to_string()),
+        is_temporary: Set(false),
+        created_at: Set(now.clone()),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .expect("copy");
+    (book.id, copy.id)
+}
+
+async fn copy_status(db: &DatabaseConnection, copy_id: &str) -> String {
+    copy::Entity::find_by_id(copy_id.to_string())
+        .one(db)
+        .await
+        .unwrap()
+        .expect("copy")
+        .status
+}
+
+/// One pending request from "node-r", named by the hub, sealed for the
+/// lender or in clear.
+fn incoming_request(id: i64, lender_public: Option<&[u8; 32]>, isbn: &str) -> serde_json::Value {
+    let mut request = match lender_public {
+        Some(public) => {
+            let (requester_secret, _) = keypair();
+            let sealed =
+                seal_borrow_request("node-r", LENDER, public, &requester_secret, isbn, TITLE)
+                    .unwrap()
+                    .for_lender;
+            row(id, "node-r", "", "", Some(sealed))
+        }
+        None => row(id, "node-r", isbn, TITLE, None),
+    };
+    request["requester_display_name"] = serde_json::json!("Reader library");
+    request
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -294,9 +411,9 @@ async fn a_capable_lender_without_a_local_identity_gets_nothing() {
 async fn a_duplicate_is_refused_before_any_post() {
     let hub = MockServer::start().await;
     let (db, svc) = registered(&hub, ME).await;
-    let (my_secret, my_public) = keypair();
+    let (my_secret, _) = keypair();
     let (_, lender_public) = keypair();
-    let earlier = seal_borrow_request(ME, LENDER, &lender_public, &my_public, ISBN, TITLE).unwrap();
+    let earlier = seal_borrow_request(ME, LENDER, &lender_public, &my_secret, ISBN, TITLE).unwrap();
     mount_list(
         &hub,
         "outgoing",
@@ -379,13 +496,13 @@ async fn the_pending_bound_comes_back_as_its_code() {
 async fn lists_open_sealed_rows_and_mark_what_they_cannot() {
     let hub = MockServer::start().await;
     let (db, svc) = registered(&hub, ME).await;
-    let (my_secret, my_public) = keypair();
+    let (my_secret, _) = keypair();
     let (_, lender_public) = keypair();
-    let (_, stranger_public) = keypair();
+    let (stranger_secret, _) = keypair();
 
-    let good = seal_borrow_request(ME, LENDER, &lender_public, &my_public, ISBN, TITLE).unwrap();
+    let good = seal_borrow_request(ME, LENDER, &lender_public, &my_secret, ISBN, TITLE).unwrap();
     let for_someone_else =
-        seal_borrow_request(ME, LENDER, &lender_public, &stranger_public, ISBN, TITLE).unwrap();
+        seal_borrow_request(ME, LENDER, &lender_public, &stranger_secret, ISBN, TITLE).unwrap();
     let oversized = BASE64.encode(vec![7u8; 7000]);
     mount_list(
         &hub,
@@ -433,36 +550,40 @@ async fn lists_open_sealed_rows_and_mark_what_they_cannot() {
     assert!(rows.iter().all(|r| r.sealed_payload.is_none()));
 }
 
-#[tokio::test(flavor = "multi_thread")]
-#[serial]
-async fn incoming_duplicates_show_as_one_and_are_answered_together() {
-    let hub = MockServer::start().await;
-    let (db, svc) = registered(&hub, LENDER).await;
-    let (lender_secret, lender_public) = keypair();
-    let (_, other_public) = keypair();
+/// Three pending requests of one requester for one book, and one for
+/// another book, as the hub lists them: the most recent first.
+fn duplicated_incoming(lender_public: &[u8; 32]) -> Vec<serde_json::Value> {
+    let (requester_secret, _) = keypair();
     let seal_for = |isbn: &str| {
-        seal_borrow_request("node-r", LENDER, &lender_public, &other_public, isbn, TITLE)
-            .unwrap()
-            .for_lender
+        seal_borrow_request(
+            "node-r",
+            LENDER,
+            lender_public,
+            &requester_secret,
+            isbn,
+            TITLE,
+        )
+        .unwrap()
+        .for_lender
     };
-    let rows = vec![
-        // The hub lists the most recent first.
+    vec![
         row(3, "node-r", "", "", Some(seal_for("978-2-07-036002-4"))),
         row(2, "node-r", ISBN, TITLE, None),
         row(1, "node-r", "", "", Some(seal_for(ISBN))),
         // Another book from the same requester stays apart.
         row(4, "node-r", "", "", Some(seal_for("9782070360031"))),
-    ];
-    mount_list(&hub, "incoming", rows).await;
-    Mock::given(method("PATCH"))
-        .respond_with(|req: &Request| {
-            let id: i64 = req.url.path().rsplit('/').next().unwrap().parse().unwrap();
-            let mut answered = row(id, "node-r", ISBN, TITLE, None);
-            answered["status"] = serde_json::json!("accepted");
-            ResponseTemplate::new(200).set_body_json(answered)
-        })
-        .mount(&hub)
-        .await;
+    ]
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn an_acceptance_goes_to_the_oldest_duplicate_and_refuses_the_others() {
+    let hub = MockServer::start().await;
+    let (db, svc) = registered(&hub, LENDER).await;
+    let (lender_secret, lender_public) = keypair();
+    mount_list(&hub, "incoming", duplicated_incoming(&lender_public)).await;
+    mount_resolve(&hub).await;
+    let (_, copy_id) = add_book(&db, "My own edition", ISBN, "available").await;
 
     let shown = svc
         .incoming_borrow_requests(&db, Some(&lender_secret))
@@ -471,26 +592,47 @@ async fn incoming_duplicates_show_as_one_and_are_answered_together() {
     let ids: Vec<i64> = shown.iter().map(|r| r.id).collect();
     assert_eq!(ids, vec![1, 4], "the oldest of the three stands for them");
 
-    svc.resolve_borrow_request(&db, 1, "accept", Some(&lender_secret))
+    svc.resolve_borrow_request(&db, 1, "accept", Some(&lender_secret), &labels())
         .await
         .unwrap();
-    let mut patched: Vec<String> = hub
-        .received_requests()
-        .await
-        .unwrap()
-        .into_iter()
-        .filter(|r| r.method.as_str() == "PATCH")
-        .map(|r| r.url.path().to_string())
-        .collect();
-    patched.sort();
+
+    // One accepted row is one loan (ADR-078 D6).
     assert_eq!(
-        patched,
+        answers(&hub).await,
         vec![
-            "/api/directory/borrow/1",
-            "/api/directory/borrow/2",
-            "/api/directory/borrow/3"
+            (1, "accept".into()),
+            (2, "reject".into()),
+            (3, "reject".into())
         ]
     );
+    assert_eq!(loan::Entity::find().count(&db).await.unwrap(), 1);
+    assert_eq!(copy_status(&db, &copy_id).await, "loaned");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_refusal_goes_to_every_duplicate() {
+    let hub = MockServer::start().await;
+    let (db, svc) = registered(&hub, LENDER).await;
+    let (lender_secret, lender_public) = keypair();
+    mount_list(&hub, "incoming", duplicated_incoming(&lender_public)).await;
+    mount_resolve(&hub).await;
+    let (_, copy_id) = add_book(&db, "My own edition", ISBN, "available").await;
+
+    svc.resolve_borrow_request(&db, 1, "reject", Some(&lender_secret), &labels())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        answers(&hub).await,
+        vec![
+            (1, "reject".into()),
+            (2, "reject".into()),
+            (3, "reject".into())
+        ]
+    );
+    assert_eq!(loan::Entity::find().count(&db).await.unwrap(), 0);
+    assert_eq!(copy_status(&db, &copy_id).await, "available");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -499,12 +641,12 @@ async fn an_unreadable_request_can_be_refused_not_accepted() {
     let hub = MockServer::start().await;
     let (db, svc) = registered(&hub, LENDER).await;
     let (lender_secret, _) = keypair();
-    let (_, rotated_public) = keypair();
+    let (rotated_secret, rotated_public) = keypair();
     let sealed_for_old_key = seal_borrow_request(
         "node-r",
         LENDER,
         &rotated_public,
-        &rotated_public,
+        &rotated_secret,
         ISBN,
         TITLE,
     )
@@ -522,11 +664,11 @@ async fn an_unreadable_request_can_be_refused_not_accepted() {
         .await;
 
     let accepted = svc
-        .resolve_borrow_request(&db, 1, "accept", Some(&lender_secret))
+        .resolve_borrow_request(&db, 1, "accept", Some(&lender_secret), &labels())
         .await;
     assert!(matches!(accepted, Err(HubDirectoryError::BorrowUnreadable)));
 
-    svc.resolve_borrow_request(&db, 1, "reject", Some(&lender_secret))
+    svc.resolve_borrow_request(&db, 1, "reject", Some(&lender_secret), &labels())
         .await
         .expect("refusing stays possible");
     let patches = hub
@@ -554,10 +696,10 @@ async fn an_acceptance_the_core_cannot_check_is_not_sent() {
         .await;
 
     let accepted = svc
-        .resolve_borrow_request(&db, 7, "accept", Some(&lender_secret))
+        .resolve_borrow_request(&db, 7, "accept", Some(&lender_secret), &labels())
         .await;
     assert!(matches!(accepted, Err(HubDirectoryError::BorrowUnreadable)));
-    svc.resolve_borrow_request(&db, 7, "reject", Some(&lender_secret))
+    svc.resolve_borrow_request(&db, 7, "reject", Some(&lender_secret), &labels())
         .await
         .expect("refusing stays possible");
 
@@ -572,7 +714,7 @@ async fn an_acceptance_the_core_cannot_check_is_not_sent() {
         .mount(&hub)
         .await;
     let accepted = svc
-        .resolve_borrow_request(&db, 7, "accept", Some(&lender_secret))
+        .resolve_borrow_request(&db, 7, "accept", Some(&lender_secret), &labels())
         .await;
     assert!(accepted.is_err());
     let patches = hub
@@ -605,6 +747,425 @@ async fn the_hub_cannot_mark_a_clear_request_unreadable() {
     assert_eq!(rows.len(), 1);
     assert!(!rows[0].unreadable && !rows[0].sealed, "{:?}", rows[0]);
     assert_eq!(rows[0].isbn, ISBN);
+}
+
+// ── ADR-078: the lender's acceptance records the loan ───────────────────
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn accepting_a_sealed_request_lends_a_copy_to_the_requester_s_contact() {
+    let hub = MockServer::start().await;
+    let (db, svc) = registered(&hub, LENDER).await;
+    let (lender_secret, lender_public) = keypair();
+    mount_list(
+        &hub,
+        "incoming",
+        vec![
+            incoming_request(1, Some(&lender_public), ISBN),
+            incoming_request(2, Some(&lender_public), "9782070360031"),
+        ],
+    )
+    .await;
+    mount_resolve(&hub).await;
+    let (_, first_copy) = add_book(&db, "My own edition", "978-2-07-036002-4", "available").await;
+    let (_, second_copy) = add_book(&db, "Another of mine", "9782070360031", "available").await;
+
+    // The dialog shows the lender's own book, found whatever its hyphens.
+    let shown = svc
+        .incoming_borrow_requests(&db, Some(&lender_secret))
+        .await
+        .unwrap();
+    assert_eq!(shown[0].book_title, TITLE);
+    assert_eq!(shown[0].local_book_title.as_deref(), Some("My own edition"));
+
+    let answer = svc
+        .resolve_borrow_request(&db, 1, "accept", Some(&lender_secret), &labels())
+        .await
+        .expect("accepted");
+
+    assert_eq!(answer.status, "accepted");
+    assert!(!answer.loan_not_recorded);
+    assert_eq!(answers(&hub).await, vec![(1, "accept".into())]);
+    assert_eq!(copy_status(&db, &first_copy).await, "loaned");
+    let loans = loan::Entity::find().all(&db).await.unwrap();
+    assert_eq!(loans.len(), 1);
+    assert_eq!(
+        (loans[0].copy_id.as_str(), loans[0].status.as_str()),
+        (first_copy.as_str(), "active")
+    );
+    let borrower = contact::Entity::find_by_id(loans[0].contact_id.clone())
+        .one(&db)
+        .await
+        .unwrap()
+        .expect("contact");
+    assert_eq!(
+        (borrower.name.as_str(), borrower.r#type.as_str()),
+        ("Reader library", "Library")
+    );
+
+    // A second loan to the same library reuses its contact.
+    svc.resolve_borrow_request(&db, 2, "accept", Some(&lender_secret), &labels())
+        .await
+        .expect("accepted");
+    assert_eq!(copy_status(&db, &second_copy).await, "loaned");
+    assert_eq!(loan::Entity::find().count(&db).await.unwrap(), 2);
+    assert_eq!(contact::Entity::find().count(&db).await.unwrap(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn the_copy_on_the_shelf_may_be_on_another_row_of_the_same_isbn() {
+    let hub = MockServer::start().await;
+    let (db, svc) = registered(&hub, LENDER).await;
+    let (lender_secret, lender_public) = keypair();
+    mount_list(
+        &hub,
+        "incoming",
+        vec![incoming_request(1, Some(&lender_public), ISBN)],
+    )
+    .await;
+    mount_resolve(&hub).await;
+    let (_, out) = add_book(&db, "First row", ISBN, "loaned").await;
+    let (_, on_shelf) = add_book(&db, "Second row", "978-2-07-036002-4", "available").await;
+
+    svc.resolve_borrow_request(&db, 1, "accept", Some(&lender_secret), &labels())
+        .await
+        .expect("accepted");
+
+    assert_eq!(copy_status(&db, &out).await, "loaned");
+    assert_eq!(copy_status(&db, &on_shelf).await, "loaned");
+    let loans = loan::Entity::find().all(&db).await.unwrap();
+    assert_eq!(loans.len(), 1);
+    assert_eq!(loans[0].copy_id, on_shelf);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn without_an_available_copy_nothing_is_sent_and_nothing_is_created() {
+    let hub = MockServer::start().await;
+    let (db, svc) = registered(&hub, LENDER).await;
+    let (lender_secret, lender_public) = keypair();
+    mount_list(
+        &hub,
+        "incoming",
+        vec![
+            // A book the lender has, lent already.
+            incoming_request(1, Some(&lender_public), ISBN),
+            // A book the lender does not have.
+            incoming_request(2, Some(&lender_public), "9782070360031"),
+        ],
+    )
+    .await;
+    mount_resolve(&hub).await;
+    let (_, out) = add_book(&db, "My own edition", ISBN, "loaned").await;
+
+    for id in [1, 2] {
+        let refused = svc
+            .resolve_borrow_request(&db, id, "accept", Some(&lender_secret), &labels())
+            .await;
+        assert!(
+            matches!(refused, Err(HubDirectoryError::BorrowNoAvailableCopy)),
+            "{refused:?}"
+        );
+        assert_eq!(refused.unwrap_err().to_string(), "borrow_no_available_copy");
+    }
+    assert!(answers(&hub).await.is_empty(), "nothing reached the hub");
+    assert_eq!(loan::Entity::find().count(&db).await.unwrap(), 0);
+    assert_eq!(contact::Entity::find().count(&db).await.unwrap(), 0);
+    assert_eq!(copy_status(&db, &out).await, "loaned");
+
+    // The request stays pending and can still be refused.
+    svc.resolve_borrow_request(&db, 1, "reject", Some(&lender_secret), &labels())
+        .await
+        .expect("refusing stays possible");
+    assert_eq!(answers(&hub).await, vec![(1, "reject".into())]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn accepting_a_clear_request_changes_its_status_only() {
+    let hub = MockServer::start().await;
+    let (db, svc) = registered(&hub, LENDER).await;
+    let (lender_secret, _) = keypair();
+    mount_list(&hub, "incoming", vec![incoming_request(1, None, ISBN)]).await;
+    mount_resolve(&hub).await;
+    let (_, copy_id) = add_book(&db, "My own edition", ISBN, "available").await;
+
+    let shown = svc
+        .incoming_borrow_requests(&db, Some(&lender_secret))
+        .await
+        .unwrap();
+    assert_eq!(shown[0].local_book_title, None);
+
+    let answer = svc
+        .resolve_borrow_request(&db, 1, "accept", Some(&lender_secret), &labels())
+        .await
+        .expect("accepted");
+
+    assert!(
+        answer.loan_not_recorded,
+        "the lender is told to note it by hand"
+    );
+    assert_eq!(answers(&hub).await, vec![(1, "accept".into())]);
+    assert_eq!(copy_status(&db, &copy_id).await, "available");
+    assert_eq!(loan::Entity::find().count(&db).await.unwrap(), 0);
+    assert_eq!(contact::Entity::find().count(&db).await.unwrap(), 0);
+
+    // A refusal never speaks of a loan.
+    let refused = svc
+        .resolve_borrow_request(&db, 1, "reject", Some(&lender_secret), &labels())
+        .await
+        .unwrap();
+    assert!(!refused.loan_not_recorded);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn an_acceptance_the_hub_does_not_take_is_undone() {
+    let hub = MockServer::start().await;
+    let (db, svc) = registered(&hub, LENDER).await;
+    let (lender_secret, lender_public) = keypair();
+    mount_list(
+        &hub,
+        "incoming",
+        vec![incoming_request(1, Some(&lender_public), ISBN)],
+    )
+    .await;
+    Mock::given(method("PATCH"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&hub)
+        .await;
+    let (_, copy_id) = add_book(&db, "My own edition", ISBN, "available").await;
+
+    let failed = svc
+        .resolve_borrow_request(&db, 1, "accept", Some(&lender_secret), &labels())
+        .await;
+
+    assert!(
+        matches!(failed, Err(HubDirectoryError::Hub(503, _))),
+        "{failed:?}"
+    );
+    assert_eq!(
+        loan::Entity::find().count(&db).await.unwrap(),
+        0,
+        "the loan is removed"
+    );
+    assert_eq!(copy_status(&db, &copy_id).await, "available");
+}
+
+/// The hub applied the acceptance and its answer was lost: the requester
+/// will record the loan, so the lender keeps its own. The incoming list,
+/// which holds pending requests only, no longer names the request.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn an_acceptance_whose_answer_was_lost_keeps_the_loan() {
+    let hub = MockServer::start().await;
+    let (db, svc) = registered(&hub, LENDER).await;
+    let (lender_secret, lender_public) = keypair();
+    // Listed once, for the read before the acceptance; gone afterwards.
+    Mock::given(method("GET"))
+        .and(path("/api/directory/borrow/incoming"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "items": [incoming_request(1, Some(&lender_public), ISBN)]
+        })))
+        .up_to_n_times(1)
+        .mount(&hub)
+        .await;
+    mount_list(&hub, "incoming", vec![]).await;
+    Mock::given(method("PATCH"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("not json"))
+        .mount(&hub)
+        .await;
+    let (_, copy_id) = add_book(&db, "My own edition", ISBN, "available").await;
+
+    let answer = svc
+        .resolve_borrow_request(&db, 1, "accept", Some(&lender_secret), &labels())
+        .await
+        .expect("accepted on the hub");
+
+    assert_eq!(answer.status, "accepted");
+    assert!(!answer.loan_not_recorded);
+    assert_eq!(loan::Entity::find().count(&db).await.unwrap(), 1);
+    assert_eq!(copy_status(&db, &copy_id).await, "loaned");
+}
+
+/// The answer was lost and the hub still lists the request as pending: the
+/// acceptance did not apply, and the loan is undone.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn an_acceptance_lost_before_the_hub_applied_it_is_undone() {
+    let hub = MockServer::start().await;
+    let (db, svc) = registered(&hub, LENDER).await;
+    let (lender_secret, lender_public) = keypair();
+    mount_list(
+        &hub,
+        "incoming",
+        vec![incoming_request(1, Some(&lender_public), ISBN)],
+    )
+    .await;
+    Mock::given(method("PATCH"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("not json"))
+        .mount(&hub)
+        .await;
+    let (_, copy_id) = add_book(&db, "My own edition", ISBN, "available").await;
+
+    let failed = svc
+        .resolve_borrow_request(&db, 1, "accept", Some(&lender_secret), &labels())
+        .await;
+
+    assert!(
+        matches!(failed, Err(HubDirectoryError::Network(_))),
+        "{failed:?}"
+    );
+    assert_eq!(loan::Entity::find().count(&db).await.unwrap(), 0);
+    assert_eq!(copy_status(&db, &copy_id).await, "available");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_requester_named_like_a_paired_peer_gets_a_contact_of_its_own() {
+    use axum::extract::{Path, State};
+
+    let hub = MockServer::start().await;
+    let (db, svc) = registered(&hub, LENDER).await;
+    let (lender_secret, lender_public) = keypair();
+    mount_list(
+        &hub,
+        "incoming",
+        vec![incoming_request(1, Some(&lender_public), ISBN)],
+    )
+    .await;
+    mount_resolve(&hub).await;
+    let (_, hub_copy) = add_book(&db, "My own edition", ISBN, "available").await;
+
+    // A paired peer bears the requester's name and holds a loan of the same
+    // book, accepted through the peer flow.
+    let now = chrono::Utc::now().to_rfc3339();
+    let paired = peer::ActiveModel {
+        name: Set("Reader library".to_string()),
+        url: Set("http://127.0.0.1:9".to_string()),
+        created_at: Set(now.clone()),
+        updated_at: Set(now.clone()),
+        ..Default::default()
+    }
+    .insert(&db)
+    .await
+    .unwrap();
+    p2p_request::ActiveModel {
+        id: Set("peer-loan".to_string()),
+        from_peer_id: Set(paired.id),
+        book_isbn: Set(ISBN.to_string()),
+        book_title: Set(TITLE.to_string()),
+        status: Set("accepted".to_string()),
+        created_at: Set(now.clone()),
+        updated_at: Set(now),
+        requester_request_id: Set(None),
+        book_id: Set(None),
+    }
+    .insert(&db)
+    .await
+    .unwrap();
+
+    svc.resolve_borrow_request(&db, 1, "accept", Some(&lender_secret), &labels())
+        .await
+        .expect("accepted");
+
+    let hub_loan = loan::Entity::find().one(&db).await.unwrap().expect("loan");
+    let borrower = contact::Entity::find_by_id(hub_loan.contact_id.clone())
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(borrower.name, "Reader library (directory)");
+
+    // Returning the hub loan finds no peer by that name: the paired peer's
+    // own loan is left alone, and so is the peer.
+    let _ =
+        rust_lib_app::api::loan::return_loan(State(AppState::new(db.clone())), Path(hub_loan.id))
+            .await
+            .expect("returned");
+    assert_eq!(copy_status(&db, &hub_copy).await, "available");
+    let peer_loan = p2p_request::Entity::find_by_id("peer-loan")
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(peer_loan.status, "accepted");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_requester_without_a_name_gets_the_generic_contact() {
+    let hub = MockServer::start().await;
+    let (db, svc) = registered(&hub, LENDER).await;
+    let (lender_secret, lender_public) = keypair();
+    let mut unnamed = incoming_request(1, Some(&lender_public), ISBN);
+    unnamed["requester_display_name"] = serde_json::json!("\u{1}  ");
+    mount_list(&hub, "incoming", vec![unnamed]).await;
+    mount_resolve(&hub).await;
+    add_book(&db, "My own edition", ISBN, "available").await;
+
+    let translated = BorrowLoanLabels::from_app(Some("Une bibliothèque".to_string()), None);
+    svc.resolve_borrow_request(&db, 1, "accept", Some(&lender_secret), &translated)
+        .await
+        .expect("accepted");
+
+    let borrower = contact::Entity::find().one(&db).await.unwrap().unwrap();
+    assert_eq!(borrower.name, "Une bibliothèque");
+}
+
+// ── ADR-078: the requester records through one read only ────────────────
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn only_the_read_the_app_asks_for_records_a_loan() {
+    let hub = MockServer::start().await;
+    let (db, svc) = registered(&hub, ME).await;
+    let (my_secret, _) = keypair();
+    let (_, lender_public) = keypair();
+    let sealed = seal_borrow_request(ME, LENDER, &lender_public, &my_secret, ISBN, TITLE).unwrap();
+    let mut accepted = row(1, ME, "", "", Some(sealed.for_requester));
+    accepted["status"] = serde_json::json!("accepted");
+    accepted["lender_display_name"] = serde_json::json!("Lender");
+    mount_list(&hub, "outgoing", vec![accepted]).await;
+    mount_profile(&hub, lender_profile(None, None)).await;
+    mount_create_echo(&hub).await;
+    let borrowed = || async {
+        copy::Entity::find()
+            .filter(copy::Column::Status.eq("borrowed"))
+            .all(&db)
+            .await
+            .unwrap()
+    };
+
+    // The core reads the list by itself before a new request.
+    svc.create_borrow_request(&db, LENDER, "9782070360031", "Other", Some(&my_secret))
+        .await
+        .expect("sent");
+    svc.outgoing_borrow_requests(&db, Some(&my_secret))
+        .await
+        .unwrap();
+    assert!(
+        borrowed().await.is_empty(),
+        "the core's own read recorded a loan"
+    );
+
+    let rows = svc
+        .outgoing_borrow_requests_recording_loans(&db, Some(&my_secret))
+        .await
+        .unwrap();
+    assert!(rows[0].loan_just_recorded && !rows[0].loan_not_recorded);
+    let copies = borrowed().await;
+    assert_eq!(copies.len(), 1);
+    assert_eq!(copies[0].borrow_source.as_deref(), Some("directory"));
+    assert_eq!(copies[0].lender_library_uuid.as_deref(), Some(LENDER));
+
+    let again = svc
+        .outgoing_borrow_requests_recording_loans(&db, Some(&my_secret))
+        .await
+        .unwrap();
+    assert!(!again[0].loan_just_recorded && !again[0].loan_not_recorded);
+    assert_eq!(borrowed().await.len(), 1);
 }
 
 #[test]

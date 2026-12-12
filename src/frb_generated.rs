@@ -4795,6 +4795,8 @@ fn wire__crate__api__frb__hub_directory_resolve_borrow_request_impl(
                 flutter_rust_bridge::for_generated::SseDeserializer::new(message);
             let api_request_id = <i64>::sse_decode(&mut deserializer);
             let api_resolution = <String>::sse_decode(&mut deserializer);
+            let api_unnamed_library_label = <Option<String>>::sse_decode(&mut deserializer);
+            let api_directory_suffix_label = <Option<String>>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| async move {
                 transform_result_sse::<_, String>(
@@ -4802,6 +4804,8 @@ fn wire__crate__api__frb__hub_directory_resolve_borrow_request_impl(
                         let output_ok = crate::api::frb::hub_directory_resolve_borrow_request(
                             api_request_id,
                             api_resolution,
+                            api_unnamed_library_label,
+                            api_directory_suffix_label,
                         )
                         .await?;
                         Ok(output_ok)
@@ -10165,6 +10169,9 @@ impl SseDecode for crate::api::frb::FrbHubBorrowRequest {
         let mut var_lenderDisplayName = <Option<String>>::sse_decode(deserializer);
         let mut var_sealed = <bool>::sse_decode(deserializer);
         let mut var_unreadable = <bool>::sse_decode(deserializer);
+        let mut var_loanNotRecorded = <bool>::sse_decode(deserializer);
+        let mut var_loanJustRecorded = <bool>::sse_decode(deserializer);
+        let mut var_localBookTitle = <Option<String>>::sse_decode(deserializer);
         return crate::api::frb::FrbHubBorrowRequest {
             id: var_id,
             requester_node_id: var_requesterNodeId,
@@ -10178,6 +10185,9 @@ impl SseDecode for crate::api::frb::FrbHubBorrowRequest {
             lender_display_name: var_lenderDisplayName,
             sealed: var_sealed,
             unreadable: var_unreadable,
+            loan_not_recorded: var_loanNotRecorded,
+            loan_just_recorded: var_loanJustRecorded,
+            local_book_title: var_localBookTitle,
         };
     }
 }
@@ -13626,6 +13636,9 @@ impl flutter_rust_bridge::IntoDart for crate::api::frb::FrbHubBorrowRequest {
             self.lender_display_name.into_into_dart().into_dart(),
             self.sealed.into_into_dart().into_dart(),
             self.unreadable.into_into_dart().into_dart(),
+            self.loan_not_recorded.into_into_dart().into_dart(),
+            self.loan_just_recorded.into_into_dart().into_dart(),
+            self.local_book_title.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -15354,6 +15367,9 @@ impl SseEncode for crate::api::frb::FrbHubBorrowRequest {
         <Option<String>>::sse_encode(self.lender_display_name, serializer);
         <bool>::sse_encode(self.sealed, serializer);
         <bool>::sse_encode(self.unreadable, serializer);
+        <bool>::sse_encode(self.loan_not_recorded, serializer);
+        <bool>::sse_encode(self.loan_just_recorded, serializer);
+        <Option<String>>::sse_encode(self.local_book_title, serializer);
     }
 }
 

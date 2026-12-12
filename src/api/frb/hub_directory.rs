@@ -261,6 +261,17 @@ pub struct FrbHubBorrowRequest {
     /// The sealed copy could not be opened: `isbn` and `book_title` are
     /// empty, the screens show "content unavailable" (ADR-076 D6).
     pub unreadable: bool,
+    /// The request is accepted and no loan is recorded on this device for
+    /// it: the screens say so and ask the user to note it by hand (ADR-078
+    /// D2). Computed by the core, for both lists and for the answer of an
+    /// acceptance.
+    pub loan_not_recorded: bool,
+    /// This read recorded the loan of the request as a borrowed copy
+    /// (ADR-078 D4): the library lists are worth refreshing.
+    pub loan_just_recorded: bool,
+    /// Incoming request: the title of this library's own book an
+    /// acceptance would lend, for the acceptance dialog (ADR-078 D3).
+    pub local_book_title: Option<String>,
 }
 
 impl From<HubBorrowRequest> for FrbHubBorrowRequest {
@@ -278,6 +289,9 @@ impl From<HubBorrowRequest> for FrbHubBorrowRequest {
             lender_display_name: r.lender_display_name,
             sealed: r.sealed,
             unreadable: r.unreadable,
+            loan_not_recorded: r.loan_not_recorded,
+            loan_just_recorded: r.loan_just_recorded,
+            local_book_title: r.local_book_title,
         }
     }
 }

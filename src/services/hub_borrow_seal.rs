@@ -8,10 +8,20 @@
 //! comparison used for duplicates (D4). Network calls live in
 //! `hub_directory_service`.
 //!
-//! Nothing here logs an ISBN, a title or an opened plaintext (rule A2).
+//! The requester's copy also carries a mark only the requester's device can
+//! make (ADR-078 D5): an accepted request records a loan on that device, so
+//! its copy must be one the device sealed itself, and sealed once.
+//!
+//! Nothing here logs an ISBN, a title, an opened plaintext, a nonce or a
+//! mark (rule A2).
 
+use hkdf::Hkdf;
+use hmac::{Hmac, Mac};
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
+use sha2::Sha256;
 use x25519_dalek::StaticSecret;
+use zeroize::Zeroizing;
 
 use crate::crypto::account_keys::{pad_bucket, unpad_bucket};
 use crate::crypto::errors::CryptoError;
@@ -37,6 +47,17 @@ pub const MAX_TITLE_CHARS: usize = 500;
 pub const MAX_PLAINTEXT_BYTES: usize = 4092;
 /// A reader does not even decode a sealed payload longer than this (D3).
 pub const MAX_SEALED_PAYLOAD_CHARS: usize = 8192;
+
+/// HKDF info of the key the requester marks its own copy with (ADR-078 D5).
+const REQUESTER_MARK_INFO: &[u8] = b"bg-borrow-v1|requester-mark";
+/// Random bytes in the nonce of a requester's copy.
+const MARK_NONCE_BYTES: usize = 16;
+/// A copy sealed longer ago than this records no loan: it bounds what a hub
+/// that keeps blobs can replay, and how long a recorded mark is kept.
+pub const MARK_MAX_AGE_DAYS: i64 = 30;
+/// A copy dated further ahead than this, by the reader's clock, records no
+/// loan.
+const MARK_MAX_AHEAD_DAYS: i64 = 1;
 
 /// Which party a sealed copy is for. Part of the sealing context, so a copy
 /// served as the other party's fails to open.
@@ -75,6 +96,13 @@ struct PlaintextOut<'a> {
     v: u64,
     isbn: &'a str,
     title: &'a str,
+    /// The three fields of ADR-078 D5, in the requester's copy only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    nonce: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sealed_at: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mark: Option<&'a str>,
 }
 
 #[derive(Deserialize)]
@@ -82,6 +110,56 @@ struct PlaintextIn {
     v: serde_json::Value,
     isbn: serde_json::Value,
     title: serde_json::Value,
+    #[serde(default)]
+    nonce: Option<serde_json::Value>,
+    #[serde(default)]
+    sealed_at: Option<serde_json::Value>,
+    #[serde(default)]
+    mark: Option<serde_json::Value>,
+}
+
+/// The mark of a requester's copy that may record a loan (ADR-078 D5): made
+/// by this device, for one request, sealed within the accepted window.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RecordableMark {
+    /// Lower-case hexadecimal. Names one request whatever id the hub gives it.
+    pub mark: String,
+    /// When the copy stops being recordable, hence how long the mark is kept.
+    pub expires_at: chrono::DateTime<chrono::Utc>,
+}
+
+impl std::fmt::Debug for RecordableMark {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Rule A2: a mark never reaches a log through a derived Debug.
+        f.write_str("RecordableMark([REDACTED])")
+    }
+}
+
+/// `HMAC-SHA256(mark_key, lp(context) || lp(isbn) || lp(title) || lp(nonce)
+/// || lp(sealed_at))`, ready to be finalized or verified (ADR-078 D5).
+/// `mark_key` is HKDF-SHA256 of the requester's X25519 secret (rule B3) and
+/// is zeroized on return (rule A1). Each field is preceded by its length in
+/// bytes, 4 bytes big-endian, so no two field lists share a byte string.
+/// `nonce` and `sealed_at` enter as the text the sealed JSON carries.
+fn requester_mark_mac(
+    requester_x25519_secret: &StaticSecret,
+    context: &str,
+    isbn: &str,
+    title: &str,
+    nonce: &str,
+    sealed_at: &str,
+) -> Option<Hmac<Sha256>> {
+    let ikm = Zeroizing::new(requester_x25519_secret.to_bytes());
+    let mut mark_key = Zeroizing::new([0u8; 32]);
+    Hkdf::<Sha256>::new(None, ikm.as_slice())
+        .expand(REQUESTER_MARK_INFO, mark_key.as_mut_slice())
+        .ok()?;
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(mark_key.as_slice()).ok()?;
+    for field in [context, isbn, title, nonce, sealed_at] {
+        mac.update(&u32::try_from(field.len()).ok()?.to_be_bytes());
+        mac.update(field.as_bytes());
+    }
+    Some(mac)
 }
 
 /// The two sealed copies of one request.
@@ -123,12 +201,28 @@ fn capped_title(title: &str) -> &str {
     }
 }
 
+/// Serialize and pad one copy's plaintext. Rule B9: the blob length shows a
+/// step, not a title length. Not compressed, on purpose.
+fn padded_plaintext(plaintext: &PlaintextOut<'_>) -> Result<Vec<u8>, BorrowSealError> {
+    let bytes = serde_json::to_vec(plaintext)
+        .map_err(|e| BorrowSealError::Crypto(CryptoError::Serialization(e.to_string())))?;
+    if bytes.len() > MAX_PLAINTEXT_BYTES {
+        return Err(BorrowSealError::TooLarge);
+    }
+    Ok(pad_bucket(&bytes))
+}
+
 /// Seal `isbn` and `title` twice, for the lender and for the requester.
+///
+/// The requester's copy is sealed for the public half of
+/// `requester_x25519_secret` and carries a nonce, the sealing time and the
+/// mark of ADR-078 D5, which needs the secret half. The lender's copy
+/// carries none of the three.
 pub fn seal_borrow_request(
     requester_node_id: &str,
     lender_node_id: &str,
     lender_x25519_public: &[u8; 32],
-    requester_x25519_public: &[u8; 32],
+    requester_x25519_secret: &StaticSecret,
     isbn: &str,
     title: &str,
 ) -> Result<SealedBorrowCopies, BorrowSealError> {
@@ -139,29 +233,52 @@ pub fn seal_borrow_request(
     if isbn.is_empty() || isbn.chars().count() > MAX_ISBN_CHARS {
         return Err(BorrowSealError::InvalidIsbn);
     }
-    let plaintext = serde_json::to_vec(&PlaintextOut {
-        v: BORROW_PAYLOAD_VERSION,
+    let title = capped_title(title.trim());
+    let requester_context =
+        borrow_context(BorrowRole::Requester, requester_node_id, lender_node_id);
+
+    let mut nonce_bytes = [0u8; MARK_NONCE_BYTES];
+    rand::rngs::OsRng.fill_bytes(&mut nonce_bytes);
+    let nonce = hex::encode(nonce_bytes);
+    let sealed_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    // Over the values exactly as they are sealed: the reader checks the mark
+    // before it strips control characters from the title.
+    let mark = requester_mark_mac(
+        requester_x25519_secret,
+        &requester_context,
         isbn,
-        title: capped_title(title.trim()),
-    })
-    .map_err(|e| BorrowSealError::Crypto(CryptoError::Serialization(e.to_string())))?;
-    if plaintext.len() > MAX_PLAINTEXT_BYTES {
-        return Err(BorrowSealError::TooLarge);
-    }
-    // Rule B9: the blob length shows a step, not a title length. Not
-    // compressed, on purpose.
-    let padded = pad_bucket(&plaintext);
+        title,
+        &nonce,
+        &sealed_at,
+    )
+    .map(|mac| hex::encode(mac.finalize().into_bytes()))
+    .ok_or(BorrowSealError::Crypto(CryptoError::KeyDerivationFailed))?;
 
     let for_lender = seal_with_context(
         lender_x25519_public,
-        &padded,
+        &padded_plaintext(&PlaintextOut {
+            v: BORROW_PAYLOAD_VERSION,
+            isbn,
+            title,
+            nonce: None,
+            sealed_at: None,
+            mark: None,
+        })?,
         borrow_context(BorrowRole::Lender, requester_node_id, lender_node_id).as_bytes(),
     )
     .map_err(BorrowSealError::Crypto)?;
+    let requester_x25519_public = x25519_dalek::PublicKey::from(requester_x25519_secret).to_bytes();
     let for_requester = seal_with_context(
-        requester_x25519_public,
-        &padded,
-        borrow_context(BorrowRole::Requester, requester_node_id, lender_node_id).as_bytes(),
+        &requester_x25519_public,
+        &padded_plaintext(&PlaintextOut {
+            v: BORROW_PAYLOAD_VERSION,
+            isbn,
+            title,
+            nonce: Some(&nonce),
+            sealed_at: Some(&sealed_at),
+            mark: Some(&mark),
+        })?,
+        requester_context.as_bytes(),
     )
     .map_err(BorrowSealError::Crypto)?;
 
@@ -178,6 +295,50 @@ pub struct OpenedBorrow {
     pub title: String,
 }
 
+/// Whether the requester's copy just opened may record a loan (ADR-078
+/// D5): it carries a nonce, a date and a mark, the mark is the one this
+/// device's secret gives over the sealed values, and the date is neither
+/// more than [`MARK_MAX_AGE_DAYS`] old nor more than a day ahead of `now`.
+/// The comparison is constant-time (`verify_slice`).
+fn recordable_mark(
+    my_x25519_secret: &StaticSecret,
+    context: &str,
+    sealed_isbn: &str,
+    sealed_title: &str,
+    parsed: &PlaintextIn,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<RecordableMark> {
+    let nonce = parsed.nonce.as_ref()?.as_str()?;
+    let sealed_at = parsed.sealed_at.as_ref()?.as_str()?;
+    let mark = parsed.mark.as_ref()?.as_str()?;
+    if nonce.len() != 2 * MARK_NONCE_BYTES || sealed_at.len() > 40 || mark.len() != 64 {
+        return None;
+    }
+    let mark_bytes = hex::decode(mark).ok()?;
+    requester_mark_mac(
+        my_x25519_secret,
+        context,
+        sealed_isbn,
+        sealed_title,
+        nonce,
+        sealed_at,
+    )?
+    .verify_slice(&mark_bytes)
+    .ok()?;
+
+    let sealed_at = chrono::DateTime::parse_from_rfc3339(sealed_at)
+        .ok()?
+        .with_timezone(&chrono::Utc);
+    let expires_at = sealed_at + chrono::Duration::days(MARK_MAX_AGE_DAYS);
+    if now > expires_at || sealed_at > now + chrono::Duration::days(MARK_MAX_AHEAD_DAYS) {
+        return None;
+    }
+    Some(RecordableMark {
+        mark: hex::encode(mark_bytes),
+        expires_at,
+    })
+}
+
 /// Open the copy sealed for `role` and check it (ADR-076 D3). `None` means
 /// the request is unreadable: wrong key, altered blob, other row, other
 /// version, or a field out of bounds. Unknown JSON fields are ignored.
@@ -188,6 +349,29 @@ pub fn open_borrow_copy(
     requester_node_id: &str,
     lender_node_id: &str,
 ) -> Option<OpenedBorrow> {
+    open_borrow_copy_at(
+        my_x25519_secret,
+        sealed_payload,
+        role,
+        requester_node_id,
+        lender_node_id,
+        chrono::Utc::now(),
+    )
+    .map(|(book, _)| book)
+}
+
+/// [`open_borrow_copy`], with the verdict of ADR-078 D5 on a requester's
+/// copy: `Some` mark when the copy may record a loan at `now`. A copy whose
+/// mark is missing, wrong or out of date still opens and shows its title.
+/// Always `None` for the lender's copy, which carries no mark.
+pub fn open_borrow_copy_at(
+    my_x25519_secret: &StaticSecret,
+    sealed_payload: &str,
+    role: BorrowRole,
+    requester_node_id: &str,
+    lender_node_id: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<(OpenedBorrow, Option<RecordableMark>)> {
     if sealed_payload.len() > MAX_SEALED_PAYLOAD_CHARS
         || !fits_context(requester_node_id)
         || !fits_context(lender_node_id)
@@ -208,11 +392,22 @@ pub fn open_borrow_copy(
         return None;
     }
 
-    Some(OpenedBorrow {
-        isbn: isbn.to_string(),
-        // Rendered as plain text, as before; control characters dropped.
-        title: title.chars().filter(|c| !c.is_control()).collect(),
-    })
+    // Checked over the sealed values, before the title is cleaned below.
+    let mark = match role {
+        BorrowRole::Requester => {
+            recordable_mark(my_x25519_secret, &context, isbn, title, &parsed, now)
+        }
+        BorrowRole::Lender => None,
+    };
+
+    Some((
+        OpenedBorrow {
+            isbn: isbn.to_string(),
+            // Rendered as plain text, as before; control characters dropped.
+            title: title.chars().filter(|c| !c.is_control()).collect(),
+        },
+        mark,
+    ))
 }
 
 /// The form two ISBNs are compared in for duplicates (ADR-076 D4): without
@@ -259,20 +454,22 @@ pub fn open_borrow_row(
     row.sealed = true;
     let opened = match (payload, identity) {
         (Some(payload), Some(secret)) if row.isbn.is_empty() && row.book_title.is_empty() => {
-            open_borrow_copy(
+            open_borrow_copy_at(
                 secret,
                 &payload,
                 role,
                 &row.requester_node_id,
                 &row.lender_node_id,
+                chrono::Utc::now(),
             )
         }
         _ => None,
     };
     match opened {
-        Some(book) => {
+        Some((book, mark)) => {
             row.isbn = book.isbn;
             row.book_title = book.title;
+            row.loan_mark = mark;
         }
         None => {
             row.unreadable = true;
@@ -406,12 +603,12 @@ mod tests {
     #[test]
     fn both_parties_open_their_own_copy() {
         let (lender_secret, lender_public) = keypair();
-        let (requester_secret, requester_public) = keypair();
+        let (requester_secret, _) = keypair();
         let copies = seal_borrow_request(
             REQ,
             LEND,
             &lender_public,
-            &requester_public,
+            &requester_secret,
             "9782070360024",
             "L'Étranger",
         )
@@ -446,9 +643,9 @@ mod tests {
     #[test]
     fn a_copy_never_opens_as_the_other_role_or_row() {
         let (lender_secret, lender_public) = keypair();
-        let (requester_secret, requester_public) = keypair();
+        let (requester_secret, _) = keypair();
         let copies =
-            seal_borrow_request(REQ, LEND, &lender_public, &requester_public, "123", "T").unwrap();
+            seal_borrow_request(REQ, LEND, &lender_public, &requester_secret, "123", "T").unwrap();
 
         // The requester's copy served to the lender, and the reverse.
         assert!(
@@ -497,10 +694,10 @@ mod tests {
     #[test]
     fn a_blob_for_another_key_is_unreadable() {
         let (_, lender_public) = keypair();
-        let (_, requester_public) = keypair();
+        let (requester_secret, _) = keypair();
         let (eve, _) = keypair();
         let copies =
-            seal_borrow_request(REQ, LEND, &lender_public, &requester_public, "123", "T").unwrap();
+            seal_borrow_request(REQ, LEND, &lender_public, &requester_secret, "123", "T").unwrap();
         assert!(
             open_borrow_copy(&eve, &copies.for_lender, BorrowRole::Lender, REQ, LEND).is_none()
         );
@@ -509,14 +706,14 @@ mod tests {
     #[test]
     fn padding_hides_the_title_length() {
         let (_, lender_public) = keypair();
-        let (_, requester_public) = keypair();
+        let (requester_secret, _) = keypair();
         let short =
-            seal_borrow_request(REQ, LEND, &lender_public, &requester_public, "123", "A").unwrap();
+            seal_borrow_request(REQ, LEND, &lender_public, &requester_secret, "123", "A").unwrap();
         let long = seal_borrow_request(
             REQ,
             LEND,
             &lender_public,
-            &requester_public,
+            &requester_secret,
             "9782070360024",
             &"B".repeat(400),
         )
@@ -528,14 +725,14 @@ mod tests {
     #[test]
     fn the_largest_request_stays_under_both_bounds() {
         let (lender_secret, lender_public) = keypair();
-        let (_, requester_public) = keypair();
+        let (requester_secret, _) = keypair();
         // 500 characters that JSON escapes to six bytes each.
         let title = "\u{1}".repeat(MAX_TITLE_CHARS + 50);
         let copies = seal_borrow_request(
             REQ,
             LEND,
             &lender_public,
-            &requester_public,
+            &requester_secret,
             &"9".repeat(20),
             &title,
         )
@@ -556,12 +753,12 @@ mod tests {
     #[test]
     fn the_sender_cuts_the_title_at_500_characters() {
         let (lender_secret, lender_public) = keypair();
-        let (_, requester_public) = keypair();
+        let (requester_secret, _) = keypair();
         let copies = seal_borrow_request(
             REQ,
             LEND,
             &lender_public,
-            &requester_public,
+            &requester_secret,
             "123",
             &"é".repeat(600),
         )
@@ -579,22 +776,22 @@ mod tests {
 
     #[test]
     fn the_sender_refuses_an_isbn_a_reader_would_refuse() {
-        let (_, k) = keypair();
+        let (secret, k) = keypair();
         assert!(matches!(
-            seal_borrow_request(REQ, LEND, &k, &k, "", "T"),
+            seal_borrow_request(REQ, LEND, &k, &secret, "", "T"),
             Err(BorrowSealError::InvalidIsbn)
         ));
         assert!(matches!(
-            seal_borrow_request(REQ, LEND, &k, &k, &"1".repeat(21), "T"),
+            seal_borrow_request(REQ, LEND, &k, &secret, &"1".repeat(21), "T"),
             Err(BorrowSealError::InvalidIsbn)
         ));
     }
 
     #[test]
     fn a_low_order_lender_key_is_refused() {
-        let (_, requester_public) = keypair();
+        let (requester_secret, _) = keypair();
         assert!(matches!(
-            seal_borrow_request(REQ, LEND, &[0u8; 32], &requester_public, "123", "T"),
+            seal_borrow_request(REQ, LEND, &[0u8; 32], &requester_secret, "123", "T"),
             Err(BorrowSealError::Crypto(CryptoError::NonContributoryKey))
         ));
     }
@@ -674,25 +871,240 @@ mod tests {
         let lender = StaticSecret::random_from_rng(rand::rngs::OsRng);
         let requester = StaticSecret::random_from_rng(rand::rngs::OsRng);
         let lender_pub = *x25519_dalek::PublicKey::from(&lender).as_bytes();
-        let requester_pub = *x25519_dalek::PublicKey::from(&requester).as_bytes();
-        let refused = seal_borrow_request(
-            "r|x",
-            "l",
-            &lender_pub,
-            &requester_pub,
-            "9782070360024",
-            "T",
-        );
+        let refused =
+            seal_borrow_request("r|x", "l", &lender_pub, &requester, "9782070360024", "T");
         assert!(matches!(refused, Err(BorrowSealError::InvalidNodeId)));
 
-        let copies =
-            seal_borrow_request("r", "l", &lender_pub, &requester_pub, "9782070360024", "T")
-                .expect("sealed");
+        let copies = seal_borrow_request("r", "l", &lender_pub, &requester, "9782070360024", "T")
+            .expect("sealed");
         assert!(
             open_borrow_copy(&lender, &copies.for_lender, BorrowRole::Lender, "r", "l").is_some()
         );
         assert!(
             open_borrow_copy(&lender, &copies.for_lender, BorrowRole::Lender, "r", "l|").is_none()
         );
+    }
+
+    // ── The requester's mark (ADR-078 D5) ────────────────────────────────
+
+    /// Open a requester's copy at `now` and say whether it may record a loan.
+    fn read_requester(
+        secret: &StaticSecret,
+        sealed: &str,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> (OpenedBorrow, Option<RecordableMark>) {
+        open_borrow_copy_at(secret, sealed, BorrowRole::Requester, REQ, LEND, now)
+            .expect("the copy opens")
+    }
+
+    /// A requester's copy as a forger or a faulty sender would write it:
+    /// any JSON, sealed for `public` under the requester's context.
+    fn requester_copy_with(public: &[u8; 32], plaintext: &serde_json::Value) -> String {
+        seal_raw(
+            public,
+            BorrowRole::Requester,
+            plaintext.to_string().as_bytes(),
+        )
+    }
+
+    /// The fields of a copy `secret` marks itself, for a chosen date.
+    fn marked_plaintext(secret: &StaticSecret, title: &str, sealed_at: &str) -> serde_json::Value {
+        let nonce = "ab".repeat(MARK_NONCE_BYTES);
+        let context = borrow_context(BorrowRole::Requester, REQ, LEND);
+        let mark = requester_mark_mac(secret, &context, "123", title, &nonce, sealed_at)
+            .map(|mac| hex::encode(mac.finalize().into_bytes()))
+            .unwrap();
+        serde_json::json!({
+            "v": 1, "isbn": "123", "title": title,
+            "nonce": nonce, "sealed_at": sealed_at, "mark": mark,
+        })
+    }
+
+    #[test]
+    fn the_requester_s_own_copy_is_recordable() {
+        let (_, lender_public) = keypair();
+        let (requester_secret, _) = keypair();
+        let copies =
+            seal_borrow_request(REQ, LEND, &lender_public, &requester_secret, "123", "T").unwrap();
+
+        let now = chrono::Utc::now();
+        let (book, mark) = read_requester(&requester_secret, &copies.for_requester, now);
+        assert_eq!(book.title, "T");
+        let mark = mark.expect("recordable");
+        assert_eq!(mark.mark.len(), 64);
+        assert!(mark.expires_at > now + chrono::Duration::days(MARK_MAX_AGE_DAYS - 1));
+
+        // Two requests for the same book to the same lender: two marks.
+        let again =
+            seal_borrow_request(REQ, LEND, &lender_public, &requester_secret, "123", "T").unwrap();
+        let (_, other) = read_requester(&requester_secret, &again.for_requester, now);
+        assert_ne!(other.unwrap().mark, mark.mark);
+    }
+
+    #[test]
+    fn the_lender_s_copy_holds_no_nonce_date_or_mark() {
+        let (lender_secret, lender_public) = keypair();
+        let (requester_secret, _) = keypair();
+        let copies =
+            seal_borrow_request(REQ, LEND, &lender_public, &requester_secret, "123", "T").unwrap();
+
+        let context = borrow_context(BorrowRole::Lender, REQ, LEND);
+        let padded =
+            open_with_context(&lender_secret, &copies.for_lender, context.as_bytes()).unwrap();
+        let plaintext: serde_json::Value =
+            serde_json::from_slice(&unpad_bucket(&padded).unwrap()).unwrap();
+        assert_eq!(
+            plaintext,
+            serde_json::json!({ "v": 1, "isbn": "123", "title": "T" })
+        );
+        let (_, mark) = open_borrow_copy_at(
+            &lender_secret,
+            &copies.for_lender,
+            BorrowRole::Lender,
+            REQ,
+            LEND,
+            chrono::Utc::now(),
+        )
+        .unwrap();
+        assert!(mark.is_none());
+    }
+
+    #[test]
+    fn a_copy_the_device_did_not_mark_opens_but_records_nothing() {
+        let (my_secret, my_public) = keypair();
+        let (forger_secret, _) = keypair();
+        let now = chrono::Utc::now();
+        let today = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+        // Sealed by someone else for the requester's key, marked with the
+        // only secret the forger holds: its own.
+        let forged =
+            requester_copy_with(&my_public, &marked_plaintext(&forger_secret, "T", &today));
+        let (book, mark) = read_requester(&my_secret, &forged, now);
+        assert_eq!(book.title, "T");
+        assert!(mark.is_none(), "a forged mark recorded a loan");
+
+        // A wrong mark: one byte of a good one changed.
+        let mut wrong = marked_plaintext(&my_secret, "T", &today);
+        let good = wrong["mark"].as_str().unwrap().to_string();
+        let flipped = if good.starts_with('0') { "1" } else { "0" };
+        wrong["mark"] = serde_json::json!(format!("{flipped}{}", &good[1..]));
+        assert!(
+            read_requester(&my_secret, &requester_copy_with(&my_public, &wrong), now)
+                .1
+                .is_none()
+        );
+
+        // A good mark moved onto another title.
+        let mut moved = marked_plaintext(&my_secret, "T", &today);
+        moved["title"] = serde_json::json!("Another book");
+        assert!(
+            read_requester(&my_secret, &requester_copy_with(&my_public, &moved), now)
+                .1
+                .is_none()
+        );
+
+        // No mark at all, the copy of a build before this one.
+        let unmarked = serde_json::json!({ "v": 1, "isbn": "123", "title": "T" });
+        let (book, mark) =
+            read_requester(&my_secret, &requester_copy_with(&my_public, &unmarked), now);
+        assert_eq!(book.title, "T");
+        assert!(mark.is_none());
+
+        // Fields of the wrong type or size do not verify either.
+        for (field, value) in [
+            ("nonce", serde_json::json!(7)),
+            ("nonce", serde_json::json!("ab")),
+            ("mark", serde_json::json!("zz".repeat(32))),
+            ("sealed_at", serde_json::json!(null)),
+        ] {
+            let mut odd = marked_plaintext(&my_secret, "T", &today);
+            odd[field] = value;
+            assert!(
+                read_requester(&my_secret, &requester_copy_with(&my_public, &odd), now)
+                    .1
+                    .is_none(),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_copy_out_of_date_records_nothing() {
+        let (my_secret, my_public) = keypair();
+        let now = chrono::Utc::now();
+        let dated = |days: i64, minutes: i64| {
+            let at = now + chrono::Duration::days(days) + chrono::Duration::minutes(minutes);
+            let plaintext = marked_plaintext(
+                &my_secret,
+                "T",
+                &at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            );
+            read_requester(
+                &my_secret,
+                &requester_copy_with(&my_public, &plaintext),
+                now,
+            )
+            .1
+        };
+
+        assert!(dated(0, 0).is_some());
+        assert!(
+            dated(-MARK_MAX_AGE_DAYS, 5).is_some(),
+            "just inside the age limit"
+        );
+        assert!(
+            dated(-MARK_MAX_AGE_DAYS, -5).is_none(),
+            "older than the age limit"
+        );
+        assert!(
+            dated(MARK_MAX_AHEAD_DAYS, -5).is_some(),
+            "a clock slightly ahead"
+        );
+        assert!(
+            dated(MARK_MAX_AHEAD_DAYS, 5).is_none(),
+            "dated too far ahead"
+        );
+
+        // A date that is not one.
+        let plaintext = marked_plaintext(&my_secret, "T", "yesterday");
+        assert!(
+            read_requester(
+                &my_secret,
+                &requester_copy_with(&my_public, &plaintext),
+                now
+            )
+            .1
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn a_title_holding_a_tab_or_a_newline_still_verifies() {
+        let (_, lender_public) = keypair();
+        let (requester_secret, _) = keypair();
+        let copies = seal_borrow_request(
+            REQ,
+            LEND,
+            &lender_public,
+            &requester_secret,
+            "123",
+            "Tab\there\nand a line",
+        )
+        .unwrap();
+        let (book, mark) =
+            read_requester(&requester_secret, &copies.for_requester, chrono::Utc::now());
+        // The mark covers the title as sealed; the reader cleans it after.
+        assert_eq!(book.title, "Tabhereand a line");
+        assert!(mark.is_some());
+    }
+
+    #[test]
+    fn a_mark_never_shows_in_debug_output() {
+        let mark = RecordableMark {
+            mark: "ab".repeat(32),
+            expires_at: chrono::Utc::now(),
+        };
+        assert!(!format!("{mark:?}").contains("abab"));
     }
 }

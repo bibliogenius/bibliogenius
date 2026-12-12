@@ -42,8 +42,9 @@ pub struct Model {
     /// ISO 8601 due date for a borrowed copy (string to match the rest of
     /// the date columns in this schema). NULL for non-borrowed copies.
     pub borrow_due_date: Option<String>,
-    /// Source of the borrow: `"peer"` (P2P loan) or `"contact"` (local
-    /// contact loan). Stored as TEXT; see `BorrowSource` for the typed
+    /// Source of the borrow: `"peer"` (P2P loan), `"contact"` (local
+    /// contact loan) or `"directory"` (a hub borrow request accepted by a
+    /// library that is not a paired peer, ADR-078). Stored as TEXT; see `BorrowSource` for the typed
     /// representation used across the code. NULL for non-borrowed copies.
     pub borrow_source: Option<String>,
     /// The lender's stable library identifier (`peers.library_uuid`), carried on

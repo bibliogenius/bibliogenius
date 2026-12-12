@@ -13,6 +13,11 @@ pub enum BorrowSource {
     Peer,
     /// Borrowed from a local contact (non-peer).
     Contact,
+    /// Borrowed from a library of the directory that is not a paired peer,
+    /// through a hub borrow request (ADR-078). Kept apart from `Peer`: the
+    /// rules of the peer flow identify a loan by its paired lender, which
+    /// such a copy does not have.
+    Directory,
 }
 
 impl BorrowSource {
@@ -20,6 +25,7 @@ impl BorrowSource {
         match self {
             BorrowSource::Peer => "peer",
             BorrowSource::Contact => "contact",
+            BorrowSource::Directory => "directory",
         }
     }
 }
@@ -31,6 +37,7 @@ impl std::str::FromStr for BorrowSource {
         match s {
             "peer" => Ok(BorrowSource::Peer),
             "contact" => Ok(BorrowSource::Contact),
+            "directory" => Ok(BorrowSource::Directory),
             _ => Err(()),
         }
     }

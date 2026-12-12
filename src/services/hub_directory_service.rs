@@ -47,6 +47,10 @@ pub enum HubDirectoryError {
     /// An unreadable request cannot be accepted (ADR-076 D6). Displays as
     /// its code.
     BorrowUnreadable,
+    /// The lender has no available copy of the requested book: the
+    /// acceptance is refused before any call to the hub (ADR-078 D3).
+    /// Displays as its code.
+    BorrowNoAvailableCopy,
 }
 
 impl From<crate::services::hub_gate::HubSilenced> for HubDirectoryError {
@@ -69,6 +73,7 @@ impl std::fmt::Display for HubDirectoryError {
             Self::BorrowDuplicate => f.write_str("borrow_duplicate"),
             Self::BorrowPendingLimit => f.write_str("borrow_pending_limit"),
             Self::BorrowUnreadable => f.write_str("borrow_unreadable"),
+            Self::BorrowNoAvailableCopy => f.write_str("borrow_no_available_copy"),
         }
     }
 }
@@ -411,6 +416,23 @@ pub struct HubBorrowRequest {
     /// core, never read from the hub's answer.
     #[serde(skip_deserializing)]
     pub unreadable: bool,
+    /// The mark of the requester's own copy, when that copy may record a
+    /// loan (ADR-078 D5). Set by the core on an outgoing row, never read
+    /// from the hub's answer and never passed on.
+    #[serde(skip)]
+    pub loan_mark: Option<crate::services::hub_borrow_seal::RecordableMark>,
+    /// The request is accepted and no loan is recorded on this device for
+    /// it (ADR-078 D2): the app says so. Set by the core.
+    #[serde(skip_deserializing)]
+    pub loan_not_recorded: bool,
+    /// This read created the borrowed copy of the request (ADR-078 D4): the
+    /// app refreshes what it shows of the library. Set by the core.
+    #[serde(skip_deserializing)]
+    pub loan_just_recorded: bool,
+    /// On an incoming request: the title of this library's own book that an
+    /// acceptance would lend (ADR-078 D3). Set by the core.
+    #[serde(skip_deserializing)]
+    pub local_book_title: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -2763,12 +2785,11 @@ impl HubDirectoryService {
                 let secret = identity.ok_or_else(|| {
                     HubDirectoryError::Config("identity not available".to_string())
                 })?;
-                let own_key = x25519_dalek::PublicKey::from(secret).to_bytes();
                 let copies = seal::seal_borrow_request(
                     &cfg.node_id,
                     lender_node_id,
                     &lender_key,
-                    &own_key,
+                    secret,
                     isbn,
                     book_title,
                 )
@@ -2869,8 +2890,16 @@ impl HubDirectoryService {
         db: &DatabaseConnection,
         identity: Option<&x25519_dalek::StaticSecret>,
     ) -> Result<Vec<HubBorrowRequest>, HubDirectoryError> {
+        use crate::services::hub_borrow_loans::local_book_title;
+
         let rows = self.incoming_borrow_requests_opened(db, identity).await?;
-        Ok(crate::services::hub_borrow_seal::collapse_incoming_duplicates(rows))
+        let mut shown = crate::services::hub_borrow_seal::collapse_incoming_duplicates(rows);
+        // ADR-078 D3: an acceptance of a sealed request lends a book of this
+        // library, so the lender is shown which one.
+        for row in shown.iter_mut().filter(|r| r.sealed && !r.unreadable) {
+            row.local_book_title = local_book_title(db, &row.isbn).await;
+        }
+        Ok(shown)
     }
 
     /// Fetches outgoing borrow requests sent by the local library as
@@ -2887,6 +2916,21 @@ impl HubDirectoryService {
             .into_iter()
             .map(|r| seal::open_borrow_row(r, seal::BorrowRole::Requester, identity))
             .collect())
+    }
+
+    /// The outgoing requests for the app, recording on the way the loan of
+    /// each accepted request that may be recorded (ADR-078 D4). The only
+    /// read that records: [`Self::outgoing_borrow_requests`], which
+    /// [`Self::create_borrow_request`] uses to look for a duplicate, creates
+    /// nothing.
+    pub async fn outgoing_borrow_requests_recording_loans(
+        &self,
+        db: &DatabaseConnection,
+        identity: Option<&x25519_dalek::StaticSecret>,
+    ) -> Result<Vec<HubBorrowRequest>, HubDirectoryError> {
+        let mut rows = self.outgoing_borrow_requests(db, identity).await?;
+        crate::services::hub_borrow_loans::record_accepted_loans(db, &mut rows).await;
+        Ok(rows)
     }
 
     /// PATCH one borrow request.
@@ -2923,17 +2967,32 @@ impl HubDirectoryService {
 
     /// Resolves a borrow request (accept or reject). Only the lender can resolve.
     ///
-    /// ADR-076 D4: the other pending requests of the same requester for the
-    /// same ISBN, shown as this one, get the same answer, one call each; one
-    /// that fails stays pending and shows up again at the next refresh.
-    /// D6: an unreadable request may be refused, not accepted.
+    /// ADR-076 D6: an unreadable request may be refused, not accepted.
+    ///
+    /// ADR-078 D3: accepting a sealed, readable request lends a copy. The
+    /// loan is created first, then the acceptance is sent; if the hub does
+    /// not take it, the loan is removed and the request stays pending. In
+    /// the reverse order a local failure would leave the hub and the
+    /// requester saying "lent" with nothing to retry, since the hub lists
+    /// pending requests only. Without an available copy nothing is sent.
+    /// A clear request changes its status only (D2), and the answer says so
+    /// (`loan_not_recorded`).
+    ///
+    /// Duplicates, the other pending requests of the same requester for the
+    /// same ISBN shown as this one (ADR-076 D4, ADR-078 D6): a refusal goes
+    /// to all of them; an acceptance goes to the request shown, the oldest,
+    /// and the others are refused, so one acceptance is one loan. One call
+    /// each; one that fails stays pending and shows up again as a request
+    /// of its own.
     pub async fn resolve_borrow_request(
         &self,
         db: &DatabaseConnection,
         request_id: i64,
         resolution: &str,
         identity: Option<&x25519_dalek::StaticSecret>,
+        labels: &crate::services::hub_borrow_loans::BorrowLoanLabels,
     ) -> Result<HubBorrowRequest, HubDirectoryError> {
+        use crate::services::hub_borrow_loans as loans;
         use crate::services::hub_borrow_seal as seal;
 
         // ADR-076 D6: an acceptance goes only to a request the core has
@@ -2941,6 +3000,7 @@ impl HubDirectoryService {
         // A refusal still goes to the request the lender chose.
         let accepting = resolution == "accept";
         let mut duplicates = Vec::new();
+        let mut to_lend = None;
         match self.incoming_borrow_requests_opened(db, identity).await {
             Ok(rows) => match rows.iter().find(|r| r.id == request_id) {
                 Some(target) => {
@@ -2948,6 +3008,9 @@ impl HubDirectoryService {
                         return Err(HubDirectoryError::BorrowUnreadable);
                     }
                     duplicates = seal::duplicates_of(&rows, target);
+                    if accepting && target.sealed {
+                        to_lend = Some(target.clone());
+                    }
                 }
                 None if accepting => return Err(HubDirectoryError::BorrowUnreadable),
                 None => {}
@@ -2956,22 +3019,65 @@ impl HubDirectoryService {
             Err(e) => tracing::warn!("Hub: borrow duplicates not looked up: {e}"),
         }
 
-        let resolved = self
+        let lent = match &to_lend {
+            Some(request) => Some(loans::record_lender_loan(db, request, labels).await?),
+            None => None,
+        };
+        let mut answer = match self
             .resolve_one_borrow_request(db, request_id, resolution)
-            .await?;
+            .await
+        {
+            Ok(resolved) => seal::open_borrow_row(resolved, seal::BorrowRole::Lender, identity),
+            Err(e) => {
+                let (Some(lent), Some(request)) = (&lent, &to_lend) else {
+                    return Err(e);
+                };
+                // A refusal of the hub is certain: the loan is undone. Any
+                // other error (a timeout, an answer that cannot be read) may
+                // hide an acceptance the hub did apply, which the requester
+                // will record: the loan is kept only when the hub no longer
+                // lists the request as pending. When that cannot be read
+                // either, the loan is undone, as for a call that never left.
+                let applied = !matches!(e, HubDirectoryError::Hub(..))
+                    && self.borrow_request_left_pending(db, request_id).await == Some(true);
+                if !applied {
+                    loans::undo_lender_loan(db, lent).await;
+                    return Err(e);
+                }
+                tracing::warn!("Hub: answer to the acceptance of {request_id} lost, loan kept");
+                let mut accepted = request.clone();
+                accepted.status = "accepted".to_string();
+                accepted
+            }
+        };
+        // One accepted row is one loan: the duplicates of an acceptance are
+        // refused.
         for duplicate in duplicates {
             if let Err(e) = self
-                .resolve_one_borrow_request(db, duplicate, resolution)
+                .resolve_one_borrow_request(db, duplicate, "reject")
                 .await
             {
                 tracing::warn!("Hub: duplicate borrow request {duplicate} left pending: {e}");
             }
         }
-        Ok(seal::open_borrow_row(
-            resolved,
-            seal::BorrowRole::Lender,
-            identity,
-        ))
+        answer.loan_not_recorded = accepting && lent.is_none();
+        Ok(answer)
+    }
+
+    /// Whether the hub stopped listing an incoming request as pending:
+    /// `Some(true)` once it is answered, `Some(false)` while it still waits,
+    /// `None` when the hub could not be read.
+    async fn borrow_request_left_pending(
+        &self,
+        db: &DatabaseConnection,
+        request_id: i64,
+    ) -> Option<bool> {
+        let pending = self.fetch_borrow_list(db, "incoming").await.ok()?;
+        Some(
+            !pending
+                .iter()
+                .any(|r| r.id == request_id && r.status == "pending"),
+        )
     }
 
     /// Cancels a borrow request. Only the requester can cancel.

@@ -2757,6 +2757,25 @@ pub async fn run_migrations(db: &DatabaseConnection) -> Result<(), DbErr> {
         ))
         .await;
 
+    // Migration 110: the hub borrow requests this device already recorded as
+    // a borrowed copy (ADR-078 D4). An accepted request stays listed by the
+    // hub for the rest of its 30 days, and returning the book deletes the
+    // copy: without a memory of its own the device would record the loan
+    // again at the next read. The key is the mark the device put in its own
+    // sealed copy (D5), which names one request whatever id the hub gives
+    // it; a row is pruned once its copy is too old to be recorded at all.
+    // Local to this device, never replicated, and deliberately apart from
+    // `hub_directory_config`, which several flows delete.
+    db.execute(Statement::from_string(
+        db.get_database_backend(),
+        "CREATE TABLE IF NOT EXISTS hub_borrow_recorded_marks (
+            mark       TEXT PRIMARY KEY NOT NULL,
+            expires_at TEXT NOT NULL
+        )"
+        .to_owned(),
+    ))
+    .await?;
+
     Ok(())
 }
 

@@ -756,6 +756,55 @@ impl Instance {
             .expect("loans query")
     }
 
+    /// The copies this library holds as borrowed.
+    pub async fn borrowed_copies(&self) -> Vec<copy::Model> {
+        copy::Entity::find()
+            .filter(copy::Column::Status.eq("borrowed"))
+            .all(&self.db)
+            .await
+            .expect("copies query")
+    }
+
+    /// Gives a borrowed copy back, the borrower's gesture in the app.
+    /// Returns the handler's outcome.
+    pub async fn return_borrowed(&self, copy_id: &str) -> serde_json::Value {
+        let app = Router::new()
+            .route("/peers/return_book", post(api::peer::return_borrowed_book))
+            .with_state(self.state.clone());
+        self.owner_call(
+            app,
+            "POST",
+            "/peers/return_book",
+            Some(serde_json::json!({ "copy_id": copy_id })),
+        )
+        .await
+    }
+
+    /// Marks a loan as returned, the lender's gesture in the app.
+    pub async fn mark_loan_returned(&self, loan_id: &str) {
+        let app = Router::new()
+            .route("/loans/:id/return", put(api::loan::return_loan))
+            .with_state(self.state.clone());
+        self.owner_call(app, "PUT", &format!("/loans/{loan_id}/return"), None)
+            .await;
+    }
+
+    /// This device's X25519 secret, as the FFI passes it to the hub
+    /// service.
+    pub fn x25519_secret(&self) -> x25519_dalek::StaticSecret {
+        use zeroize::Zeroize;
+        let (mut ed25519_bytes, mut x25519_bytes) = self
+            .state
+            .identity_service
+            .identity()
+            .expect("identity")
+            .export_secret_bytes();
+        let secret = x25519_dalek::StaticSecret::from(x25519_bytes);
+        ed25519_bytes.zeroize();
+        x25519_bytes.zeroize();
+        secret
+    }
+
     /// Sends an E2EE message to `peer`, direct first then by relay, waiting
     /// at most `relay_wait` for a relayed answer.
     pub async fn send_e2ee(

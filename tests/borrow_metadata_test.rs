@@ -369,6 +369,11 @@ async fn borrow_source_enum_roundtrip() {
     assert_eq!(BorrowSource::Contact.as_str(), "contact");
     assert_eq!("peer".parse::<BorrowSource>(), Ok(BorrowSource::Peer));
     assert_eq!("contact".parse::<BorrowSource>(), Ok(BorrowSource::Contact));
+    assert_eq!(BorrowSource::Directory.as_str(), "directory");
+    assert_eq!(
+        "directory".parse::<BorrowSource>(),
+        Ok(BorrowSource::Directory)
+    );
     assert!("external".parse::<BorrowSource>().is_err());
     assert!("".parse::<BorrowSource>().is_err());
 }

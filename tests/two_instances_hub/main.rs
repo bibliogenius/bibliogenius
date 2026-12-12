@@ -12,7 +12,9 @@
 //! is offline (the confirmation through the relay), and refused at once for
 //! a book already out; and a borrow request through the hub between a
 //! follower and a library it is not paired with, sealed for the two of
-//! them (ADR-076).
+//! them (ADR-076), whose acceptance records the loan on both devices, is
+//! refused without an available copy, and records nothing for a request
+//! sent in clear (ADR-078).
 //!
 //! Not part of `cargo test`: the target needs the `it-loopback` feature and
 //! a hub started with `make it-up` in bibliogenius-hub.
@@ -28,6 +30,7 @@ use std::time::Duration;
 
 use harness::{Hub, Instance, Logs, entry, logs};
 use rust_lib_app::services::catalog_notification::schedule_catalog_changed_notification;
+use rust_lib_app::services::hub_borrow_loans::BorrowLoanLabels;
 use rust_lib_app::services::hub_catalog_readers::pairing_ended;
 use rust_lib_app::services::hub_directory_service::{HubDirectoryService, PushCatalogOutcome};
 use rust_lib_app::services::hub_gate;
@@ -1008,9 +1011,17 @@ async fn a_hub_borrow_request_between_unpaired_libraries_is_sealed() {
         (isbn, title)
     );
 
+    // An acceptance lends a copy (ADR-078): the owner has the book.
+    owner.add_book(title, isbn, "available").await;
     owner
         .svc
-        .resolve_borrow_request(&owner.db, incoming[0].id, "accept", Some(&owner_secret))
+        .resolve_borrow_request(
+            &owner.db,
+            incoming[0].id,
+            "accept",
+            Some(&owner_secret),
+            &BorrowLoanLabels::default(),
+        )
         .await
         .expect("accepted");
 
@@ -1054,4 +1065,233 @@ async fn a_hub_borrow_request_between_unpaired_libraries_is_sealed() {
         after.parse::<i32>().unwrap(),
         before.parse::<i32>().unwrap() + 1
     );
+}
+
+const HUB_LOAN_ISBN: &str = "9782070360024";
+const HUB_LOAN_TITLE: &str = "L'Etranger";
+
+/// A reader that follows an owner it is not paired with, the owner
+/// accepting borrow requests: the setting of a hub borrow request.
+async fn follower_of_an_unpaired_lender() -> (Hub, Instance, Instance) {
+    let (hub, _logs, owner, reader) = two_libraries().await;
+    owner.register("Owner library", true, false).await;
+    reader.register("Reader library", false, false).await;
+    hub.psql(&format!(
+        "UPDATE library_profiles SET allow_borrowing = true WHERE node_id = '{}'",
+        owner.node_id()
+    ))
+    .await;
+    reader.follow(&owner).await;
+    (hub, owner, reader)
+}
+
+/// The reader asks the owner for the book through the hub. Returns the
+/// request as the owner lists it.
+async fn hub_request_waiting_on_the_owner(
+    owner: &Instance,
+    reader: &Instance,
+) -> rust_lib_app::services::hub_directory_service::HubBorrowRequest {
+    reader
+        .svc
+        .create_borrow_request(
+            &reader.db,
+            owner.node_id(),
+            HUB_LOAN_ISBN,
+            HUB_LOAN_TITLE,
+            Some(&reader.x25519_secret()),
+        )
+        .await
+        .expect("request sent");
+    let mut incoming = owner
+        .svc
+        .incoming_borrow_requests(&owner.db, Some(&owner.x25519_secret()))
+        .await
+        .expect("incoming");
+    assert_eq!(incoming.len(), 1, "{incoming:?}");
+    incoming.remove(0)
+}
+
+async fn accept_hub_request(
+    owner: &Instance,
+    request_id: i64,
+) -> Result<
+    rust_lib_app::services::hub_directory_service::HubBorrowRequest,
+    rust_lib_app::services::hub_directory_service::HubDirectoryError,
+> {
+    owner
+        .svc
+        .resolve_borrow_request(
+            &owner.db,
+            request_id,
+            "accept",
+            Some(&owner.x25519_secret()),
+            &BorrowLoanLabels::default(),
+        )
+        .await
+}
+
+/// The list the reader's app reads, which records an accepted loan.
+async fn reader_reads_its_requests(
+    reader: &Instance,
+) -> Vec<rust_lib_app::services::hub_directory_service::HubBorrowRequest> {
+    reader
+        .svc
+        .outgoing_borrow_requests_recording_loans(&reader.db, Some(&reader.x25519_secret()))
+        .await
+        .expect("outgoing")
+}
+
+/// ADR-078: the owner accepts a sealed hub request. Its copy is lent under
+/// one active loan; the reader holds the book as borrowed from the
+/// directory once it has read its requests, and only once. The reader's
+/// return is local: its copy goes, its book stays, nothing is recorded
+/// again, and the owner's loan stays active until the owner returns it.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn an_accepted_hub_borrow_request_records_the_loan_on_both_devices() {
+    let (hub, owner, reader) = follower_of_an_unpaired_lender().await;
+    let owner_book = owner
+        .add_book("The owner's own edition", "978-2-07-036002-4", "available")
+        .await;
+    let request = hub_request_waiting_on_the_owner(&owner, &reader).await;
+    assert!(request.sealed && !request.unreadable, "{request:?}");
+    assert_eq!(
+        request.local_book_title.as_deref(),
+        Some("The owner's own edition")
+    );
+
+    let answer = accept_hub_request(&owner, request.id)
+        .await
+        .expect("accepted");
+    assert!(!answer.loan_not_recorded);
+
+    // The owner: one active loan, the copy out, to a contact named after
+    // the reader.
+    let lender_copies = owner.copies_of(&owner_book).await;
+    assert_eq!(lender_copies[0].status, "loaned");
+    let loans = owner.loans_of(&lender_copies[0].id).await;
+    assert_eq!(loans.len(), 1, "{loans:?}");
+    assert_eq!(loans[0].status, "active");
+    // The hub learnt the answer and nothing of the book.
+    let row = hub
+        .psql(&format!(
+            "SELECT status, isbn, book_title FROM borrow_requests WHERE id = {}",
+            request.id
+        ))
+        .await;
+    assert_eq!(row, "accepted||");
+
+    // The reader: nothing before it reads its requests, one copy after,
+    // none added by a second read.
+    assert!(reader.borrowed_copies().await.is_empty());
+    let read = reader_reads_its_requests(&reader).await;
+    assert!(
+        read[0].loan_just_recorded && !read[0].loan_not_recorded,
+        "{read:?}"
+    );
+    let borrowed = reader.borrowed_copies().await;
+    assert_eq!(borrowed.len(), 1, "{borrowed:?}");
+    assert_eq!(borrowed[0].borrow_source.as_deref(), Some("directory"));
+    assert_eq!(borrowed[0].lender_peer_id, None);
+    assert_eq!(
+        borrowed[0].lender_library_uuid.as_deref(),
+        Some(owner.node_id())
+    );
+    assert_eq!(
+        borrowed[0].lender_display_name.as_deref(),
+        Some("Owner library")
+    );
+    let books = reader.books_with_isbn(HUB_LOAN_ISBN).await;
+    assert_eq!(books.len(), 1, "{books:?}");
+    assert!(!books[0].owned);
+    let again = reader_reads_its_requests(&reader).await;
+    assert!(!again[0].loan_just_recorded);
+    assert_eq!(reader.borrowed_copies().await.len(), 1);
+
+    // The reader gives the book back: local, and final.
+    let outcome = reader.return_borrowed(&borrowed[0].id).await;
+    assert_eq!(outcome["lender_notified"], false, "{outcome}");
+    assert_eq!(outcome["reason"], "directory_loan", "{outcome}");
+    assert!(reader.borrowed_copies().await.is_empty());
+    assert_eq!(reader.books_with_isbn(HUB_LOAN_ISBN).await.len(), 1);
+    reader_reads_its_requests(&reader).await;
+    assert!(
+        reader.borrowed_copies().await.is_empty(),
+        "a returned loan came back at the next read"
+    );
+
+    // The owner's loan is its own to close.
+    let loans = owner.loans_of(&lender_copies[0].id).await;
+    assert_eq!(loans[0].status, "active");
+    owner.mark_loan_returned(&loans[0].id).await;
+    assert_eq!(owner.copies_of(&owner_book).await[0].status, "available");
+    assert_eq!(
+        owner.loans_of(&lender_copies[0].id).await[0].status,
+        "returned"
+    );
+}
+
+/// ADR-078 D3: without an available copy the acceptance is refused before
+/// any call to the hub, and the request stays pending.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_hub_borrow_request_is_not_accepted_without_an_available_copy() {
+    let (hub, owner, reader) = follower_of_an_unpaired_lender().await;
+    let owner_book = owner
+        .add_book(HUB_LOAN_TITLE, HUB_LOAN_ISBN, "loaned")
+        .await;
+    let request = hub_request_waiting_on_the_owner(&owner, &reader).await;
+
+    let refused = accept_hub_request(&owner, request.id).await;
+    assert_eq!(
+        refused.expect_err("refused").to_string(),
+        "borrow_no_available_copy"
+    );
+
+    let status = hub
+        .psql(&format!(
+            "SELECT status FROM borrow_requests WHERE id = {}",
+            request.id
+        ))
+        .await;
+    assert_eq!(status, "pending");
+    let copies = owner.copies_of(&owner_book).await;
+    assert!(owner.loans_of(&copies[0].id).await.is_empty(), "no loan");
+    reader_reads_its_requests(&reader).await;
+    assert!(reader.borrowed_copies().await.is_empty());
+}
+
+/// ADR-078 D2: a request the lender could not be sealed for travels in
+/// clear, and its acceptance changes the status only, on both sides, each
+/// being told that no loan is recorded.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn an_accepted_clear_hub_borrow_request_records_no_loan() {
+    let (hub, owner, reader) = follower_of_an_unpaired_lender().await;
+    // The owner's capability switched off on the hub: the reader sends in
+    // clear, as it would toward an older build.
+    hub.psql(&format!(
+        "UPDATE library_profiles SET sealed_borrow = false WHERE node_id = '{}'",
+        owner.node_id()
+    ))
+    .await;
+    let owner_book = owner
+        .add_book(HUB_LOAN_TITLE, HUB_LOAN_ISBN, "available")
+        .await;
+    let request = hub_request_waiting_on_the_owner(&owner, &reader).await;
+    assert!(!request.sealed, "{request:?}");
+
+    let answer = accept_hub_request(&owner, request.id)
+        .await
+        .expect("accepted");
+    assert!(answer.loan_not_recorded);
+
+    let copies = owner.copies_of(&owner_book).await;
+    assert_eq!(copies[0].status, "available");
+    assert!(owner.loans_of(&copies[0].id).await.is_empty(), "no loan");
+    let read = reader_reads_its_requests(&reader).await;
+    assert_eq!(read[0].status, "accepted");
+    assert!(read[0].loan_not_recorded && !read[0].loan_just_recorded);
+    assert!(reader.borrowed_copies().await.is_empty());
+    assert!(reader.books_with_isbn(HUB_LOAN_ISBN).await.is_empty());
 }

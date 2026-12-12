@@ -230,6 +230,18 @@ async fn poll_inner(state: &AppState, source: NudgeSource) -> Result<(), String>
             "Relay poller: No messages in mailbox {}",
             config.mailbox_uuid
         );
+        // The hub also nudges on directory events (a follow request, its
+        // approval, a borrow request, its answer), which deposit nothing in
+        // the mailbox (ADR-017). A poll the sidecar triggered that finds it
+        // empty is therefore news of that kind: the app's lists are told to
+        // refresh (ADR-078 D4). The periodic poll finds an empty mailbox
+        // every cycle and tells nobody.
+        if source == NudgeSource::WebSocket {
+            nudge_events::bus().emit(NudgeEvent {
+                mailbox_id: config.mailbox_uuid.clone(),
+                source,
+            });
+        }
         return Ok(());
     }
 

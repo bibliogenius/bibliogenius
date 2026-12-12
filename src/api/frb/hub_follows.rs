@@ -275,25 +275,49 @@ pub async fn hub_directory_incoming_borrow_requests() -> Result<Vec<FrbHubBorrow
 }
 
 /// Fetches outgoing borrow requests sent by the local library as requester.
+/// On the way, an accepted request that was sealed by this device is
+/// recorded, once, as a borrowed copy (ADR-078 D4): `loan_just_recorded`
+/// tells the read that did it, `loan_not_recorded` an acceptance that
+/// records nothing here.
 pub async fn hub_directory_outgoing_borrow_requests() -> Result<Vec<FrbHubBorrowRequest>, String> {
     let db = hub_db()?;
     hub_directory_svc()
-        .outgoing_borrow_requests(db, identity_x25519_secret())
+        .outgoing_borrow_requests_recording_loans(db, identity_x25519_secret())
         .await
         .map(|v| v.into_iter().map(FrbHubBorrowRequest::from).collect())
         .map_err(|e| e.to_string())
 }
 
 /// Resolves a borrow request. resolution: "accept" | "reject"
-/// The duplicates shown as this request get the same answer (ADR-076 D4).
-/// Fails with "borrow_unreadable" when accepting an unreadable request.
+/// Accepting a sealed request lends an available copy of the book to a
+/// `Library` contact named after the requester (ADR-078 D3); the answer
+/// carries `loan_not_recorded` when the request was not sealed and only its
+/// status changed. A refusal goes to the duplicates shown as this request;
+/// an acceptance refuses them (ADR-078 D6).
+/// `unnamed_library_label` names the contact of a requester without a
+/// usable name, `directory_suffix_label` is appended to a name a paired
+/// peer already bears: both are shown to the user, so the app passes them
+/// translated.
+/// Fails with "borrow_unreadable" when accepting an unreadable request,
+/// "borrow_no_available_copy" when no copy of the book is available.
 pub async fn hub_directory_resolve_borrow_request(
     request_id: i64,
     resolution: String,
+    unnamed_library_label: Option<String>,
+    directory_suffix_label: Option<String>,
 ) -> Result<FrbHubBorrowRequest, String> {
+    use crate::services::hub_borrow_loans::BorrowLoanLabels;
+
     let db = hub_db()?;
+    let labels = BorrowLoanLabels::from_app(unnamed_library_label, directory_suffix_label);
     hub_directory_svc()
-        .resolve_borrow_request(db, request_id, &resolution, identity_x25519_secret())
+        .resolve_borrow_request(
+            db,
+            request_id,
+            &resolution,
+            identity_x25519_secret(),
+            &labels,
+        )
         .await
         .map(FrbHubBorrowRequest::from)
         .map_err(|e| e.to_string())
