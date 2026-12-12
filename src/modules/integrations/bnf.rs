@@ -1088,6 +1088,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore] // Flaky in CI due to external network request
     async fn test_search_bnf() {
         let results = search_bnf("Victor Hugo").await;
         if let Err(e) = &results {
@@ -1097,6 +1098,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore] // Flaky in CI due to external network request
     async fn test_lookup_bnf_sru() {
         // ISBN not found in SPARQL but available in SRU
         let result = lookup_bnf_sru("9782226468345").await;
@@ -1109,6 +1111,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore] // Flaky in CI due to external network request
     async fn test_search_bnf_sru() {
         // Search by title
         let result = search_bnf_sru("", Some("Geronimo Stilton"), None).await;
