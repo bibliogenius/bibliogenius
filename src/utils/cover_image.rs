@@ -1,15 +1,15 @@
 use image::{
     DynamicImage, ImageDecoder, ImageReader, Rgb, RgbImage, codecs::jpeg::JpegEncoder,
-    metadata::Orientation,
+    imageops::FilterType, metadata::Orientation,
 };
 use std::io::Cursor;
 
 /// Target width for served/stored book covers (px). The output is always
-/// exactly this wide, padded if the source aspect ratio is not 2:3.
+/// exactly this wide, cropped or padded if the source aspect ratio is not 2:3.
 pub const COVER_MAX_WIDTH: u32 = 300;
 
 /// Target height for served/stored book covers (px). The output is always
-/// exactly this tall, padded if the source aspect ratio is not 2:3.
+/// exactly this tall, cropped or padded if the source aspect ratio is not 2:3.
 pub const COVER_MAX_HEIGHT: u32 = 450;
 
 /// Default JPEG quality for cover thumbnails (0-100).
@@ -22,6 +22,16 @@ pub const COVER_SIZE_CAP_BYTES: usize = 50 * 1024;
 /// Hard cap on the raw input we accept. Prevents pathological files
 /// from pinning memory during decode.
 pub const COVER_MAX_INPUT_BYTES: usize = 10 * 1024 * 1024;
+
+/// Largest relative gap between a source's aspect ratio and 2:3 for which the
+/// cover is cropped to fill the frame instead of padded.
+///
+/// A real cover is rarely exact 2:3 (a mass-market paperback is about 0.61),
+/// and the owner's device crops its local image to fill the frame, centred.
+/// Padding such a cover would show readers thin bands the owner never sees.
+/// Within 10 % (ratios 0.60 to 0.73) the centred crop cuts at most 10 % of
+/// one axis; further away it could cut a title, so the cover stays whole.
+const CROP_MAX_RATIO_GAP: f64 = 0.10;
 
 /// Quality steps tried in order when the output exceeds the soft size cap.
 const QUALITY_STEPS: [u8; 3] = [COVER_JPEG_QUALITY, 75, 65];
@@ -43,9 +53,12 @@ pub const COVER_SYNC_CAP_BYTES: usize = 31 * 1024;
 /// ladder so a 300x450 cover can be squeezed under `COVER_SYNC_CAP_BYTES`.
 const SYNC_QUALITY_STEPS: [u8; 5] = [80, 70, 60, 50, 40];
 
-/// Decode an arbitrary image, resize it to fit within 300x450 while keeping
-/// aspect ratio, pad to exactly 300x450 with a solid white or black canvas
-/// (chosen by mean luminance of the resized image), then re-encode as JPEG.
+/// Decode an arbitrary image and bring it to exactly 300x450, then re-encode
+/// as JPEG. A source close to 2:3 (see `CROP_MAX_RATIO_GAP`) is scaled to
+/// cover the frame and cropped around its centre, as the owner's device shows
+/// it. Any other source is resized to fit while keeping its aspect ratio and
+/// padded with a solid white or black canvas (chosen by mean luminance of the
+/// resized image).
 ///
 /// The fixed output aspect ratio is what lets every peer render the same
 /// cover identically: a non-2:3 source would otherwise be cropped differently
@@ -58,12 +71,12 @@ const SYNC_QUALITY_STEPS: [u8; 5] = [80, 70, 60, 50, 40];
 /// This is CPU-bound; callers running inside an async context should invoke
 /// it from `tokio::task::spawn_blocking`.
 pub fn resize_to_jpeg_thumbnail(input: &[u8]) -> Result<Vec<u8>, String> {
-    let padded = decode_orient_pad(input)?;
-    let (w, h) = padded.dimensions();
+    let cover = decode_orient_fit(input)?;
+    let (w, h) = cover.dimensions();
 
     let mut best: Option<Vec<u8>> = None;
     for quality in QUALITY_STEPS {
-        let buf = encode_jpeg(&padded, w, h, quality)?;
+        let buf = encode_jpeg(&cover, w, h, quality)?;
 
         let fits_cap = buf.len() <= COVER_SIZE_CAP_BYTES;
         let is_smaller = best.as_ref().is_none_or(|b| buf.len() < b.len());
@@ -87,15 +100,15 @@ pub fn resize_to_jpeg_thumbnail(input: &[u8]) -> Result<Vec<u8>, String> {
 /// this cover — the peer keeps a placeholder rather than receiving an oversized
 /// lane the hub would reject), or `Err` when the input cannot be decoded.
 ///
-/// Shares the decode/orient/pad pipeline with `resize_to_jpeg_thumbnail`, so a
+/// Shares the decode/orient/fit pipeline with `resize_to_jpeg_thumbnail`, so a
 /// synced cover is the same deterministic 300x450 thumbnail every peer renders.
 /// CPU-bound; callers in an async context should run it on a blocking thread.
 pub fn resize_to_jpeg_thumbnail_for_sync(input: &[u8]) -> Result<Option<Vec<u8>>, String> {
-    let padded = decode_orient_pad(input)?;
-    let (w, h) = padded.dimensions();
+    let cover = decode_orient_fit(input)?;
+    let (w, h) = cover.dimensions();
 
     for quality in SYNC_QUALITY_STEPS {
-        let buf = encode_jpeg(&padded, w, h, quality)?;
+        let buf = encode_jpeg(&cover, w, h, quality)?;
         if buf.len() <= COVER_SYNC_CAP_BYTES {
             return Ok(Some(buf));
         }
@@ -103,10 +116,10 @@ pub fn resize_to_jpeg_thumbnail_for_sync(input: &[u8]) -> Result<Option<Vec<u8>>
     Ok(None)
 }
 
-/// Decode an arbitrary image, bake in its EXIF orientation, resize to fit within
-/// 300x450, and pad to exactly 300x450. The single chokepoint both encoders
+/// Decode an arbitrary image, bake in its EXIF orientation, and bring it to
+/// exactly 300x450 (see `fit_to_target`). The single chokepoint both encoders
 /// share so serve-side and sync-side covers come from identical pixels.
-fn decode_orient_pad(input: &[u8]) -> Result<RgbImage, String> {
+fn decode_orient_fit(input: &[u8]) -> Result<RgbImage, String> {
     if input.len() > COVER_MAX_INPUT_BYTES {
         return Err(format!(
             "input too large: {} bytes (max {})",
@@ -129,17 +142,38 @@ fn decode_orient_pad(input: &[u8]) -> Result<RgbImage, String> {
     let mut img = DynamicImage::from_decoder(decoder).map_err(|e| format!("decode: {e}"))?;
     img.apply_orientation(orientation);
 
-    let thumb = img.thumbnail(COVER_MAX_WIDTH, COVER_MAX_HEIGHT);
-    let resized = thumb.to_rgb8();
-    Ok(pad_to_target(&resized, COVER_MAX_WIDTH, COVER_MAX_HEIGHT))
+    Ok(fit_to_target(&img))
 }
 
-/// Encode a padded RGB cover as JPEG at `quality`.
-fn encode_jpeg(padded: &RgbImage, w: u32, h: u32, quality: u8) -> Result<Vec<u8>, String> {
+/// Brings an oriented image to exactly 300x450: a centred crop that fills the
+/// frame when its aspect ratio is close to 2:3, otherwise the whole image on
+/// a padded canvas.
+fn fit_to_target(img: &DynamicImage) -> RgbImage {
+    if is_close_to_target_ratio(img.width(), img.height()) {
+        return img
+            .resize_to_fill(COVER_MAX_WIDTH, COVER_MAX_HEIGHT, FilterType::Triangle)
+            .to_rgb8();
+    }
+    let resized = img.thumbnail(COVER_MAX_WIDTH, COVER_MAX_HEIGHT).to_rgb8();
+    pad_to_target(&resized, COVER_MAX_WIDTH, COVER_MAX_HEIGHT)
+}
+
+/// Whether a `w` x `h` image is within `CROP_MAX_RATIO_GAP` of the 2:3 target.
+fn is_close_to_target_ratio(w: u32, h: u32) -> bool {
+    if w == 0 || h == 0 {
+        return false;
+    }
+    let target = f64::from(COVER_MAX_WIDTH) / f64::from(COVER_MAX_HEIGHT);
+    let ratio = f64::from(w) / f64::from(h);
+    (ratio - target).abs() / target <= CROP_MAX_RATIO_GAP
+}
+
+/// Encode a 300x450 RGB cover as JPEG at `quality`.
+fn encode_jpeg(cover: &RgbImage, w: u32, h: u32, quality: u8) -> Result<Vec<u8>, String> {
     let mut buf: Vec<u8> = Vec::new();
     let mut encoder = JpegEncoder::new_with_quality(&mut buf, quality);
     encoder
-        .encode(padded.as_raw(), w, h, image::ExtendedColorType::Rgb8)
+        .encode(cover.as_raw(), w, h, image::ExtendedColorType::Rgb8)
         .map_err(|e| format!("encode q={quality}: {e}"))?;
     Ok(buf)
 }
@@ -291,6 +325,100 @@ mod tests {
 
         assert_eq!(decoded.width(), COVER_MAX_WIDTH);
         assert_eq!(decoded.height(), COVER_MAX_HEIGHT);
+    }
+
+    /// A pad pixel is pure white or pure black, give or take JPEG noise.
+    fn looks_like_pad(p: &image::Rgb<u8>) -> bool {
+        p.0.iter().all(|&c| c <= 16) || p.0.iter().all(|&c| c >= 239)
+    }
+
+    /// Pixels on the outer edge of `img`: where a pad band would show.
+    fn edge_pixels(img: &RgbImage) -> Vec<image::Rgb<u8>> {
+        let (w, h) = img.dimensions();
+        let rows = (0..w).flat_map(|x| [*img.get_pixel(x, 0), *img.get_pixel(x, h - 1)]);
+        let cols = (0..h).flat_map(|y| [*img.get_pixel(0, y), *img.get_pixel(w - 1, y)]);
+        rows.chain(cols).collect()
+    }
+
+    fn assert_fills_frame(out: &[u8], label: &str) {
+        let decoded = image::load_from_memory(out).unwrap().to_rgb8();
+        assert_eq!(decoded.width(), COVER_MAX_WIDTH, "{label}");
+        assert_eq!(decoded.height(), COVER_MAX_HEIGHT, "{label}");
+        let pad = edge_pixels(&decoded).into_iter().find(looks_like_pad);
+        assert!(pad.is_none(), "{label}: pad pixel on the edge: {pad:?}");
+    }
+
+    #[test]
+    fn crops_covers_close_to_2_3_to_fill_the_frame() {
+        // A real cover is rarely exact 2:3: a mass-market paperback is about
+        // 0.61. Within the tolerance the cover fills the frame, the way the
+        // owner's device shows it, with no pad band on any edge. Small sources
+        // are scaled up to fill too.
+        for (w, h) in [(610, 1000), (650, 1000), (700, 1000), (122, 200)] {
+            let png = encode_png(&cover_like_image(w, h));
+            let label = format!("{w}x{h}");
+
+            assert_fills_frame(&resize_to_jpeg_thumbnail(&png).unwrap(), &label);
+            let synced = resize_to_jpeg_thumbnail_for_sync(&png)
+                .unwrap()
+                .expect("fits the sync cap");
+            assert_fills_frame(&synced, &label);
+        }
+    }
+
+    #[test]
+    fn the_crop_threshold_sits_at_ratios_0_60_and_0_73() {
+        // 600x1000 and 733x1000 are the last ratios cropped on each side of
+        // 2:3; one pixel further out, the cover is padded.
+        assert!(is_close_to_target_ratio(600, 1000));
+        assert!(is_close_to_target_ratio(733, 1000));
+        assert!(!is_close_to_target_ratio(599, 1000));
+        assert!(!is_close_to_target_ratio(734, 1000));
+        assert!(!is_close_to_target_ratio(0, 1000));
+        assert!(!is_close_to_target_ratio(1000, 0));
+    }
+
+    #[test]
+    fn pads_covers_far_from_2_3_as_before() {
+        // Square, panoramic, and a portrait just outside the tolerance stay
+        // whole: the corner of the frame is a pad band.
+        for (w, h) in [(300, 300), (900, 300), (550, 1000)] {
+            let png = encode_png(&cover_like_image(w, h));
+
+            let out = resize_to_jpeg_thumbnail(&png).unwrap();
+            let decoded = image::load_from_memory(&out).unwrap().to_rgb8();
+
+            assert_eq!(decoded.width(), COVER_MAX_WIDTH);
+            assert_eq!(decoded.height(), COVER_MAX_HEIGHT);
+            let corner = decoded.get_pixel(0, 0);
+            assert!(looks_like_pad(corner), "{w}x{h}: corner {corner:?}");
+        }
+    }
+
+    #[test]
+    fn a_cropped_photo_cover_stays_under_both_caps() {
+        // A cropped cover keeps detail all the way to its edges, where a padded
+        // one had flat bands: it must still fit both size caps.
+        let mut img = cover_like_image(1220, 2000).to_rgb8();
+        for (x, y, p) in img.enumerate_pixels_mut() {
+            // Mild grain, as on a photographed cover.
+            let n = (x.wrapping_mul(2654435761) ^ y.wrapping_mul(40503)) % 13;
+            for c in p.0.iter_mut() {
+                *c = c.saturating_add(n as u8);
+            }
+        }
+        let jpeg_in = encode_jpeg_quality(&DynamicImage::ImageRgb8(img), 92);
+
+        let served = resize_to_jpeg_thumbnail(&jpeg_in).unwrap();
+        assert!(
+            served.len() <= COVER_SIZE_CAP_BYTES,
+            "served {} bytes",
+            served.len()
+        );
+        let synced = resize_to_jpeg_thumbnail_for_sync(&jpeg_in)
+            .unwrap()
+            .expect("fits the sync cap");
+        assert!(synced.len() <= COVER_SYNC_CAP_BYTES);
     }
 
     #[test]
