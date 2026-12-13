@@ -1,6 +1,6 @@
 use image::{
-    DynamicImage, ImageDecoder, ImageReader, Rgb, RgbImage, codecs::jpeg::JpegEncoder,
-    imageops::FilterType, metadata::Orientation,
+    DynamicImage, ImageDecoder, ImageReader, Rgb, RgbImage, codecs::jpeg::JpegEncoder, imageops,
+    metadata::Orientation,
 };
 use std::io::Cursor;
 
@@ -142,17 +142,31 @@ fn decode_orient_fit(input: &[u8]) -> Result<RgbImage, String> {
     let mut img = DynamicImage::from_decoder(decoder).map_err(|e| format!("decode: {e}"))?;
     img.apply_orientation(orientation);
 
-    Ok(fit_to_target(&img))
+    Ok(fit_to_target(img))
 }
 
 /// Brings an oriented image to exactly 300x450: a centred crop that fills the
 /// frame when its aspect ratio is close to 2:3, otherwise the whole image on
 /// a padded canvas.
-fn fit_to_target(img: &DynamicImage) -> RgbImage {
-    if is_close_to_target_ratio(img.width(), img.height()) {
-        return img
-            .resize_to_fill(COVER_MAX_WIDTH, COVER_MAX_HEIGHT, FilterType::Triangle)
-            .to_rgb8();
+fn fit_to_target(img: DynamicImage) -> RgbImage {
+    let (w, h) = (img.width(), img.height());
+    if is_close_to_target_ratio(w, h) {
+        // The crop is a view and the downscale reads it once, so a large scan
+        // is never copied or resampled at full size. Any other pixel format
+        // is read through the same view rather than converted up front, which
+        // would copy the whole source.
+        let (x, y, crop_w, crop_h) = centred_target_window(w, h);
+        return match img {
+            DynamicImage::ImageRgb8(rgb) => {
+                let window = imageops::crop_imm(&rgb, x, y, crop_w, crop_h);
+                imageops::thumbnail(&*window, COVER_MAX_WIDTH, COVER_MAX_HEIGHT)
+            }
+            other => {
+                let window = imageops::crop_imm(&other, x, y, crop_w, crop_h);
+                let thumb = imageops::thumbnail(&*window, COVER_MAX_WIDTH, COVER_MAX_HEIGHT);
+                DynamicImage::ImageRgba8(thumb).into_rgb8()
+            }
+        };
     }
     let resized = img.thumbnail(COVER_MAX_WIDTH, COVER_MAX_HEIGHT).to_rgb8();
     pad_to_target(&resized, COVER_MAX_WIDTH, COVER_MAX_HEIGHT)
@@ -166,6 +180,24 @@ fn is_close_to_target_ratio(w: u32, h: u32) -> bool {
     let target = f64::from(COVER_MAX_WIDTH) / f64::from(COVER_MAX_HEIGHT);
     let ratio = f64::from(w) / f64::from(h);
     (ratio - target).abs() / target <= CROP_MAX_RATIO_GAP
+}
+
+/// The largest centred 2:3 window of a `w` x `h` image, as (x, y, width,
+/// height).
+fn centred_target_window(w: u32, h: u32) -> (u32, u32, u32, u32) {
+    let (w64, h64) = (u64::from(w), u64::from(h));
+    let (crop_w, crop_h) = if w64 * 3 > h64 * 2 {
+        (h64 * 2 / 3, h64)
+    } else {
+        (w64, w64 * 3 / 2)
+    };
+    // Both sides are at most the image's own, so they fit back in u32.
+    (
+        ((w64 - crop_w) / 2) as u32,
+        ((h64 - crop_h) / 2) as u32,
+        crop_w as u32,
+        crop_h as u32,
+    )
 }
 
 /// Encode a 300x450 RGB cover as JPEG at `quality`.
@@ -376,6 +408,39 @@ mod tests {
         assert!(!is_close_to_target_ratio(734, 1000));
         assert!(!is_close_to_target_ratio(0, 1000));
         assert!(!is_close_to_target_ratio(1000, 0));
+    }
+
+    #[test]
+    fn an_exact_2_3_cover_gets_the_same_pixels_as_before_cropping_existed() {
+        // Before near-2:3 covers were cropped, every source went through
+        // `thumbnail`. An 8-bit cover already in 2:3 must come out unchanged,
+        // so nothing already shared looks different once sent again. (A
+        // 16-bit source may differ by one level: it is now reduced to 8 bits
+        // before the averaging rather than after.)
+        for (w, h) in [(1200, 1800), (300, 450), (200, 300)] {
+            let src = cover_like_image(w, h);
+            let before = src.thumbnail(COVER_MAX_WIDTH, COVER_MAX_HEIGHT).to_rgb8();
+            assert_eq!(fit_to_target(src), before, "{w}x{h}");
+        }
+    }
+
+    #[test]
+    fn a_grey_or_transparent_cover_is_cropped_like_its_rgb_twin() {
+        // Greyscale JPEGs decode to luma, PNGs often to RGBA: they take the
+        // path that reads the source through a view, and must land on the
+        // same pixels as the RGB fast path.
+        let rgb = cover_like_image(650, 1000);
+        let expected = fit_to_target(DynamicImage::ImageRgb8(rgb.to_rgb8()));
+        assert_eq!(
+            fit_to_target(DynamicImage::ImageRgba8(rgb.to_rgba8())),
+            expected
+        );
+
+        let grey = DynamicImage::ImageLuma8(rgb.to_luma8());
+        let grey_expected = fit_to_target(DynamicImage::ImageRgb8(grey.to_rgb8()));
+        let out = fit_to_target(grey);
+        assert_eq!(out.dimensions(), (COVER_MAX_WIDTH, COVER_MAX_HEIGHT));
+        assert_eq!(out, grey_expected);
     }
 
     #[test]
