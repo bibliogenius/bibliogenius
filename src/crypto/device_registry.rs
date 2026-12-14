@@ -8,15 +8,27 @@
 //! views — it can at most withhold or replay an older registry, which the monotonic
 //! `registry_seq` lets a client detect.
 //!
-//! Wire blob = MessagePack(`SignedRegistry { payload, signature }`), where `payload`
+//! Signed blob = MessagePack(`SignedRegistry { payload, signature }`), where `payload`
 //! is the MessagePack of the [`DeviceRegistry`] and the Ed25519 signature is computed
 //! over those exact `payload` bytes (so verification never depends on re-serialization
 //! being byte-identical).
+//!
+//! Two wire formats exist. The plain format is the signed blob itself: the hub cannot
+//! forge it but can read the devices' public keys and names. The sealed format is
+//! [`SEALED_PREFIX`] followed by the signed blob encrypted under the account trousseau
+//! ([`AccountKeyBundle::seal_registry`]), so the hub reads neither. [`DeviceRegistry::open`]
+//! reads both. A registry is republished in the format it was read in: nothing writes
+//! the sealed format first until every device can read it (ADR-042 section 13.5ter).
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
+use super::account_keys::AccountKeyBundle;
 use super::errors::CryptoError;
+
+/// First bytes of a sealed registry blob. A plain signed blob is a two-element
+/// MessagePack array and always starts with `0x92`, so the formats cannot be confused.
+pub const SEALED_PREFIX: &[u8] = b"BGR1";
 
 /// One authorized device. The public keys are included so an already-authorized device
 /// can seal the trousseau to a new device (enrollment path B) from the registry alone.
@@ -28,7 +40,8 @@ pub struct DeviceEntry {
     pub ed25519_pk: [u8; 32],
     /// X25519 public key (for the sealed path-B transfer).
     pub x25519_pk: [u8; 32],
-    /// Human label (e.g. "Federico's iPhone"). Opaque to the hub (inside the blob).
+    /// Human label (e.g. "Kitchen iPad"). Readable by the hub in the plain format,
+    /// hidden from it in the sealed format.
     pub name: String,
 }
 
@@ -119,7 +132,35 @@ impl DeviceRegistry {
         rmp_serde::to_vec(&signed).map_err(|e| CryptoError::Serialization(e.to_string()))
     }
 
-    /// Verify an opaque blob against the account public key, returning the registry.
+    /// Sign with the account key, then encrypt under the trousseau: the sealed format the
+    /// hub cannot read. `account_id` is bound into the encryption.
+    pub fn seal(&self, bundle: &AccountKeyBundle) -> Result<Vec<u8>, CryptoError> {
+        let signed = self.sign(&bundle.signing_key())?;
+        let sealed = bundle.seal_registry(self.account_id.as_bytes(), &signed)?;
+        let mut out = Vec::with_capacity(SEALED_PREFIX.len() + sealed.len());
+        out.extend_from_slice(SEALED_PREFIX);
+        out.extend_from_slice(&sealed);
+        Ok(out)
+    }
+
+    /// Read a registry blob in either wire format and verify its signature. A sealed
+    /// blob is decrypted with the trousseau first; one sealed for another account or
+    /// under another trousseau fails to decrypt.
+    pub fn open(
+        blob: &[u8],
+        bundle: &AccountKeyBundle,
+        expected_account_id: &str,
+    ) -> Result<DeviceRegistry, CryptoError> {
+        match blob.strip_prefix(SEALED_PREFIX) {
+            Some(sealed) => {
+                let signed = bundle.open_registry(expected_account_id.as_bytes(), sealed)?;
+                Self::verify(&signed, &bundle.verifying_key())
+            }
+            None => Self::verify(blob, &bundle.verifying_key()),
+        }
+    }
+
+    /// Verify a plain signed blob against the account public key, returning the registry.
     /// Any tampering (payload or signature) or a wrong key yields `InvalidSignature`.
     pub fn verify(
         blob: &[u8],
@@ -137,7 +178,8 @@ impl DeviceRegistry {
     }
 
     /// Verify AND apply the adoption policy — the method clients use when ingesting a
-    /// registry fetched from the hub. On top of [`Self::verify`] (signature only) it
+    /// registry fetched from the hub, in either wire format. On top of [`Self::open`]
+    /// (decryption and signature only) it
     /// enforces:
     /// - `account_id` matches the local account (anti cross-account replay), and
     /// - `registry_seq` is not older than `last_seen_seq` (anti-rollback).
@@ -148,11 +190,11 @@ impl DeviceRegistry {
     /// Re-adopting the current registry (`seq == last_seen_seq`) is allowed (idempotent).
     pub fn adopt(
         blob: &[u8],
-        verifying_key: &VerifyingKey,
+        bundle: &AccountKeyBundle,
         expected_account_id: &str,
         last_seen_seq: u64,
     ) -> Result<DeviceRegistry, RegistryError> {
-        let reg = Self::verify(blob, verifying_key)?;
+        let reg = Self::open(blob, bundle, expected_account_id)?;
         if reg.account_id != expected_account_id {
             return Err(RegistryError::AccountMismatch);
         }
@@ -318,9 +360,9 @@ mod tests {
         let bundle = AccountKeyBundle::generate();
         let blob = registry().sign(&bundle.signing_key()).unwrap(); // seq = 3
         // Newer than last seen.
-        assert!(DeviceRegistry::adopt(&blob, &bundle.verifying_key(), "acct-1", 2).is_ok());
+        assert!(DeviceRegistry::adopt(&blob, &bundle, "acct-1", 2).is_ok());
         // Idempotent re-adoption of the current registry.
-        assert!(DeviceRegistry::adopt(&blob, &bundle.verifying_key(), "acct-1", 3).is_ok());
+        assert!(DeviceRegistry::adopt(&blob, &bundle, "acct-1", 3).is_ok());
     }
 
     #[test]
@@ -328,7 +370,7 @@ mod tests {
         let bundle = AccountKeyBundle::generate();
         let blob = registry().sign(&bundle.signing_key()).unwrap(); // seq = 3
         // A hub replays this seq-3 registry after we already adopted seq 5.
-        let err = DeviceRegistry::adopt(&blob, &bundle.verifying_key(), "acct-1", 5).unwrap_err();
+        let err = DeviceRegistry::adopt(&blob, &bundle, "acct-1", 5).unwrap_err();
         assert!(matches!(
             err,
             RegistryError::Rollback {
@@ -342,9 +384,114 @@ mod tests {
     fn adopt_rejects_account_mismatch() {
         let bundle = AccountKeyBundle::generate();
         let blob = registry().sign(&bundle.signing_key()).unwrap(); // account_id = acct-1
-        let err =
-            DeviceRegistry::adopt(&blob, &bundle.verifying_key(), "other-acct", 0).unwrap_err();
+        let err = DeviceRegistry::adopt(&blob, &bundle, "other-acct", 0).unwrap_err();
         assert!(matches!(err, RegistryError::AccountMismatch));
+    }
+
+    #[test]
+    fn plain_blob_never_starts_with_the_sealed_prefix() {
+        let bundle = AccountKeyBundle::generate();
+        let blob = registry().sign(&bundle.signing_key()).unwrap();
+        assert_eq!(blob[0], 0x92);
+        assert!(!blob.starts_with(SEALED_PREFIX));
+    }
+
+    #[test]
+    fn sealed_blob_roundtrips_through_open_and_adopt() {
+        let bundle = AccountKeyBundle::generate();
+        let reg = registry();
+        let blob = reg.seal(&bundle).unwrap();
+        assert!(blob.starts_with(SEALED_PREFIX));
+        assert_eq!(DeviceRegistry::open(&blob, &bundle, "acct-1").unwrap(), reg);
+        assert_eq!(
+            DeviceRegistry::adopt(&blob, &bundle, "acct-1", 3).unwrap(),
+            reg
+        );
+    }
+
+    #[test]
+    fn plain_blob_is_still_adopted() {
+        // Devices that only write the plain format keep working with this version.
+        let bundle = AccountKeyBundle::generate();
+        let reg = registry();
+        let blob = reg.sign(&bundle.signing_key()).unwrap();
+        assert_eq!(
+            DeviceRegistry::adopt(&blob, &bundle, "acct-1", 0).unwrap(),
+            reg
+        );
+    }
+
+    #[test]
+    fn sealed_blob_hides_keys_device_ids_and_names() {
+        let bundle = AccountKeyBundle::generate();
+        let mut reg = registry();
+        // Key bytes below 0x80 are written as-is by msgpack, so they show up verbatim
+        // in the plain blob and the search below is meaningful.
+        reg.devices[0].ed25519_pk = [0x5A; 32];
+        reg.devices[0].x25519_pk = [0x3C; 32];
+        reg.devices[0].name = "Kitchen iPad".to_string();
+        let plain = reg.sign(&bundle.signing_key()).unwrap();
+        let sealed = reg.seal(&bundle).unwrap();
+
+        let contains = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).any(|w| w == needle);
+        // The plain blob exposes them; the sealed one exposes none.
+        for needle in [&b"Kitchen iPad"[..], b"devA", b"devB", b"acct-1"] {
+            assert!(contains(&plain, needle));
+            assert!(!contains(&sealed, needle));
+        }
+        for key in [[0x5A; 32], [0x3C; 32]] {
+            assert!(contains(&plain, &key));
+            assert!(!contains(&sealed, &key));
+        }
+    }
+
+    #[test]
+    fn sealed_blob_rejected_under_another_account_or_trousseau() {
+        let bundle = AccountKeyBundle::generate();
+        let blob = registry().seal(&bundle).unwrap(); // account_id = acct-1
+        assert!(matches!(
+            DeviceRegistry::adopt(&blob, &bundle, "other-acct", 0).unwrap_err(),
+            RegistryError::Invalid(_)
+        ));
+        let attacker = AccountKeyBundle::generate();
+        assert!(matches!(
+            DeviceRegistry::adopt(&blob, &attacker, "acct-1", 0).unwrap_err(),
+            RegistryError::Invalid(_)
+        ));
+    }
+
+    #[test]
+    fn sealed_blob_whose_signed_account_differs_is_rejected() {
+        // Sealed for acct-1 (so it decrypts), but the signed registry names another
+        // account: the account check inside the signed payload must still refuse it.
+        let bundle = AccountKeyBundle::generate();
+        let mut reg = registry();
+        reg.account_id = "other-acct".to_string();
+        let signed = reg.sign(&bundle.signing_key()).unwrap();
+        let mut blob = SEALED_PREFIX.to_vec();
+        blob.extend(bundle.seal_registry(b"acct-1", &signed).unwrap());
+        assert!(matches!(
+            DeviceRegistry::adopt(&blob, &bundle, "acct-1", 0).unwrap_err(),
+            RegistryError::AccountMismatch
+        ));
+    }
+
+    #[test]
+    fn sealed_blob_tampering_and_rollback_rejected() {
+        let bundle = AccountKeyBundle::generate();
+        let mut blob = registry().seal(&bundle).unwrap(); // seq = 3
+        let err = DeviceRegistry::adopt(&blob, &bundle, "acct-1", 5).unwrap_err();
+        assert!(matches!(
+            err,
+            RegistryError::Rollback {
+                got: 3,
+                last_seen: 5
+            }
+        ));
+
+        let last = blob.len() - 1;
+        blob[last] ^= 0x01;
+        assert!(DeviceRegistry::adopt(&blob, &bundle, "acct-1", 0).is_err());
     }
 
     #[test]
@@ -352,7 +499,7 @@ mod tests {
         let signer = AccountKeyBundle::generate();
         let attacker = AccountKeyBundle::generate();
         let blob = registry().sign(&signer.signing_key()).unwrap();
-        let err = DeviceRegistry::adopt(&blob, &attacker.verifying_key(), "acct-1", 0).unwrap_err();
+        let err = DeviceRegistry::adopt(&blob, &attacker, "acct-1", 0).unwrap_err();
         assert!(matches!(err, RegistryError::Invalid(_)));
     }
 }

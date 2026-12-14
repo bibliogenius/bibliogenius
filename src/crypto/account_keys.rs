@@ -66,9 +66,13 @@ const HKDF_INFO_AUTH_VERIFIER: &[u8] = b"bg-acct-v1|bundle-fetch";
 /// opens the `kind=recovery` copy (ADR-042 §16.3).
 const HKDF_INFO_RECOVERY_VERIFIER: &[u8] = b"bg-acct-v1|recovery-fetch";
 const HKDF_INFO_ENTITY_CONTENT: &[u8] = b"bg-acct-v1|entity-content";
+/// Key of the device registry blob stored on the hub. Its own label, so the registry
+/// key is never the key of anything else derived from the ADK.
+const HKDF_INFO_DEVICE_REGISTRY: &[u8] = b"bg-acct-v1|device-registry";
 
 // --- AEAD additional-authenticated-data prefixes ---
 const BLOB_AAD_PREFIX: &[u8] = b"bg-acct-v1|blob";
+const REGISTRY_AAD_PREFIX: &[u8] = b"bg-acct-v1|device-registry-blob";
 const BUNDLE_AAD_PASSPHRASE: &[u8] = b"bg-acct-v1|bundle-passphrase";
 const BUNDLE_AAD_RECOVERY: &[u8] = b"bg-acct-v1|bundle-recovery";
 /// AAD for the device-local at-rest wrap of the trousseau (ADR-042 §14 client
@@ -241,6 +245,24 @@ impl AccountKeyBundle {
         let cek = derive_cek(&self.adk, opaque_id)?;
         let aad = blob_aad(account_id, opaque_id, device_id);
         let padded = Zeroizing::new(aead_decrypt(&cek, &aad, blob)?);
+        unpad_bucket(&padded)
+    }
+
+    /// Encrypt a signed device registry before it is published to the hub, so the hub
+    /// reads neither the devices' public keys nor their names (ADR-042 section 13.5).
+    /// `account_id` is bound into the AAD; the plaintext is padded to a size bucket.
+    pub fn seal_registry(&self, account_id: &[u8], signed: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        let key = hkdf32(&self.adk, None, HKDF_INFO_DEVICE_REGISTRY)?;
+        let padded = Zeroizing::new(pad_bucket(signed));
+        aead_encrypt(&key, &registry_aad(account_id), &padded)
+    }
+
+    /// Decrypt a registry blob produced by [`Self::seal_registry`], returning the signed
+    /// registry bytes. Another account's trousseau, another `account_id` or any tampering
+    /// fails the AEAD.
+    pub fn open_registry(&self, account_id: &[u8], sealed: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        let key = hkdf32(&self.adk, None, HKDF_INFO_DEVICE_REGISTRY)?;
+        let padded = Zeroizing::new(aead_decrypt(&key, &registry_aad(account_id), sealed)?);
         unpad_bucket(&padded)
     }
 
@@ -484,6 +506,15 @@ fn blob_aad(account_id: &[u8], opaque_id: &[u8; 32], device_id: &[u8]) -> Vec<u8
     aad
 }
 
+/// Registry blob AAD: `prefix || LE32(len(account_id)) || account_id`.
+fn registry_aad(account_id: &[u8]) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(REGISTRY_AAD_PREFIX.len() + 4 + account_id.len());
+    aad.extend_from_slice(REGISTRY_AAD_PREFIX);
+    aad.extend_from_slice(&(account_id.len() as u32).to_le_bytes());
+    aad.extend_from_slice(account_id);
+    aad
+}
+
 /// AES-256-GCM encrypt with AAD. Returns `nonce(12) || ciphertext`.
 fn aead_encrypt(key: &[u8; 32], aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
     let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| CryptoError::KeyDerivationFailed)?;
@@ -582,6 +613,97 @@ mod tests {
 
     const ACCOUNT_ID: &[u8] = b"acct-123";
     const DEVICE_ID: &[u8] = b"device-aaaa";
+
+    /// The trousseau whose 96 bytes are 0, 1, ..., 95. Shared with the web client's
+    /// tests so both sides open the same registry vector.
+    fn vector_bundle() -> AccountKeyBundle {
+        let raw: Vec<u8> = (0u8..96).collect();
+        AccountKeyBundle::deserialize(&raw).unwrap()
+    }
+
+    /// `seal_registry(ACCOUNT_ID, b"signed registry bytes")` under [`vector_bundle`].
+    /// The web client's crypto tests hold the same hex: change both or neither.
+    const REGISTRY_VECTOR_HEX: &str = "\
+         ef9118b32f50954f082251403ee4a70508a2025c5138b8a8c33ad50422738a5e28f5bef9f05b79cf\
+         87970186616c559a3d1d5d844605f6fa1b00052855063b135e15ee8711b1b19fedcd5b4c7d518a59\
+         6361093b451e5098e7bbb2809ae2a023abf7d8a261cc9298a432b5300c0a88becc298e9c7aebbea8\
+         f8d5a523b72e64620802d090e15e1b70bf86ea27afb8066749f11b9f056b854be2497fc8092a1891\
+         cc33fec466a584441cc40bd15013c4fa1ee51b8b1caf97c520b663e667245281f7e032743de54c90\
+         29bb28d48815701259a8ae7453c5bbd13380a19ef91e1a38d4f1591f1c629c9a10547570b49ee5dc\
+         042920549d7152eb15486d7a5d67f8d61a125a6fdc349c2cb866a47ab3fc6066a409bfa8159e91c5\
+         1db4102b400fdc9a98ca9b087a08415d50e155dcd8d8ec313579d181107964e9745e4ea314d174e1\
+         8d57fe43528fa6378f1489748dd2c285c19bbf0c9e500c777e6ae65de54f592f86f4251398e252ce\
+         1d7ec8d463cc7484e3c40d58465642a3fb38d8ade0a45bf991de1aca9bfaa9ae831b151039ff2d83\
+         a08d3561d4e16cb9c2f66fc2b450c7c9639d630760819953afef2169fb515c83c217d0bf20becf81\
+         6086c081dba1de71e955f4daec8020b65040631bceb4ed781c26db88c41e458cf9684ccd36bd6233\
+         4bac459a793862afc0b7ab4c51b503488b71b63e3d0eb2a715f8d7eeae8320e77a4518ea33d872f4\
+         f46faf273e10f74674024e994543cac68f60b25df274d0a09d4400e9756d073fbe55ed9c9c23da3a\
+         ba577eca55e9acd551a9451ed8db5997479c6799be55a1ff1270b4306b496c22cc4faca56c338fa5\
+         0239990990a7ea73c4a2775f58a719a8d49c99c23b577ddf31c100ab8d8c7722f9fadb5e5cf907b2\
+         7b3192948c393d1bc96c2eb0ef484f1ca591650879bea3a04c3dda893384e7b8456e7d776242c5ed\
+         841027fc4f6b4ce1e6a417d7059359b4a6d3e009c5e41ae4b353535960e1fa9efaf63c67c1a0b9cf\
+         4bfa0290e37dfe78dc40586558346b440f2a69d41c0f62d46d22fd9b794f371b8086f3df94b3b7da\
+         30cfbdcf3beae9d85e1f2626d6c5da0711e47a5155057dbc574370fc6b1c7567bf924165cbff5b4d\
+         6e2be6eb192c83034783662fb775827f9314b56301257027c5dc70bfe06bec406d07e6f4e5dc49e9\
+         26f11cd1507fe977f1c93d8ff2c851d83ebba819b9273c87c965b1b3258a16352ce13f684d1c53c2\
+         b23d3fe4c13fdcb19f6c46886314d869667051614e372fb4fa35582cc710ab3a9df80c8b4b10c04b\
+         734d09066bcc7593b1f056107f1e8dacf3ef58e2241edf75fc130645415022e783c420440f15b140\
+         151a71ef4d471fc0ca414d84c4d69c764637510efba74bfb785a18f39cf1ebf1b72417536710d784\
+         a4295fa69c7894bc1a3b5da40b819107b84d2c4be5ec5ff1043d5bac0b9939eec2254a5538603466\
+         16d89f19d6277c24e0b443f9";
+
+    #[test]
+    fn registry_seal_open_roundtrip() {
+        let bundle = AccountKeyBundle::generate();
+        let sealed = bundle
+            .seal_registry(ACCOUNT_ID, b"signed registry")
+            .unwrap();
+        assert_eq!(
+            bundle.open_registry(ACCOUNT_ID, &sealed).unwrap(),
+            b"signed registry"
+        );
+    }
+
+    #[test]
+    fn registry_blob_hides_plaintext_and_is_padded() {
+        let bundle = AccountKeyBundle::generate();
+        let plaintext = b"Kitchen iPad";
+        let sealed = bundle.seal_registry(ACCOUNT_ID, plaintext).unwrap();
+        assert!(!sealed.windows(plaintext.len()).any(|w| w == plaintext));
+        // nonce (12) + smallest padding bucket (1024) + GCM tag (16).
+        assert_eq!(sealed.len(), 12 + 1024 + 16);
+    }
+
+    #[test]
+    fn registry_open_rejects_other_account_or_trousseau() {
+        let bundle = AccountKeyBundle::generate();
+        let sealed = bundle
+            .seal_registry(ACCOUNT_ID, b"signed registry")
+            .unwrap();
+        assert!(bundle.open_registry(b"acct-other", &sealed).is_err());
+        let other = AccountKeyBundle::generate();
+        assert!(other.open_registry(ACCOUNT_ID, &sealed).is_err());
+    }
+
+    #[test]
+    fn registry_key_is_distinct_from_entity_content_keys() {
+        // Same ADK, same plaintext: a registry blob must not open as an entity blob.
+        let bundle = AccountKeyBundle::generate();
+        let sealed = bundle.seal_registry(ACCOUNT_ID, b"x").unwrap();
+        let oid = bundle.opaque_id("book", "uuid-1");
+        assert!(
+            bundle
+                .open_entity(ACCOUNT_ID, &oid, DEVICE_ID, &sealed)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn registry_vector_opens() {
+        let sealed = hex::decode(REGISTRY_VECTOR_HEX).unwrap();
+        let opened = vector_bundle().open_registry(ACCOUNT_ID, &sealed).unwrap();
+        assert_eq!(opened, b"signed registry bytes");
+    }
 
     #[test]
     fn entity_seal_open_roundtrip() {

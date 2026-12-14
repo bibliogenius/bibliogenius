@@ -364,7 +364,7 @@ pub async fn account_refresh_devices_ffi() -> Result<String, String> {
         &session.client,
         &state,
         &session.account_id,
-        &session.bundle.verifying_key(),
+        &session.bundle,
     )
     .await
     .map_err(|e| e.to_string())?;
@@ -573,7 +573,7 @@ pub async fn account_sync_now_ffi() -> Result<String, String> {
             &session.client,
             &state,
             &session.account_id,
-            &session.bundle.verifying_key(),
+            &session.bundle,
         )
         .await
         .map_err(log_sync_failure)?;

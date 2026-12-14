@@ -26,10 +26,8 @@ use sea_orm::{ConnectionTrait, DatabaseConnection, Statement};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use ed25519_dalek::VerifyingKey;
-
 use crate::crypto::account_keys::AccountKeyBundle;
-use crate::crypto::device_registry::{DeviceEntry, DeviceRegistry};
+use crate::crypto::device_registry::{DeviceEntry, DeviceRegistry, SEALED_PREFIX};
 use crate::services::account_sync_client::{
     AccountSyncClient, LanePull, LanePush, PullResponse, PushResponse, RegistryResponse,
     decode_blob_standard, encode_b64url, encode_blob_standard,
@@ -1201,6 +1199,12 @@ pub async fn sync_once_with_covers(
 // Device registry (H3): fetch/adopt and enroll
 // ---------------------------------------------------------------------------
 
+/// A registry adopted from the hub, with the wire format it was published in.
+struct AdoptedRegistry {
+    registry: DeviceRegistry,
+    sealed: bool,
+}
+
 /// Fetch the signed registry from the hub and adopt it: verify the account signature and
 /// reject a cross-account or rolled-back registry (anti-rollback compares against the
 /// persisted signed `registry_seq`, NEVER the hub's server-side counter). Returns `None`
@@ -1210,16 +1214,48 @@ async fn fetch_and_adopt(
     transport: &dyn LaneTransport,
     state: &dyn SyncStateStore,
     account_id: &str,
-    account_key: &VerifyingKey,
-) -> std::result::Result<Option<DeviceRegistry>, SyncError> {
+    bundle: &AccountKeyBundle,
+) -> std::result::Result<Option<AdoptedRegistry>, SyncError> {
     let Some(blob_b64) = transport.fetch_registry().await?.blob else {
         return Ok(None);
     };
     let blob = decode_blob_standard(&blob_b64).map_err(|e| SyncError::Crypto(e.to_string()))?;
     let last_seen = state.registry_seq(account_id).await?.max(0) as u64;
-    DeviceRegistry::adopt(&blob, account_key, account_id, last_seen)
-        .map(Some)
-        .map_err(|e| SyncError::Registry(e.to_string()))
+    let registry = DeviceRegistry::adopt(&blob, bundle, account_id, last_seen)
+        .map_err(|e| SyncError::Registry(e.to_string()))?;
+    Ok(Some(AdoptedRegistry {
+        registry,
+        sealed: blob.starts_with(SEALED_PREFIX),
+    }))
+}
+
+/// Sign `updated` and publish it in the format the adopted registry was read in. A sealed
+/// registry only exists once every device can read that format (ADR-042 section 13.5ter),
+/// so it is kept sealed: writing it back in the plain format would show the hub the
+/// devices' keys and names again. Persists the new signed seq so our own publish is not
+/// seen as a rollback on the next refresh (the hub's returned counter is not the signed
+/// seq, so it is ignored).
+async fn publish_updated_registry(
+    transport: &dyn LaneTransport,
+    state: &dyn SyncStateStore,
+    bundle: &AccountKeyBundle,
+    account_id: &str,
+    updated: &DeviceRegistry,
+    sealed: bool,
+) -> std::result::Result<(), SyncError> {
+    let blob = if sealed {
+        updated.seal(bundle)
+    } else {
+        updated.sign(&bundle.signing_key())
+    }
+    .map_err(|e| SyncError::Crypto(e.to_string()))?;
+    transport
+        .publish_registry(&encode_blob_standard(&blob))
+        .await?;
+    state
+        .set_registry_seq(account_id, updated.registry_seq as i64)
+        .await?;
+    Ok(())
 }
 
 /// Fetch the signed device registry from the hub, adopt it, and persist the adopted
@@ -1230,9 +1266,11 @@ pub async fn refresh_authorized_devices(
     transport: &dyn LaneTransport,
     state: &dyn SyncStateStore,
     account_id: &str,
-    account_key: &VerifyingKey,
+    bundle: &AccountKeyBundle,
 ) -> std::result::Result<Option<DeviceRegistry>, SyncError> {
-    let Some(reg) = fetch_and_adopt(transport, state, account_id, account_key).await? else {
+    let Some(AdoptedRegistry { registry: reg, .. }) =
+        fetch_and_adopt(transport, state, account_id, bundle).await?
+    else {
         return Ok(None);
     };
     state
@@ -1293,7 +1331,7 @@ pub async fn refresh_then_sync_with_covers(
     cover_sink: &dyn CoverSink,
 ) -> std::result::Result<SyncStats, SyncError> {
     let authorized_devices =
-        refresh_authorized_devices(transport, state, account_id, &bundle.verifying_key()).await?;
+        refresh_authorized_devices(transport, state, account_id, bundle).await?;
     // H3 hardening: once this device has adopted a signed registry it must never
     // sync against an absent one. A hub that withholds the registry would otherwise
     // re-enable the "accept all lanes" fallback and smuggle in revoked/unauthorized
@@ -1336,21 +1374,12 @@ pub async fn enroll_device(
     account_id: &str,
     new_device: DeviceEntry,
 ) -> std::result::Result<DeviceRegistry, SyncError> {
-    let current = fetch_and_adopt(transport, state, account_id, &bundle.verifying_key())
+    let current = fetch_and_adopt(transport, state, account_id, bundle)
         .await?
         .ok_or_else(|| SyncError::Registry("no registry to extend".to_string()))?;
 
-    let updated = current.with_device(new_device);
-    let signed = updated
-        .sign(&bundle.signing_key())
-        .map_err(|e| SyncError::Crypto(e.to_string()))?;
-    transport
-        .publish_registry(&encode_blob_standard(&signed))
-        .await?;
-    // Persist the seq we just signed so our own publish is not seen as a rollback on the
-    // next refresh (the hub's returned counter is not the signed seq, so we ignore it).
-    state
-        .set_registry_seq(account_id, updated.registry_seq as i64)
+    let updated = current.registry.with_device(new_device);
+    publish_updated_registry(transport, state, bundle, account_id, &updated, current.sealed)
         .await?;
     Ok(updated)
 }
@@ -1374,19 +1403,12 @@ pub async fn remove_device(
     account_id: &str,
     device_id: &str,
 ) -> std::result::Result<DeviceRegistry, SyncError> {
-    let current = fetch_and_adopt(transport, state, account_id, &bundle.verifying_key())
+    let current = fetch_and_adopt(transport, state, account_id, bundle)
         .await?
         .ok_or_else(|| SyncError::Registry("no registry to remove from".to_string()))?;
 
-    let updated = current.without_device(device_id);
-    let signed = updated
-        .sign(&bundle.signing_key())
-        .map_err(|e| SyncError::Crypto(e.to_string()))?;
-    transport
-        .publish_registry(&encode_blob_standard(&signed))
-        .await?;
-    state
-        .set_registry_seq(account_id, updated.registry_seq as i64)
+    let updated = current.registry.without_device(device_id);
+    publish_updated_registry(transport, state, bundle, account_id, &updated, current.sealed)
         .await?;
     Ok(updated)
 }
@@ -3486,7 +3508,7 @@ mod tests {
         reg.registry_seq = 4;
         seed_registry(&hub, &reg, &bundle).await;
 
-        let adopted = refresh_authorized_devices(&hub, &state, "acct-1", &bundle.verifying_key())
+        let adopted = refresh_authorized_devices(&hub, &state, "acct-1", &bundle)
             .await
             .unwrap()
             .expect("registry present");
@@ -3497,7 +3519,7 @@ mod tests {
 
         // A second refresh of the same registry is idempotent (seq == last_seen is allowed).
         assert!(
-            refresh_authorized_devices(&hub, &state, "acct-1", &bundle.verifying_key())
+            refresh_authorized_devices(&hub, &state, "acct-1", &bundle)
                 .await
                 .unwrap()
                 .is_some()
@@ -3505,11 +3527,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn refresh_adopts_a_sealed_registry() {
+        // A device on a later version publishes the sealed format; this one reads it.
+        let bundle = AccountKeyBundle::generate();
+        let hub = MemHub::default();
+        let state = MemState::default();
+        let mut reg = registry_for(&["devA"]);
+        reg.registry_seq = 4;
+        seed_sealed_registry(&hub, &reg, &bundle).await;
+
+        let adopted = refresh_authorized_devices(&hub, &state, "acct-1", &bundle)
+            .await
+            .unwrap()
+            .expect("registry present");
+        assert!(adopted.is_authorized("devA"));
+        assert_eq!(state.registry_seq("acct-1").await.unwrap(), 4);
+    }
+
+    #[tokio::test]
     async fn refresh_returns_none_when_hub_has_no_registry() {
         let bundle = AccountKeyBundle::generate();
         let hub = MemHub::default();
         let state = MemState::default();
-        let got = refresh_authorized_devices(&hub, &state, "acct-1", &bundle.verifying_key())
+        let got = refresh_authorized_devices(&hub, &state, "acct-1", &bundle)
             .await
             .unwrap();
         assert!(got.is_none());
@@ -3527,7 +3567,7 @@ mod tests {
         stale.registry_seq = 2;
         seed_registry(&hub, &stale, &bundle).await;
 
-        let err = refresh_authorized_devices(&hub, &state, "acct-1", &bundle.verifying_key())
+        let err = refresh_authorized_devices(&hub, &state, "acct-1", &bundle)
             .await
             .unwrap_err();
         assert!(matches!(err, SyncError::Registry(_)));
@@ -3544,7 +3584,7 @@ mod tests {
         seed_registry(&hub, &registry_for(&["devA"]), &bundle).await;
 
         // Verifying against a different account key must fail (a malicious hub forgery).
-        let err = refresh_authorized_devices(&hub, &state, "acct-1", &attacker.verifying_key())
+        let err = refresh_authorized_devices(&hub, &state, "acct-1", &attacker)
             .await
             .unwrap_err();
         assert!(matches!(err, SyncError::Registry(_)));
@@ -3575,6 +3615,62 @@ mod tests {
         let blob = decode_blob_standard(&resp.blob.unwrap()).unwrap();
         let published = DeviceRegistry::verify(&blob, &bundle.verifying_key()).unwrap();
         assert!(published.is_authorized("devB"));
+        assert_eq!(published.registry_seq, 2);
+    }
+
+    async fn seed_sealed_registry(hub: &MemHub, reg: &DeviceRegistry, bundle: &AccountKeyBundle) {
+        let sealed = reg.seal(bundle).unwrap();
+        hub.publish_registry(&encode_blob_standard(&sealed))
+            .await
+            .unwrap();
+    }
+
+    async fn published_blob(hub: &MemHub) -> Vec<u8> {
+        let resp = hub.fetch_registry().await.unwrap();
+        decode_blob_standard(&resp.blob.unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn enroll_keeps_a_sealed_registry_sealed() {
+        // Once a newer device has sealed the registry, enrolling from this version must
+        // not hand the hub a readable copy again.
+        let bundle = AccountKeyBundle::generate();
+        let hub = MemHub::default();
+        let state = MemState::default();
+        seed_sealed_registry(&hub, &registry_for(&["devA"]), &bundle).await;
+
+        let new_device = DeviceEntry {
+            device_id: "devB".to_string(),
+            ed25519_pk: [9u8; 32],
+            x25519_pk: [8u8; 32],
+            name: "new phone".to_string(),
+        };
+        enroll_device(&hub, &state, &bundle, "acct-1", new_device)
+            .await
+            .unwrap();
+
+        let blob = published_blob(&hub).await;
+        assert!(blob.starts_with(SEALED_PREFIX));
+        let published = DeviceRegistry::open(&blob, &bundle, "acct-1").unwrap();
+        assert!(published.is_authorized("devA") && published.is_authorized("devB"));
+        assert_eq!(published.registry_seq, 2);
+    }
+
+    #[tokio::test]
+    async fn remove_keeps_a_sealed_registry_sealed() {
+        let bundle = AccountKeyBundle::generate();
+        let hub = MemHub::default();
+        let state = MemState::default();
+        seed_sealed_registry(&hub, &registry_for(&["devA", "devB"]), &bundle).await;
+
+        remove_device(&hub, &state, &bundle, "acct-1", "devB")
+            .await
+            .unwrap();
+
+        let blob = published_blob(&hub).await;
+        assert!(blob.starts_with(SEALED_PREFIX));
+        let published = DeviceRegistry::open(&blob, &bundle, "acct-1").unwrap();
+        assert!(!published.is_authorized("devB"));
         assert_eq!(published.registry_seq, 2);
     }
 
