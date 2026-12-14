@@ -367,9 +367,10 @@ pub(crate) async fn register_outbound_peer(
 }
 
 pub async fn connect(
-    State(db): State<DatabaseConnection>,
+    State(state): State<crate::infrastructure::AppState>,
     Json(mut payload): Json<ConnectRequest>,
 ) -> impl IntoResponse {
+    let db = state.db().clone();
     // Relay-only peers have an empty URL — skip URL validation and remote
     // config fetch in that case. All data comes from the request payload.
     let is_relay_only = payload.url.is_empty();
@@ -462,10 +463,10 @@ pub async fn connect(
     // Trigger background sync of peer catalog
     let address_answered_as_peer = peer_url_for_sync.is_some();
     if let Some(peer_url_for_sync) = peer_url_for_sync {
-        let db_clone = db.clone();
+        let sync_state = state.clone();
         tokio::spawn(async move {
             tracing::info!("🔄 Background sync triggered for new peer {}", peer_id);
-            if let Err(e) = sync_peer_internal(&db_clone, peer_id, &peer_url_for_sync).await {
+            if let Err(e) = sync_peer_internal(&sync_state, peer_id, &peer_url_for_sync).await {
                 tracing::warn!("⚠️ Background sync failed for peer {}: {}", peer_id, e);
             }
         });

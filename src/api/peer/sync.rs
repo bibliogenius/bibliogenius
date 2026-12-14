@@ -216,12 +216,79 @@ pub(crate) async fn upsert_peer_books_cache(
     count
 }
 
+/// How long the sync that follows a pairing waits for a relayed answer.
+/// The peer just answered `/api/config` at its address, so the encrypted
+/// request normally goes there directly; the relay is only reached when
+/// that direct send is refused, and the plain read below must not wait the
+/// full interactive timeout behind it.
+const POST_PAIRING_RELAY_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// What a peer answered to an encrypted `book_sync_request`.
+pub(crate) struct BookSyncAnswer {
+    /// The peer's whole peer-visible catalogue; empty when `unchanged`.
+    pub(crate) books: Vec<crate::models::Book>,
+    /// The peer's catalogue hash matches the one sent: nothing to store.
+    pub(crate) unchanged: bool,
+    pub(crate) catalog_hash: Option<String>,
+    /// The peer's avatar, as the JSON text stored on the peer row.
+    pub(crate) avatar_config: Option<String>,
+    pub(crate) library_name: Option<String>,
+}
+
+impl BookSyncAnswer {
+    pub(crate) fn from_payload(payload: &serde_json::Value) -> Self {
+        let unchanged = payload.get("status").and_then(|v| v.as_str()) == Some("unchanged");
+        let books = if unchanged {
+            Vec::new()
+        } else {
+            serde_json::from_value(payload.get("books").cloned().unwrap_or(json!([])))
+                .unwrap_or_default()
+        };
+        Self {
+            books,
+            unchanged,
+            catalog_hash: payload
+                .get("catalog_hash")
+                .and_then(|v| v.as_str().map(|s| s.to_string())),
+            avatar_config: payload
+                .get("avatar_config")
+                .and_then(|v| serde_json::to_string(v).ok())
+                .filter(|s| s != "null" && !s.is_empty()),
+            library_name: payload
+                .get("library_name")
+                .and_then(|v| v.as_str().map(|s| s.to_string())),
+        }
+    }
+}
+
+/// The catalogue hash to send with a `book_sync_request`, so the peer can
+/// answer the short "unchanged" instead of its whole catalogue.
+///
+/// The hash stays on the peer row when the cache is emptied (the peer
+/// turned library caching off, the stale-cache cleanup ran). Sending it
+/// then would get "unchanged" back and leave the cache empty for as long as
+/// the peer's catalogue does not move, so it is only sent while the cache
+/// holds books for this peer.
+pub(crate) async fn catalog_hash_to_send(
+    db: &DatabaseConnection,
+    peer: &peer::Model,
+) -> Option<String> {
+    let hash = peer.catalog_hash.clone()?;
+    let cached = peer_book::Entity::find()
+        .filter(peer_book::Column::PeerId.eq(peer.id))
+        .count(db)
+        .await
+        .unwrap_or(0);
+    (cached > 0).then_some(hash)
+}
+
 /// Internal sync function for background sync after connect
 pub(crate) async fn sync_peer_internal(
-    db: &DatabaseConnection,
+    state: &crate::infrastructure::AppState,
     peer_id: i32,
     peer_url: &str,
 ) -> Result<usize, String> {
+    let db = state.db();
     // Validate URL
     validate_url(peer_url).map_err(|e| format!("Invalid peer URL: {}", e))?;
 
@@ -347,40 +414,88 @@ pub(crate) async fn sync_peer_internal(
         return Ok(0); // Return 0 books cached
     }
 
-    // Fetch the full peer-visible catalog, wishlist entries included. The
-    // E2EE book_sync lane already delivers `owned = false` rows, and pruning
-    // them here on every plaintext full snapshot would make the peer's
-    // wishlist (the `wanted` flag behind the inverse wishlist marker)
-    // flicker in and out of the cache depending on which lane synced last.
-    // Non-owned, non-wanted rows (books the peer merely borrowed) are inert:
-    // the carousel hides `owned = false` and both wishlist joins ignore them.
-    let url = format!("{}/api/books", peer_url);
+    // The catalogue travels end-to-end encrypted when the peer answers on
+    // that lane, as in `sync_peer_by_url`: both sides hold each other's keys
+    // as soon as the pairing is done. The peer's public `GET /api/books` is
+    // only read when the encrypted lane gave no catalogue (no keys on the
+    // row, crypto not ready, a peer that has not registered us yet).
+    let request_payload = match catalog_hash_to_send(db, &stored_peer).await {
+        Some(hash) => json!({ "catalog_hash": hash }),
+        None => json!({}),
+    };
+    let encrypted = match super::messaging::try_send_e2ee_with_timeout(
+        state,
+        &stored_peer,
+        "book_sync_request",
+        request_payload,
+        POST_PAIRING_RELAY_WAIT,
+    )
+    .await
+    {
+        Ok(Some(Some(response))) => Some(BookSyncAnswer::from_payload(&response.payload)),
+        Ok(Some(None)) | Ok(None) => None,
+        Err(e) => {
+            tracing::info!("Background sync: encrypted lane unavailable for peer {peer_id}: {e}");
+            None
+        }
+    };
 
-    let response = client
-        .get(&url)
-        .send()
-        .await
-        .map_err(|e| format!("Failed to contact peer: {}", e))?;
+    let mut new_catalog_hash: Option<String> = None;
+    let count = match encrypted {
+        Some(answer) if answer.unchanged => {
+            // The cache already holds this catalogue: an upsert of the empty
+            // list the answer carries would drain it.
+            new_catalog_hash = answer.catalog_hash;
+            peer_book::Entity::find()
+                .filter(peer_book::Column::PeerId.eq(peer_id))
+                .count(db)
+                .await
+                .unwrap_or(0) as usize
+        }
+        Some(answer) => {
+            new_catalog_hash = answer.catalog_hash;
+            // The answer carries the peer's whole catalogue: a full snapshot.
+            upsert_peer_books_cache(db, peer_id, None, answer.books, true).await
+        }
+        None => {
+            // Fetch the full peer-visible catalog, wishlist entries included.
+            // The E2EE book_sync lane already delivers `owned = false` rows,
+            // and pruning them here on every plaintext full snapshot would
+            // make the peer's wishlist (the `wanted` flag behind the inverse
+            // wishlist marker) flicker in and out of the cache depending on
+            // which lane synced last. Non-owned, non-wanted rows (books the
+            // peer merely borrowed) are inert: the carousel hides
+            // `owned = false` and both wishlist joins ignore them.
+            let url = format!("{}/api/books", peer_url);
 
-    if !response.status().is_success() {
-        return Err("Peer returned error".to_string());
-    }
+            let response = client
+                .get(&url)
+                .send()
+                .await
+                .map_err(|e| format!("Failed to contact peer: {}", e))?;
 
-    // Parse response
-    #[derive(Deserialize)]
-    struct BooksResponse {
-        books: Vec<crate::models::Book>,
-    }
+            if !response.status().is_success() {
+                return Err("Peer returned error".to_string());
+            }
 
-    let data: BooksResponse = response
-        .json()
-        .await
-        .map_err(|_| "Invalid response format".to_string())?;
+            // Parse response
+            #[derive(Deserialize)]
+            struct BooksResponse {
+                books: Vec<crate::models::Book>,
+            }
 
-    // Upsert books cache (preserves first_seen_at for existing entries).
-    // `/api/books` returns the peer's full peer-visible catalog, so this is
-    // a complete snapshot: prune books the peer no longer lists.
-    let count = upsert_peer_books_cache(db, peer_id, None, data.books, true).await;
+            let data: BooksResponse = response
+                .json()
+                .await
+                .map_err(|_| "Invalid response format".to_string())?;
+
+            // Upsert books cache (preserves first_seen_at for existing
+            // entries). `/api/books` returns the peer's full peer-visible
+            // catalog, so this is a complete snapshot: prune books the peer
+            // no longer lists.
+            upsert_peer_books_cache(db, peer_id, None, data.books, true).await
+        }
+    };
 
     // Sync gamification stats if both sides have the module enabled
     sync_peer_gamification_stats(db, peer_id, peer_url, &client, shares_gamification).await;
@@ -419,6 +534,12 @@ pub(crate) async fn sync_peer_internal(
         }
         if let Some(ref avatar) = updated_avatar {
             active_peer.avatar_config = Set(Some(avatar.clone()));
+        }
+        // Same rule as `sync_peer_by_url`: keep the hash the responder sent
+        // so its next answer can be the short "unchanged" one.
+        if let Some(ref hash) = new_catalog_hash {
+            active_peer.catalog_hash = Set(Some(hash.clone()));
+            active_peer.last_catalog_sync = Set(Some(chrono::Utc::now().to_rfc3339()));
         }
         active_peer.last_seen = Set(Some(chrono::Utc::now().to_rfc3339()));
         active_peer.updated_at = Set(chrono::Utc::now().to_rfc3339());
@@ -1234,7 +1355,7 @@ pub async fn sync_peer_by_url(
     let mut e2ee_library_name: Option<String> = None;
     let mut sync_unchanged: bool = false;
     let mut new_catalog_hash: Option<String> = None;
-    let cached_catalog_hash = peer.catalog_hash.clone();
+    let cached_catalog_hash = catalog_hash_to_send(&db, &peer).await;
     let request_payload = match cached_catalog_hash.as_deref() {
         Some(h) => json!({ "catalog_hash": h }),
         None => json!({}),
@@ -1242,38 +1363,15 @@ pub async fn sync_peer_by_url(
     let books: Vec<crate::models::Book> =
         match try_send_e2ee(&state, &peer, "book_sync_request", request_payload).await {
             Ok(Some(Some(response_msg))) => {
-                // Extract avatar and library name for relay-only sync (5G fallback)
-                e2ee_avatar = response_msg
-                    .payload
-                    .get("avatar_config")
-                    .and_then(|v| serde_json::to_string(v).ok())
-                    .filter(|s| s != "null" && !s.is_empty());
-                e2ee_library_name = response_msg
-                    .payload
-                    .get("library_name")
-                    .and_then(|v| v.as_str().map(|s| s.to_string()));
-                new_catalog_hash = response_msg
-                    .payload
-                    .get("catalog_hash")
-                    .and_then(|v| v.as_str().map(|s| s.to_string()));
-
-                let status = response_msg.payload.get("status").and_then(|v| v.as_str());
-                if status == Some("unchanged") {
-                    // Catalog unchanged: keep the previous local cache
-                    // entries intact and skip the (now redundant) upsert.
-                    sync_unchanged = true;
-                    Vec::new()
-                } else {
-                    // Got encrypted book list
-                    serde_json::from_value(
-                        response_msg
-                            .payload
-                            .get("books")
-                            .cloned()
-                            .unwrap_or(json!([])),
-                    )
-                    .unwrap_or_default()
-                }
+                let answer = BookSyncAnswer::from_payload(&response_msg.payload);
+                // Avatar and library name for relay-only sync (5G fallback)
+                e2ee_avatar = answer.avatar_config;
+                e2ee_library_name = answer.library_name;
+                new_catalog_hash = answer.catalog_hash;
+                // Catalog unchanged: keep the previous local cache entries
+                // intact and skip the (now redundant) upsert.
+                sync_unchanged = answer.unchanged;
+                answer.books
             }
             Ok(Some(None)) => {
                 // E2EE sent but no response body (unexpected for sync)
@@ -1465,6 +1563,57 @@ mod added_at_tests {
             ..Default::default()
         };
         peer_book::Entity::insert(pb).exec(db).await.unwrap();
+    }
+
+    async fn set_catalog_hash(db: &DatabaseConnection, peer_id: i32, hash: &str) -> peer::Model {
+        let row = peer::Entity::find_by_id(peer_id)
+            .one(db)
+            .await
+            .unwrap()
+            .expect("peer row");
+        let mut active: peer::ActiveModel = row.into();
+        active.catalog_hash = Set(Some(hash.to_string()));
+        active.update(db).await.unwrap()
+    }
+
+    /// A hash kept on the row while the cache was emptied (the peer turned
+    /// caching off then on, or the stale-cache cleanup ran) must not be
+    /// sent: the peer would answer "unchanged" and the cache would stay
+    /// empty for as long as its catalogue does not move.
+    #[tokio::test]
+    async fn the_catalog_hash_is_not_sent_when_the_cache_is_empty() {
+        let db = setup().await;
+        let peer_id = insert_peer(&db).await;
+        let peer = set_catalog_hash(&db, peer_id, "abc123").await;
+
+        assert_eq!(catalog_hash_to_send(&db, &peer).await, None);
+    }
+
+    #[tokio::test]
+    async fn the_catalog_hash_is_sent_when_the_cache_holds_books() {
+        let db = setup().await;
+        let peer_id = insert_peer(&db).await;
+        let peer = set_catalog_hash(&db, peer_id, "abc123").await;
+        insert_peer_book(&db, peer_id, "42", "Martin Eden", None).await;
+
+        assert_eq!(
+            catalog_hash_to_send(&db, &peer).await.as_deref(),
+            Some("abc123")
+        );
+    }
+
+    #[tokio::test]
+    async fn no_catalog_hash_is_sent_before_a_first_sync() {
+        let db = setup().await;
+        let peer_id = insert_peer(&db).await;
+        insert_peer_book(&db, peer_id, "42", "Martin Eden", None).await;
+        let peer = peer::Entity::find_by_id(peer_id)
+            .one(&db)
+            .await
+            .unwrap()
+            .expect("peer row");
+
+        assert_eq!(catalog_hash_to_send(&db, &peer).await, None);
     }
 
     /// peer_book::Model → Book mapping must put remote_book_id into Book.id
@@ -2395,7 +2544,12 @@ mod plain_http_identity_gate_tests {
         let peer = insert_peer(&db, &server.uri(), Some(PEER_KEY), Some(PEER_UUID)).await;
         cache_book(&db, peer.id, "Kept").await;
 
-        let result = sync_peer_internal(&db, peer.id, &server.uri()).await;
+        let result = sync_peer_internal(
+            &crate::infrastructure::AppState::new(db.clone()),
+            peer.id,
+            &server.uri(),
+        )
+        .await;
 
         assert!(result.is_err(), "another library is not a successful sync");
         let row = reload(&db, peer.id).await;
@@ -2420,7 +2574,12 @@ mod plain_http_identity_gate_tests {
         let peer = insert_peer(&db, &server.uri(), Some(PEER_KEY), Some(PEER_UUID)).await;
         cache_book(&db, peer.id, "Kept").await;
 
-        let result = sync_peer_internal(&db, peer.id, &server.uri()).await;
+        let result = sync_peer_internal(
+            &crate::infrastructure::AppState::new(db.clone()),
+            peer.id,
+            &server.uri(),
+        )
+        .await;
 
         assert!(result.is_err(), "another library is not a successful sync");
         let row = reload(&db, peer.id).await;
@@ -2444,7 +2603,12 @@ mod plain_http_identity_gate_tests {
         let peer = insert_peer(&db, &server.uri(), Some(PEER_KEY), Some(PEER_UUID)).await;
         cache_book(&db, peer.id, "Gone From The Peer").await;
 
-        let result = sync_peer_internal(&db, peer.id, &server.uri()).await;
+        let result = sync_peer_internal(
+            &crate::infrastructure::AppState::new(db.clone()),
+            peer.id,
+            &server.uri(),
+        )
+        .await;
 
         assert_eq!(result, Ok(1));
         let row = reload(&db, peer.id).await;
@@ -2567,7 +2731,12 @@ mod plain_http_identity_gate_tests {
         mount_books(&server, "Peer Book").await;
         let peer = insert_peer(&db, &server.uri(), None, None).await;
 
-        let result = sync_peer_internal(&db, peer.id, &server.uri()).await;
+        let result = sync_peer_internal(
+            &crate::infrastructure::AppState::new(db.clone()),
+            peer.id,
+            &server.uri(),
+        )
+        .await;
 
         assert_eq!(result, Ok(1));
         assert_eq!(reload(&db, peer.id).await.name, "Renamed Peer");
@@ -2583,7 +2752,12 @@ mod plain_http_identity_gate_tests {
         let peer = insert_peer(&db, &server.uri(), Some(PEER_KEY), Some(PEER_UUID)).await;
         cache_book(&db, peer.id, "Kept").await;
 
-        let result = sync_peer_internal(&db, peer.id, &server.uri()).await;
+        let result = sync_peer_internal(
+            &crate::infrastructure::AppState::new(db.clone()),
+            peer.id,
+            &server.uri(),
+        )
+        .await;
 
         assert!(result.is_err());
         let row = reload(&db, peer.id).await;
@@ -2610,7 +2784,12 @@ mod plain_http_identity_gate_tests {
         let peer = insert_peer(&db, &server.uri(), Some(PEER_KEY), Some(PEER_UUID)).await;
         cache_book(&db, peer.id, "Kept").await;
 
-        let result = sync_peer_internal(&db, peer.id, &server.uri()).await;
+        let result = sync_peer_internal(
+            &crate::infrastructure::AppState::new(db.clone()),
+            peer.id,
+            &server.uri(),
+        )
+        .await;
 
         assert!(result.is_err());
         assert_eq!(reload(&db, peer.id).await.last_seen, None);
@@ -2650,7 +2829,12 @@ mod plain_http_identity_gate_tests {
         let peer = insert_peer(&db, &server.uri(), Some(PEER_KEY), Some(PEER_UUID)).await;
         cache_book(&db, peer.id, "Kept").await;
 
-        let result = sync_peer_internal(&db, peer.id, &server.uri()).await;
+        let result = sync_peer_internal(
+            &crate::infrastructure::AppState::new(db.clone()),
+            peer.id,
+            &server.uri(),
+        )
+        .await;
 
         assert!(result.is_err());
         assert_eq!(reload(&db, peer.id).await.name, "Trusted Peer");

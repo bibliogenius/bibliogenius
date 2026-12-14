@@ -1108,7 +1108,7 @@ async fn test_connect_stores_library_uuid_from_payload() {
             "/api/connect",
             axum::routing::post(rust_lib_app::api::peer::connect),
         )
-        .with_state(db.clone());
+        .with_state(rust_lib_app::infrastructure::AppState::new(db.clone()));
 
     let peer_uuid = "qr-library-uuid-12345";
     let payload = serde_json::json!({
@@ -1170,7 +1170,7 @@ async fn test_connect_stores_library_uuid_relay_only() {
             "/api/connect",
             axum::routing::post(rust_lib_app::api::peer::connect),
         )
-        .with_state(db.clone());
+        .with_state(rust_lib_app::infrastructure::AppState::new(db.clone()));
 
     let peer_uuid = "relay-peer-uuid-67890";
     let payload = serde_json::json!({
@@ -1240,7 +1240,7 @@ async fn test_connect_uuid_change_clears_cache() {
             "/api/connect",
             axum::routing::post(rust_lib_app::api::peer::connect),
         )
-        .with_state(db.clone());
+        .with_state(rust_lib_app::infrastructure::AppState::new(db.clone()));
 
     // First connect with uuid-v1 (relay-only to bypass SSRF validation)
     let payload_v1 = serde_json::json!({

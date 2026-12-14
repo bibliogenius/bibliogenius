@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use harness::Instance;
 use rust_lib_app::models::book::Book;
-use rust_lib_app::models::{copy, p2p_outgoing_request, relay_config};
+use rust_lib_app::models::{copy, installation_profile, p2p_outgoing_request, relay_config};
 use rust_lib_app::services::book_service;
 use rust_lib_app::services::catalog_notification::schedule_catalog_changed_notification;
 use rust_lib_app::services::hub_gate;
@@ -230,6 +230,147 @@ async fn the_same_change_notice_reaches_the_hub_once_the_gate_is_open() {
     assert!(
         seen.contains(&deposit),
         "with the gate open, the change notice was deposited in the lender's mailbox: {seen:?}"
+    );
+}
+
+/// The owner's opt-in that lets paired libraries keep a copy of the
+/// catalogue. Off by default: without it the sync after a pairing fetches
+/// no catalogue at all.
+async fn allow_library_caching(instance: &Instance) {
+    let now = chrono::Utc::now().to_rfc3339();
+    let modules = json!(["allow_library_caching"]).to_string();
+    match installation_profile::Entity::find_by_id(1)
+        .one(&instance.db)
+        .await
+        .expect("installation profile query")
+    {
+        Some(existing) => {
+            let mut active: installation_profile::ActiveModel = existing.into();
+            active.enabled_modules = Set(modules);
+            active.updated_at = Set(now);
+            active.update(&instance.db).await.expect("update profile");
+        }
+        None => {
+            installation_profile::ActiveModel {
+                id: Set(1),
+                profile_type: Set("individual".to_string()),
+                enabled_modules: Set(modules),
+                theme: Set(None),
+                avatar_config: Set(None),
+                api_keys: Set(None),
+                created_at: Set(now.clone()),
+                updated_at: Set(now),
+            }
+            .insert(&instance.db)
+            .await
+            .expect("insert profile");
+        }
+    }
+}
+
+/// The core starts a first sync on its own right after a pairing. Both
+/// sides hold each other's keys by then, so the lender's catalogue must
+/// travel end-to-end encrypted, not through its public `GET /api/books`.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn the_sync_that_follows_a_pairing_reads_the_catalogue_encrypted() {
+    let _hub = fake_hub().await;
+    hub_gate::set_open(false);
+    let logs = harness::logs();
+
+    let lender = Instance::start("lender").await;
+    let borrower = Instance::start("borrower").await;
+    allow_library_caching(&lender).await;
+    book_service::create_book(
+        &lender.db,
+        Book {
+            title: "Martin Eden".to_string(),
+            isbn: Some("9782264024848".to_string()),
+            owned: Some(true),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("create book on the lender");
+
+    logs.clear();
+    let lender_id = pair(&borrower, &lender, false).await;
+
+    logs.wait_for(
+        "E2EE: Received 'book_sync_request' from peer",
+        Duration::from_secs(5),
+    )
+    .await;
+    logs.wait_for("Background sync completed", Duration::from_secs(5))
+        .await;
+
+    let books = peer_books(&borrower, lender_id).await;
+    assert!(
+        find_title(&books, "Martin Eden").is_some(),
+        "the lender's book reached the borrower's cache: {books:?}"
+    );
+    assert!(
+        logs.line_with("List books request").is_none(),
+        "the lender's public catalogue route was read although the encrypted lane answered:\n{}",
+        logs.text()
+    );
+}
+
+/// Browsing a paired library whose address is given in another spelling
+/// than the stored one (a trailing slash here) still finds the peer row, so
+/// the pages must travel encrypted like any other page of a known peer.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn browsing_a_known_peer_by_another_spelling_of_its_address_stays_encrypted() {
+    let _hub = fake_hub().await;
+    hub_gate::set_open(false);
+    let logs = harness::logs();
+
+    let lender = Instance::start("lender").await;
+    let borrower = Instance::start("borrower").await;
+    book_service::create_book(
+        &lender.db,
+        Book {
+            title: "Martin Eden".to_string(),
+            isbn: Some("9782264024848".to_string()),
+            owned: Some(true),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("create book on the lender");
+    pair(&borrower, &lender, false).await;
+    tokio::time::sleep(BACKGROUND_SENDS).await;
+
+    logs.clear();
+    let (status, page) = call(
+        reqwest::Method::POST,
+        format!("{}/api/peers/proxy_search", borrower.url()),
+        Some(json!({
+            "peer_url": format!("{}/", lender.url()),
+            "query": "",
+            "page": 0,
+            "limit": 50,
+        })),
+    )
+    .await;
+
+    assert_eq!(status, 200, "browse: {page}");
+    let books = page["books"].as_array().cloned().unwrap_or_default();
+    assert!(
+        find_title(&books, "Martin Eden").is_some(),
+        "the lender's book is on the page: {page}"
+    );
+    assert!(
+        logs.line_with("E2EE: Received 'library_browse_request' from peer")
+            .is_some(),
+        "the page was not asked on the encrypted lane:\n{}",
+        logs.text()
+    );
+    assert!(
+        logs.line_with("List books request").is_none(),
+        "the lender's public catalogue route was read:\n{}",
+        logs.text()
     );
 }
 

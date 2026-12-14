@@ -487,7 +487,7 @@ impl Instance {
         }
         let app = Router::new()
             .route("/peers/connect", post(api::peer::connect))
-            .with_state(self.db.clone());
+            .with_state(self.state.clone());
         let json = self
             .owner_call(app, "POST", "/peers/connect", Some(scan))
             .await;

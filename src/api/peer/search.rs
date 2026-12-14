@@ -145,6 +145,85 @@ async fn plaintext_proxy_search(
     }
 }
 
+/// Browses or searches the library of a peer this device has a row for:
+/// the end-to-end encrypted lane first, the peer's public catalogue only as
+/// a fallback.
+async fn search_registered_peer(
+    state: &crate::infrastructure::AppState,
+    peer: peer::Model,
+    payload: &ProxySearchRequest,
+) -> axum::response::Response {
+    // Validate Peer URL (just in case it was modified in DB)
+    if let Err(e) = validate_url(&peer.url) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Invalid peer URL: {}", e) })),
+        )
+            .into_response();
+    }
+
+    // Paginated library browse via E2EE (empty query + page param)
+    if payload.query.is_empty() && payload.page.is_some() {
+        let page = payload.page.unwrap_or(0);
+        let limit = payload.limit.unwrap_or(20).min(50);
+        match try_send_e2ee(
+            state,
+            &peer,
+            "library_browse_request",
+            json!({ "page": page, "limit": limit }),
+        )
+        .await
+        {
+            Ok(Some(Some(response_msg))) => {
+                return (StatusCode::OK, Json(response_msg.payload)).into_response();
+            }
+            Ok(Some(None)) | Ok(None) | Err(_) => {
+                return plaintext_proxy_search(
+                    &peer.url,
+                    &payload.query,
+                    payload.page,
+                    payload.limit,
+                )
+                .await;
+            }
+        }
+    }
+
+    // Try E2EE path first (search is request-response: returns encrypted results)
+    match try_send_e2ee(
+        state,
+        &peer,
+        "search_request",
+        json!({ "query": payload.query }),
+    )
+    .await
+    {
+        Ok(Some(Some(response_msg))) => {
+            // Got encrypted search results
+            let results: Vec<crate::models::Book> = serde_json::from_value(
+                response_msg
+                    .payload
+                    .get("results")
+                    .cloned()
+                    .unwrap_or(json!([])),
+            )
+            .unwrap_or_default();
+            return (StatusCode::OK, Json(results)).into_response();
+        }
+        Ok(Some(None)) => {
+            // E2EE sent but no response body (unexpected for search)
+            return (StatusCode::OK, Json(Vec::<crate::models::Book>::new())).into_response();
+        }
+        Ok(None) => {} // Fallback to plaintext
+        Err(e) => {
+            tracing::warn!("E2EE proxy_search failed, falling back to plaintext: {}", e);
+        }
+    }
+
+    // 2. Legacy plaintext fallback
+    plaintext_proxy_search(&peer.url, &payload.query, payload.page, payload.limit).await
+}
+
 pub async fn proxy_search(
     State(state): State<crate::infrastructure::AppState>,
     Json(payload): Json<ProxySearchRequest>,
@@ -169,84 +248,16 @@ pub async fn proxy_search(
     };
 
     if let Some(peer) = peer {
-        // Validate Peer URL (just in case it was modified in DB)
-        if let Err(e) = validate_url(&peer.url) {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": format!("Invalid peer URL: {}", e) })),
-            )
-                .into_response();
-        }
-
-        // Paginated library browse via E2EE (empty query + page param)
-        if payload.query.is_empty() && payload.page.is_some() {
-            let page = payload.page.unwrap_or(0);
-            let limit = payload.limit.unwrap_or(20).min(50);
-            match try_send_e2ee(
-                &state,
-                &peer,
-                "library_browse_request",
-                json!({ "page": page, "limit": limit }),
-            )
-            .await
-            {
-                Ok(Some(Some(response_msg))) => {
-                    return (StatusCode::OK, Json(response_msg.payload)).into_response();
-                }
-                Ok(Some(None)) | Ok(None) | Err(_) => {
-                    return plaintext_proxy_search(
-                        &peer.url,
-                        &payload.query,
-                        payload.page,
-                        payload.limit,
-                    )
-                    .await;
-                }
-            }
-        }
-
-        // Try E2EE path first (search is request-response: returns encrypted results)
-        match try_send_e2ee(
-            &state,
-            &peer,
-            "search_request",
-            json!({ "query": payload.query }),
-        )
-        .await
-        {
-            Ok(Some(Some(response_msg))) => {
-                // Got encrypted search results
-                let results: Vec<crate::models::Book> = serde_json::from_value(
-                    response_msg
-                        .payload
-                        .get("results")
-                        .cloned()
-                        .unwrap_or(json!([])),
-                )
-                .unwrap_or_default();
-                return (StatusCode::OK, Json(results)).into_response();
-            }
-            Ok(Some(None)) => {
-                // E2EE sent but no response body (unexpected for search)
-                return (StatusCode::OK, Json(Vec::<crate::models::Book>::new())).into_response();
-            }
-            Ok(None) => {} // Fallback to plaintext
-            Err(e) => {
-                tracing::warn!("E2EE proxy_search failed, falling back to plaintext: {}", e);
-            }
-        }
-
-        // 2. Legacy plaintext fallback
-        return plaintext_proxy_search(&peer.url, &payload.query, payload.page, payload.limit)
-            .await;
+        return search_registered_peer(&state, peer, &payload).await;
     }
 
-    // Peer not in DB but URL provided (e.g. unsaved mDNS peer): direct plaintext fetch.
-    // SSRF defense (ADR-026): route through ensure_registered_peer_or_mdns with
+    // Peer not found under the exact address given. SSRF defense (ADR-026):
+    // route through ensure_registered_peer_or_mdns with
     // allow_unregistered_lan=true so the traversal is logged on the ssrf:mdns
     // tracing target. ensure_* also reconciles the trailing-slash discrepancy
-    // with the peer lookup above, so a DB hit via helper still routes through
-    // the enriched path instead of the unsaved branch.
+    // with the peer lookup above: a row found that way is a known peer. Only
+    // an address with no row at all (an unsaved mDNS peer, which has no keys
+    // here) is read over plain HTTP.
     if let Some(ref url) = payload.peer_url {
         let url = match peer_origin(url) {
             Ok(origin) => origin,
@@ -261,13 +272,9 @@ pub async fn proxy_search(
         let url = url.as_str();
         match ensure_registered_peer_or_mdns(db, url, true).await {
             Ok(Some(matched)) => {
-                return plaintext_proxy_search(
-                    &matched.url,
-                    &payload.query,
-                    payload.page,
-                    payload.limit,
-                )
-                .await;
+                // The address was written another way than on the row, but
+                // it is a peer we know: same lanes as above.
+                return search_registered_peer(&state, matched, &payload).await;
             }
             Ok(None) => {
                 return plaintext_proxy_search(url, &payload.query, payload.page, payload.limit)
