@@ -116,6 +116,19 @@ pub enum BackupError {
     DbHashMismatch,
     /// Migration replay on the restored DB failed.
     MigrationFailed(String),
+    /// The device is signed in to an account. Replacing its database would
+    /// rewind its clock under the floors the account's other devices hold,
+    /// and they would discard its later changes (ADR-042 §14). Merging into
+    /// it would write to replicated tables through a connection they refuse.
+    /// Sign out first.
+    AccountSignedIn,
+    /// The database to put in place has replicated tables, and this build
+    /// has no cr-sqlite to turn them back into plain ones.
+    ReplicatedTablesUnsupported,
+    /// The device is signed out, but the tables of its library are still
+    /// replicated: the teardown of its sign-out failed. A merge would be
+    /// refused row by row.
+    TablesStillReplicated,
 }
 
 impl std::fmt::Display for BackupError {
@@ -136,6 +149,18 @@ impl std::fmt::Display for BackupError {
             ),
             Self::DbHashMismatch => write!(f, "db_sha256 mismatch after decryption"),
             Self::MigrationFailed(msg) => write!(f, "migration replay failed: {msg}"),
+            Self::AccountSignedIn => write!(
+                f,
+                "account signed in: sign out of the account on this device before restoring"
+            ),
+            Self::TablesStillReplicated => write!(
+                f,
+                "the library is still set up for an account it has left; restart the app and try again"
+            ),
+            Self::ReplicatedTablesUnsupported => write!(
+                f,
+                "this library was saved while signed in to an account, and this version of the app cannot restore it"
+            ),
         }
     }
 }
@@ -883,7 +908,6 @@ pub async fn restore_backup(
             db_path.display()
         )));
     }
-
     // The pipeline mixes sync work (Argon2, AES-GCM, zip, file renames)
     // with async work (SeaORM migrations and crypto_keys ops). We run it
     // inline on the current runtime rather than splitting between
@@ -983,6 +1007,11 @@ pub async fn restore_from_rollback(
             db_path.display()
         )));
     }
+    let _plain_connections = plain_connections();
+    ensure_signed_out(db_path, false).await?;
+    // The file was set aside as it was: by an earlier version, that can be a
+    // library still signed in.
+    detach_account(rollback_path).await?;
     let rollback_owned = rollback_path.to_path_buf();
     let db_owned = db_path.to_path_buf();
     tokio::task::spawn_blocking(move || -> Result<(), BackupError> {
@@ -1018,6 +1047,8 @@ async fn restore_backup_inner(
     db_path: &Path,
     cover_dir: &Path,
 ) -> Result<RestoreSummary, BackupError> {
+    let _plain_connections = plain_connections();
+
     // 1. Pre-checks (manifest, format, schema, HMAC). No disk side-effects yet.
     let f = std::fs::File::open(archive_path)?;
     let mut zip = zip::ZipArchive::new(f)?;
@@ -1038,6 +1069,15 @@ async fn restore_backup_inner(
         return Err(e);
     }
     k_mac.zeroize(); // No longer needed past this point.
+
+    // Once the secret is known to open this archive, and before anything is
+    // written: a caller that signs the device out on this refusal must not do
+    // so for a mistyped secret. A merge writes into the tables in place, so
+    // they must be plain ones as well.
+    if let Err(e) = ensure_signed_out(db_path, mode == RestoreMode::Merge).await {
+        k_enc.zeroize();
+        return Err(e);
+    }
 
     // 2. Decrypt db.sqlite into a temp file inside the same dir as db_path so
     //    the eventual rename is atomic (single FS).
@@ -1130,6 +1170,12 @@ async fn apply_replace(
     local_library_uuid: Option<&str>,
     ts: &chrono::DateTime<chrono::Utc>,
 ) -> Result<RestoreSummary, BackupError> {
+    // 0. Take the archive's account off the tmp DB. First, because the
+    //    connections below load no cr-sqlite and could not write to
+    //    replicated tables; before the swap, so a failure leaves the live DB
+    //    untouched.
+    detach_account(tmp_db_path).await?;
+
     // 1. Migrate the tmp DB forward to the running schema_version. We do this
     //    BEFORE the swap so a migration failure leaves the live DB untouched.
     if manifest.schema_version < SCHEMA_VERSION {
@@ -1272,6 +1318,149 @@ async fn apply_merge(
 // -----------------------------------------------------------------------------
 // DB helpers (open ephemeral connection on a path)
 // -----------------------------------------------------------------------------
+
+/// Whether the database behind `db` holds an account session. A database
+/// older than the account has no table to ask.
+async fn has_account_session(db: &DatabaseConnection) -> Result<bool, BackupError> {
+    let table = db
+        .query_one(sea_orm::Statement::from_string(
+            db.get_database_backend(),
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'account_session'"
+                .to_owned(),
+        ))
+        .await?;
+    if table.is_none() {
+        return Ok(false);
+    }
+    crate::services::account_session_service::exists(db)
+        .await
+        .map_err(|e| BackupError::Db(e.to_string()))
+}
+
+/// Whether any table of the database behind `db` is a cr-sqlite CRR. The same
+/// probe as `crsqlite_crr::crrs_present`, which only exists in a cr-sqlite
+/// build: this one must also answer in a build that cannot demote them.
+async fn has_replicated_tables(db: &DatabaseConnection) -> Result<bool, BackupError> {
+    let row = db
+        .query_one(sea_orm::Statement::from_string(
+            db.get_database_backend(),
+            "SELECT 1 FROM sqlite_master \
+             WHERE type = 'table' AND name LIKE '%\\_\\_crsql\\_clock' ESCAPE '\\'"
+                .to_owned(),
+        ))
+        .await?;
+    Ok(row.is_some())
+}
+
+/// Refuse to restore over the database at `db_path` while it is signed in to
+/// an account.
+///
+/// A backup is a full copy of the database, cr-sqlite clocks included. Put
+/// back on a signed-in device, it rewinds that device's clock under the
+/// floors the account's other devices hold for it, and they discard its later
+/// changes without a trace (ADR-042 §14). The device signs out first; joining
+/// the account again gives it a new device id, hence fresh floors.
+///
+/// With `require_plain_tables`, also refuse a signed-out database whose
+/// tables are still replicated: a restore that writes into them (a merge)
+/// goes through a connection without cr-sqlite, every row is refused, and the
+/// merge would report a success that added nothing.
+///
+/// Fails closed: a database that cannot be read is not restored over.
+/// Keep cr-sqlite off the connections a restore opens. On the static build a
+/// process that started signed in keeps it registered after the sign-out the
+/// restore requires, and every connection opened here is on a plain database
+/// or one about to be demoted (which registers it for itself).
+#[cfg(feature = "crsqlite-static")]
+fn plain_connections() -> crate::infrastructure::crsqlite_static::Suspension {
+    crate::infrastructure::crsqlite_static::suspend()
+}
+
+/// Nothing to keep off: without the static build, cr-sqlite is loaded only
+/// on the connections that ask for it.
+#[cfg(not(feature = "crsqlite-static"))]
+fn plain_connections() -> NothingRegistered {
+    NothingRegistered
+}
+
+#[cfg(not(feature = "crsqlite-static"))]
+struct NothingRegistered;
+
+async fn ensure_signed_out(db_path: &Path, require_plain_tables: bool) -> Result<(), BackupError> {
+    let url = format!("sqlite://{}?mode=rw", db_path.display());
+    let db = sea_orm::Database::connect(&url).await?;
+    let state = async {
+        if has_account_session(&db).await? {
+            return Err(BackupError::AccountSignedIn);
+        }
+        if require_plain_tables && has_replicated_tables(&db).await? {
+            return Err(BackupError::TablesStillReplicated);
+        }
+        Ok(())
+    }
+    .await;
+    db.close().await?;
+    state
+}
+
+/// Take the account off the database at `path`, a file nothing else has open:
+/// demote its replicated tables to plain ones, then drop the account session
+/// and the lanes waiting to be applied.
+///
+/// The session of an archive must not come back with its library. It names a
+/// device id whose clock the other devices have seen further than the archive
+/// goes, and on another device its trousseau cannot even be opened.
+async fn detach_account(path: &Path) -> Result<(), BackupError> {
+    let url = format!("sqlite://{}?mode=rw", path.display());
+    let db = sea_orm::Database::connect(&url).await?;
+    let replicated = has_replicated_tables(&db).await;
+    db.close().await?;
+    if replicated? {
+        demote_replicated_tables(&url).await?;
+    }
+
+    let db = sea_orm::Database::connect(&url).await?;
+    let cleared = async {
+        // A table still replicated would make the next launch open this
+        // database in sync mode, with no session to explain it.
+        if has_replicated_tables(&db).await? {
+            return Err(BackupError::Db(
+                "the replicated tables could not be demoted".into(),
+            ));
+        }
+        if has_account_session(&db).await? {
+            crate::services::account_session_service::clear(&db)
+                .await
+                .map_err(|e| BackupError::Db(e.to_string()))?;
+        }
+        Ok::<(), BackupError>(())
+    }
+    .await;
+    db.close().await?;
+    cleared
+}
+
+/// Turn the replicated tables of the database at `url` back into plain ones,
+/// on a connection of its own that has cr-sqlite loaded.
+///
+/// cr-sqlite stays on that connection: this process is signed out, and its
+/// other connections are plain ones.
+#[cfg(any(feature = "crsqlite", feature = "crsqlite-static"))]
+async fn demote_replicated_tables(url: &str) -> Result<(), BackupError> {
+    use crate::infrastructure::crsqlite_crr::{finalize_and_close, teardown_crrs};
+
+    let db = crate::infrastructure::db::connect_crsqlite_once(url).await?;
+    let demoted = teardown_crrs(&db).await;
+    let closed = finalize_and_close(db).await;
+    demoted?;
+    closed?;
+    Ok(())
+}
+
+#[cfg(not(any(feature = "crsqlite", feature = "crsqlite-static")))]
+async fn demote_replicated_tables(_url: &str) -> Result<(), BackupError> {
+    Err(BackupError::ReplicatedTablesUnsupported)
+}
 
 /// Migrate the DB at `path` forward to `SCHEMA_VERSION`. Idempotent: each
 /// individual migration in `run_migrations` is guarded by `IF NOT EXISTS`

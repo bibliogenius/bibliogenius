@@ -44,12 +44,6 @@ pub async fn init_db(database_url: &str) -> Result<DatabaseConnection, DbErr> {
 /// subsystem, which must not load cr-sqlite into their transient connections.
 #[cfg(feature = "account_sync")]
 pub async fn init_db_account_sync(database_url: &str) -> Result<DatabaseConnection, DbErr> {
-    use sea_orm::{RuntimeErr, SqlxSqliteConnector};
-    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-    use std::str::FromStr;
-
-    let conn_err = |e: sqlx::Error| DbErr::Conn(RuntimeErr::Internal(e.to_string()));
-
     // Peek (a plain, read-only connection) whether this database is in account-sync
     // mode before deciding how to open it. Closed before the real pool opens so the
     // two never contend on the SQLite file lock.
@@ -69,27 +63,7 @@ pub async fn init_db_account_sync(database_url: &str) -> Result<DatabaseConnecti
     #[cfg(feature = "crsqlite-static")]
     crate::infrastructure::crsqlite_static::register();
 
-    let opts = SqliteConnectOptions::from_str(database_url).map_err(conn_err)?;
-
-    // Dynamic build (macOS dev/test, Windows ship): load the extension per
-    // connection. cr-sqlite's entry point is non-standard, so it must be named
-    // explicitly. Not needed on the static build, where the auto-extension above
-    // already applies to every connection.
-    #[cfg(all(feature = "crsqlite", not(feature = "crsqlite-static")))]
-    let opts = opts.extension_with_entrypoint(
-        crate::infrastructure::crsqlite_dynamic::vendored_extension_path(),
-        "sqlite3_crsqlite_init",
-    );
-
-    let pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .min_connections(1)
-        .idle_timeout(None)
-        .max_lifetime(None)
-        .connect_with(opts)
-        .await
-        .map_err(conn_err)?;
-    let db = SqlxSqliteConnector::from_sqlx_sqlite_pool(pool);
+    let db = open_crsqlite_pool(database_url).await?;
 
     // Migrations or CRR setup can fail (e.g. a half-applied schema). If they do,
     // release the cr-sqlite pool cleanly before returning: dropping a connection
@@ -108,6 +82,58 @@ pub async fn init_db_account_sync(database_url: &str) -> Result<DatabaseConnecti
     }
 
     Ok(db)
+}
+
+/// Open a cr-sqlite connection on a database this process does not run on (a
+/// file about to be restored), without leaving the extension registered for
+/// the connections the process opens afterwards.
+///
+/// Runs no migration and promotes no table. Retire the connection with
+/// [`crsqlite_crr::finalize_and_close`](crate::infrastructure::crsqlite_crr::finalize_and_close),
+/// never a bare `close`.
+#[cfg(any(feature = "crsqlite", feature = "crsqlite-static"))]
+pub(crate) async fn connect_crsqlite_once(database_url: &str) -> Result<DatabaseConnection, DbErr> {
+    // The pool opens its one connection before returning, and never another.
+    #[cfg(feature = "crsqlite-static")]
+    let _registration = crate::infrastructure::crsqlite_static::register_scoped();
+
+    open_crsqlite_pool(database_url).await
+}
+
+/// Open `database_url` on a pool pinned to ONE connection that loads cr-sqlite.
+/// cr-sqlite keeps per-connection state (site id, db version), so every
+/// statement must go through the same physical connection.
+///
+/// On the static build the caller registers the extension first.
+#[cfg(any(feature = "crsqlite", feature = "crsqlite-static"))]
+async fn open_crsqlite_pool(database_url: &str) -> Result<DatabaseConnection, DbErr> {
+    use sea_orm::{RuntimeErr, SqlxSqliteConnector};
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+    use std::str::FromStr;
+
+    let conn_err = |e: sqlx::Error| DbErr::Conn(RuntimeErr::Internal(e.to_string()));
+
+    let opts = SqliteConnectOptions::from_str(database_url).map_err(conn_err)?;
+
+    // Dynamic build (macOS dev/test, Windows ship): load the extension per
+    // connection. cr-sqlite's entry point is non-standard, so it must be named
+    // explicitly. Not needed on the static build, where the registered
+    // auto-extension applies to every connection.
+    #[cfg(all(feature = "crsqlite", not(feature = "crsqlite-static")))]
+    let opts = opts.extension_with_entrypoint(
+        crate::infrastructure::crsqlite_dynamic::vendored_extension_path(),
+        "sqlite3_crsqlite_init",
+    );
+
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .min_connections(1)
+        .idle_timeout(None)
+        .max_lifetime(None)
+        .connect_with(opts)
+        .await
+        .map_err(conn_err)?;
+    Ok(SqlxSqliteConnector::from_sqlx_sqlite_pool(pool))
 }
 
 /// Decide whether a database must be opened in account-sync (cr-sqlite) mode. True when:

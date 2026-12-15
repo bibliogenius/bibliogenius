@@ -279,6 +279,16 @@ impl FrbRollbackInfo {
     }
 }
 
+/// Refuse to swap the database while this process still holds an unlocked
+/// account session. The persisted session is checked by the swap itself;
+/// this covers a session that would outlive its row.
+fn ensure_no_account_session_in_memory(session: &Option<AccountSession>) -> Result<(), String> {
+    if session.is_some() {
+        return Err(crate::api::backup::BackupError::AccountSignedIn.to_string());
+    }
+    Ok(())
+}
+
 /// Parse `manifest.json` from a `.bgbackup` file without unlocking. Used by
 /// the wizard preview step.
 pub async fn read_manifest_ffi(archive_path: String) -> Result<FrbBackupManifestPreview, String> {
@@ -310,6 +320,11 @@ pub async fn read_manifest_ffi(archive_path: String) -> Result<FrbBackupManifest
 /// Replace path can detect a same-device restore and keep `crypto_keys`
 /// intact (ADR-037 §5). `None` falls back to the cross-device behaviour
 /// (wipe identity unless full clone-mode).
+///
+/// Refused, in either mode, while the device is signed in to an account (the
+/// error text starts with `account signed in`): the caller signs out, then
+/// calls again. That refusal comes only once the secret is known to open the
+/// archive, so a mistyped secret never costs the user their session.
 pub async fn restore_backup_ffi(
     archive_path: String,
     secret_bytes: Vec<u8>,
@@ -330,17 +345,40 @@ pub async fn restore_backup_ffi(
 
     let secret_owned: Zeroizing<Vec<u8>> = Zeroizing::new(secret_bytes);
 
-    let summary = crate::api::backup::restore_backup(
-        Path::new(&archive_path),
-        &secret_owned,
-        restore_mode,
-        restore_identity,
-        local_library_uuid,
-        Path::new(&db_path),
-        Path::new(&cover_dir),
-    )
-    .await
+    // Held across the swap: a sync cycle takes the same lock, so none can
+    // start, or still be writing, while the file is replaced. An enrollment
+    // stores its session row before it takes this lock: the restore's own
+    // check of that row is what stops the restore, not this lock.
+    let mut session = ACCOUNT_SESSION.lock().await;
+
+    let restore = || {
+        crate::api::backup::restore_backup(
+            Path::new(&archive_path),
+            &secret_owned,
+            restore_mode,
+            restore_identity,
+            local_library_uuid.clone(),
+            Path::new(&db_path),
+            Path::new(&cover_dir),
+        )
+    };
+    let summary = match restore().await {
+        // A sign-out left the tables replicated (its teardown is
+        // best-effort). The refusal comes once the secret is known to open
+        // the archive and before any write: demote them on the connection
+        // that can, then restore.
+        Err(crate::api::backup::BackupError::TablesStillReplicated) => {
+            let db = db().ok_or("Database not initialized")?;
+            crate::services::account_session_service::demote_tables_left_replicated(db).await?;
+            restore().await
+        }
+        other => other,
+    }
     .map_err(|e| e.to_string())?;
+
+    // The restore went through, so no session is stored: none may outlive it
+    // in memory either.
+    session.take();
 
     Ok(FrbRestoreSummary::from_summary(summary))
 }
@@ -359,12 +397,15 @@ pub async fn list_available_rollbacks_ffi(db_path: String) -> Result<Vec<FrbRoll
 }
 
 /// Swap a rollback file back into the live DB. Same restart constraint as
-/// `restore_backup_ffi`.
+/// `restore_backup_ffi`, and the same refusal while signed in to an account.
 pub async fn restore_from_rollback_ffi(
     rollback_path: String,
     db_path: String,
 ) -> Result<(), String> {
     use std::path::Path;
+    // Held across the swap, as in `restore_backup_ffi`.
+    let session = ACCOUNT_SESSION.lock().await;
+    ensure_no_account_session_in_memory(&session)?;
     crate::api::backup::restore_from_rollback(Path::new(&rollback_path), Path::new(&db_path))
         .await
         .map_err(|e| e.to_string())

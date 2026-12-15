@@ -273,8 +273,18 @@ pub(crate) async fn ensure_reset_stays_local(db: &DatabaseConnection) -> Result<
                 .to_string(),
         );
     }
+    demote_tables_left_replicated(db)
+        .await
+        .map_err(|e| format!("{e}: the reset would reach the account's other devices"))
+}
+
+/// Demote the replicated tables a sign-out left behind: its teardown is
+/// best-effort, and a device whose teardown failed has no session but still
+/// has CRRs. `db` must be the connection the app runs on, the one that has
+/// cr-sqlite loaded in that state. An error when some remain replicated.
+pub(crate) async fn demote_tables_left_replicated(db: &DatabaseConnection) -> Result<(), String> {
     // CRRs exist only in a cr-sqlite build: elsewhere a replicated table cannot
-    // be written at all, so the reset fails before it could record anything.
+    // be written at all, so there is nothing to demote.
     #[cfg(any(feature = "crsqlite", feature = "crsqlite-static"))]
     {
         use crate::infrastructure::crsqlite_crr::{crrs_present, teardown_crrs};
@@ -284,19 +294,17 @@ pub(crate) async fn ensure_reset_stays_local(db: &DatabaseConnection) -> Result<
                 .map_err(|e| format!("Cannot inspect the replicated tables: {e}"))
         };
         if still_replicated().await? {
-            tracing::warn!("Replicated tables still present before a reset, demoting them again");
+            tracing::warn!("Replicated tables left by a sign-out, demoting them again");
             if let Err(e) = teardown_crrs(db).await {
-                tracing::warn!("CRR teardown before reset failed: {e}");
+                tracing::warn!("CRR teardown retry failed: {e}");
             }
             if still_replicated().await? {
-                return Err(
-                    "The replicated tables could not be demoted: the reset would reach the \
-                     account's other devices"
-                        .to_string(),
-                );
+                return Err("The replicated tables could not be demoted".to_string());
             }
         }
     }
+    #[cfg(not(any(feature = "crsqlite", feature = "crsqlite-static")))]
+    let _ = db;
     Ok(())
 }
 
