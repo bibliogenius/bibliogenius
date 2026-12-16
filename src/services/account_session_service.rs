@@ -14,7 +14,7 @@
 //! module. The device-local key is zeroized immediately after use (A1), and nothing here
 //! is ever logged (A2).
 
-use sea_orm::{ConnectionTrait, DatabaseConnection, Statement};
+use sea_orm::{ConnectionTrait, DatabaseConnection, DbErr, Statement, TransactionTrait};
 
 use crate::crypto::account_keys::AccountKeyBundle;
 use crate::crypto::encryption::{derive_key_from_password, generate_salt, zeroize_key};
@@ -86,6 +86,10 @@ async fn derive_device_local_key(
 /// Persist (or replace) the account session, sealing the trousseau at rest under the
 /// `Argon2(library_uuid)` device-local key. One session per device (singleton row): any
 /// previous session is overwritten.
+///
+/// Every way into an account ends here (sign-up, passphrase, sealed pairing), so this is
+/// also where the positions that do not outlive a join are reset, in the same transaction:
+/// see [`reset_join_cursors`].
 pub async fn persist(
     db: &DatabaseConnection,
     library_uuid: &str,
@@ -102,8 +106,15 @@ pub async fn persist(
     zeroize_key(&mut key);
     let sealed = sealed?;
 
-    db.execute(Statement::from_sql_and_values(
-        db.get_database_backend(),
+    let txn = db
+        .begin()
+        .await
+        .map_err(|e| SessionStoreError::Storage(e.to_string()))?;
+    reset_join_cursors(&txn, account_id)
+        .await
+        .map_err(|e| SessionStoreError::Storage(e.to_string()))?;
+    txn.execute(Statement::from_sql_and_values(
+        txn.get_database_backend(),
         "INSERT INTO account_session (id, account_id, email, device_id, encrypted_bundle, salt) \
          VALUES (0, ?, ?, ?, ?, ?) \
          ON CONFLICT(id) DO UPDATE SET \
@@ -120,6 +131,34 @@ pub async fn persist(
     ))
     .await
     .map_err(|e| SessionStoreError::Storage(e.to_string()))?;
+    txn.commit()
+        .await
+        .map_err(|e| SessionStoreError::Storage(e.to_string()))
+}
+
+/// Forget how far this device had pushed to `account_id`, and how far it had received from
+/// each of its other devices.
+///
+/// Signing out demotes the replicated tables and joining promotes them again, which
+/// restarts the cr-sqlite clock. A push watermark kept from before then sits above the new
+/// clock, and what was changed in between is never pushed, with no error. The per-peer
+/// cursors go too, so that the device asks its peers for everything again.
+///
+/// `registry_seq` and the per-lane floors stay: they reject replays, and must survive a
+/// re-enrollment. The hub's pull cursor counts in the hub's own sequence, which a join does
+/// not restart.
+async fn reset_join_cursors<C: ConnectionTrait>(db: &C, account_id: &str) -> Result<(), DbErr> {
+    for sql in [
+        "UPDATE account_sync_state SET push_version = 0 WHERE account_id = ?",
+        "DELETE FROM account_peer_cursor WHERE account_id = ?",
+    ] {
+        db.execute(Statement::from_sql_and_values(
+            db.get_database_backend(),
+            sql,
+            [account_id.into()],
+        ))
+        .await?;
+    }
     Ok(())
 }
 
@@ -394,6 +433,77 @@ mod tests {
         assert_eq!(loaded.account_id, "acct-2");
         assert_eq!(loaded.device_id, "dev-b");
         assert_eq!(loaded.bundle.account_auth_pk(), second.account_auth_pk());
+    }
+
+    /// Joining an account restarts the cr-sqlite clock, so the positions counted in it are
+    /// reset for that account. What rejects a replay stays.
+    #[tokio::test]
+    async fn persist_resets_the_cursors_of_the_joined_account_only() {
+        use crate::services::account_sync_engine::{DbSyncStateStore, PeerCursor, SyncStateStore};
+
+        let db = setup_db().await;
+        let store = DbSyncStateStore::new(db.clone());
+        let peer = PeerCursor {
+            row_version: 12,
+            cover_hlc: 34,
+        };
+        for account in ["acct-1", "acct-2"] {
+            store.set_push_version(account, 40).await.unwrap();
+            store.set_pull_cursor(account, 50).await.unwrap();
+            store.set_registry_seq(account, 3).await.unwrap();
+            store.set_peer_cursor(account, "devB", peer).await.unwrap();
+            store
+                .set_lane_hlc(account, "oid-1", "devB", 7)
+                .await
+                .unwrap();
+        }
+
+        let bundle = AccountKeyBundle::generate();
+        persist(&db, "u", "acct-1", "r@e.org", "dev-a", &bundle)
+            .await
+            .unwrap();
+
+        assert_eq!(store.push_version("acct-1").await.unwrap(), 0);
+        assert_eq!(
+            store.peer_cursor("acct-1", "devB").await.unwrap(),
+            PeerCursor::default()
+        );
+        assert_eq!(store.pull_cursor("acct-1").await.unwrap(), 50);
+        assert_eq!(store.registry_seq("acct-1").await.unwrap(), 3);
+        assert_eq!(store.lane_hlc("acct-1", "oid-1", "devB").await.unwrap(), 7);
+
+        assert_eq!(store.push_version("acct-2").await.unwrap(), 40);
+        assert_eq!(store.peer_cursor("acct-2", "devB").await.unwrap(), peer);
+    }
+
+    /// The reset and the session are written together: a join that fails leaves the device
+    /// with the session and the positions it had.
+    #[tokio::test]
+    async fn persist_keeps_the_cursors_when_the_session_is_not_written() {
+        use crate::services::account_sync_engine::{DbSyncStateStore, PeerCursor, SyncStateStore};
+
+        let db = setup_db().await;
+        let store = DbSyncStateStore::new(db.clone());
+        let peer = PeerCursor {
+            row_version: 12,
+            cover_hlc: 34,
+        };
+        store.set_push_version("acct-1", 40).await.unwrap();
+        store.set_peer_cursor("acct-1", "devB", peer).await.unwrap();
+        db.execute_unprepared(
+            "CREATE TRIGGER refuse_session BEFORE INSERT ON account_session \
+             BEGIN SELECT RAISE(ABORT, 'refused'); END",
+        )
+        .await
+        .unwrap();
+
+        let bundle = AccountKeyBundle::generate();
+        let joined = persist(&db, "u", "acct-1", "r@e.org", "dev-a", &bundle).await;
+
+        assert!(matches!(joined, Err(SessionStoreError::Storage(_))));
+        assert!(!exists(&db).await.unwrap());
+        assert_eq!(store.push_version("acct-1").await.unwrap(), 40);
+        assert_eq!(store.peer_cursor("acct-1", "devB").await.unwrap(), peer);
     }
 
     #[tokio::test]

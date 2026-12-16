@@ -4179,9 +4179,23 @@ mod tests {
                 .await
                 .unwrap();
         }
-        // What joining the account again does, restart included: the tables are
-        // promoted again. The caller then syncs under a new device id.
-        pub(super) async fn join_again(eng: &CrSqliteMergeEngine) {
+        // What joining the account again does, restart included: the session is
+        // written under a new device id, then the tables are promoted again. The
+        // caller then syncs under that device id.
+        pub(super) async fn join_again(
+            eng: &CrSqliteMergeEngine,
+            bundle: &crate::crypto::account_keys::AccountKeyBundle,
+        ) {
+            crate::services::account_session_service::persist(
+                eng.db(),
+                "lib-b",
+                "acct-1",
+                "r@e.org",
+                "devB2",
+                bundle,
+            )
+            .await
+            .unwrap();
             crate::infrastructure::crsqlite_crr::setup_crrs(eng.db())
                 .await
                 .unwrap();
@@ -4330,8 +4344,8 @@ mod tests {
     // sign out, restore, join the account again. A backup taken while signed in
     // brings the session back with it, so the user signs out once more on the
     // restored database, then joins again and gets a new device id. The other
-    // devices hold no floor for that id; what remains from the backup is the
-    // push watermark, while the promotion restarts the clock.
+    // devices hold no floor for that id. The promotion restarts the clock, and
+    // joining resets the push watermark the backup brought back.
     //
     // Returns what A and B hold at the end, and the clocks seen on the way.
     #[cfg(feature = "crsqlite")]
@@ -4391,7 +4405,7 @@ mod tests {
         let state_b = DbSyncStateStore::new(eng_b.db().clone());
         let clock_restored = eng_b.local_version().await.unwrap();
         sign_out(&eng_b).await;
-        join_again(&eng_b).await;
+        join_again(&eng_b, &bundle).await;
         let clock_joined = eng_b.local_version().await.unwrap();
         let watermark = state_b.push_version("acct-1").await.unwrap();
 
@@ -4418,7 +4432,7 @@ mod tests {
         let on_b = books(&eng_b).await;
         let clocks = format!(
             "clock of the restored file {clock_restored}, after joining again {clock_joined}, \
-             after the edit {clock_edited}; push watermark kept from the backup {watermark}"
+             after the edit {clock_edited}; push watermark after joining again {watermark}"
         );
         eng_a.finalize().await.unwrap();
         eng_b.finalize().await.unwrap();
@@ -4427,7 +4441,7 @@ mod tests {
 
     #[cfg(feature = "crsqlite")]
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "known defect: joining again restarts the clock under a push watermark that stays"]
+    #[ignore = "known defect: joining again restarts the column versions, so the edit is pushed but loses"]
     async fn real_crsqlite_a_device_restored_then_joined_again_converges_edit_first() {
         let (on_a, on_b, clocks) = restore_then_join_again(true).await;
         let edit = ("book-1".to_owned(), "edited after the restore".to_owned());
@@ -4454,7 +4468,6 @@ mod tests {
     // others once it joins the account again.
     #[cfg(feature = "crsqlite")]
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "known defect: joining again restarts the clock under a push watermark that stays"]
     async fn real_crsqlite_changes_made_signed_out_reach_the_peers_after_joining_again() {
         use file_device::*;
 
@@ -4482,7 +4495,7 @@ mod tests {
         sign_out(&eng_b).await;
         set_title(&eng_b, "book-1", "edited while signed out").await;
         add_book(&eng_b, "book-2", "added while signed out").await;
-        join_again(&eng_b).await;
+        join_again(&eng_b, &bundle).await;
         let clock_joined = eng_b.local_version().await.unwrap();
         let watermark = state_b.push_version("acct-1").await.unwrap();
 
@@ -4500,7 +4513,7 @@ mod tests {
         assert!(
             on_a == on_b,
             "both devices must hold the same books; A holds {on_a:?}, B holds {on_b:?} \
-             (clock after joining again {clock_joined}, push watermark kept {watermark})"
+             (after joining again: clock {clock_joined}, push watermark {watermark})"
         );
 
         eng_a.finalize().await.unwrap();
