@@ -2093,7 +2093,7 @@ pub async fn run_migrations(db: &DatabaseConnection) -> Result<(), DbErr> {
     // Migration 078: Stable per-row identifiers (UUID v7) for the replicated
     // entities. Local INTEGER PKs are device-local and cannot correlate
     // the same row across devices — the root cause of the op-replay failure
-    // (ADR-011) and a hard prerequisite of the hub E2EE-sync epic (decision D3).
+    // (ADR-011) and a hard prerequisite of account sync through the hub (ADR-044).
     //
     // Purely additive: add a nullable `uuid TEXT`, backfill existing rows, and
     // enforce uniqueness via an index. Integer PKs and FKs are intentionally

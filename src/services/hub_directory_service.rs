@@ -2081,7 +2081,7 @@ impl HubDirectoryService {
         mode: &CoverSendMode<'_>,
     ) -> Result<CoverUpload, CoverUploadFailure> {
         let sent_as = mode.sent_as();
-        // `books.cover_url` is replicated raw across devices (ADR-011), so its
+        // `books.cover_url` is replicated raw across devices (account sync, ADR-044), so its
         // value is not necessarily one this device wrote: a paired device can
         // store any readable path there, and these bytes are POSTed to the hub
         // for every follower to fetch. Refusing `..` only covers half of that

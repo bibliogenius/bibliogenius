@@ -154,11 +154,11 @@ pub fn resolve_single(
 /// A device's own custom covers are always named `<book_id>.jpg`, so the
 /// re-base uses the current `book_id` — never the stored basename. Guarding on
 /// `basename == "<book_id>.jpg"` rebases only this device's own canonical
-/// cover; a path carried over from another device (multi-device sync, ADR-011,
-/// stores raw paths with the SOURCE id under a fresh local id) has a
-/// mismatched basename and is returned untouched, so it is never mapped onto
-/// an unrelated local cover. Re-basing onto a single component is also
-/// traversal-safe by construction.
+/// cover; a path carried over from another device (the removed
+/// device-to-device sync of ADR-011 stored raw paths with the SOURCE id under
+/// a fresh local id, and such rows can remain) has a mismatched basename and
+/// is returned untouched, so it is never mapped onto an unrelated local cover.
+/// Re-basing onto a single component is also traversal-safe by construction.
 ///
 /// On macOS/Android the data directory is keyed by a fixed bundle id, so the
 /// re-based path is identical to the stored one: no behavior change there.
@@ -198,7 +198,7 @@ pub fn resolve_local_cover_read_path(
 /// The on-disk path of a book's OWN local custom cover in app mode:
 /// `<covers_dir>/<book_id>.jpg`.
 ///
-/// `books.cover_url` replicates raw across devices (ADR-011), so the stored
+/// `books.cover_url` replicates raw across devices (account sync, ADR-044), so the stored
 /// value is not necessarily one this device wrote: a paired device can put any
 /// readable path there. Nothing in app mode may therefore let that value decide
 /// where a read, or even a stat, happens. The location is derived from the
@@ -741,7 +741,7 @@ mod tests {
     }
 
     /// The mirror of `an_absolute_path_outside_the_covers_dir_is_never_read` on
-    /// the read side. `cover_url` replicates raw (ADR-011), so a paired device
+    /// the read side. `cover_url` replicates raw (account sync, ADR-044), so a paired device
     /// can point it at any readable file. That file is not this book's cover:
     /// the upload derives its path and will never send those bytes, so treating
     /// the decoy's existence as "the cover is here" would advertise a hub URL

@@ -1,9 +1,10 @@
 //! Centralized stable-identifier generation.
 //!
 //! Every replicated entity (`books`, `copies`, `authors`, `contacts`, `tags`,
-//! `loans`) carries a stable `uuid` that is valid across devices. The hub
-//! E2EE-sync epic (ADR-011 root cause, decisions D3/D6) merges rows by this
-//! identifier, so it must be generated in exactly one place.
+//! `loans`) carries a stable `uuid` that is valid across devices. Account sync
+//! through the hub (ADR-044) merges rows by this identifier, so it must be
+//! generated in exactly one place. Device-local integer ids were the root cause
+//! of the op-replay failures of the removed device-to-device sync (ADR-011).
 //!
 //! We use UUID **v7**: time-ordered, which keeps freshly created rows roughly
 //! sortable (useful for debugging and as a natural ordering hint for the

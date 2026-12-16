@@ -106,8 +106,8 @@ pub struct DirectTransport {
 
 impl DirectTransport {
     /// Default per-request timeout. Kept short so the peer-sync path fails fast
-    /// and falls back to relay. Interactive flows without a relay fallback
-    /// (device sync) override this via [`Self::new_with_timeout`].
+    /// and falls back to relay. A caller that needs a longer bound can use
+    /// [`Self::new_with_timeout`].
     const DEFAULT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
     pub fn new(crypto_service: Arc<CryptoService<SqliteNonceStore>>) -> Self {
@@ -115,10 +115,8 @@ impl DirectTransport {
     }
 
     /// Build a transport with a caller-chosen total request timeout (covers
-    /// connect + send + awaiting the peer's response). Device sync needs a
-    /// generous bound: on a never-synced device the receiver's round-trip
-    /// (store remote ops, collect + enrich local ops, seal) easily exceeds the
-    /// 3s peer-sync default, and that path has no relay fallback.
+    /// connect + send + awaiting the peer's response), for interactive flows
+    /// that have no relay fallback and may exceed the 3s peer-sync default.
     pub fn new_with_timeout(
         crypto_service: Arc<CryptoService<SqliteNonceStore>>,
         timeout: std::time::Duration,
