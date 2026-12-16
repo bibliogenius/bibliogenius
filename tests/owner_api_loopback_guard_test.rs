@@ -5,15 +5,16 @@
 //! personal data and mutate the library, yet took no credential.
 //!
 //! The fix splits the router in two on the one listener:
-//!   - a PUBLIC allow-list (catalogue reads + peer receivers) stays reachable
-//!     from any host, exactly as the P2P design needs;
+//!   - a PUBLIC allow-list (handshake + peer receivers) stays reachable from any
+//!     host, exactly as the P2P design needs;
 //!   - every OWNER route sits behind a loopback guard (loopback source AND no
 //!     browser `Origin`, reusing the mechanism that already protects the MCP
 //!     endpoint), so only the local native client reaches it.
 //!
 //! These tests pin both halves: the owner surface rejects a non-loopback caller
-//! (and a loopback browser page), while a peer still reaches the catalogue and
-//! the handshake/receiver routes.
+//! (and a loopback browser page), while a peer still reaches the handshake and
+//! receiver routes. The catalogue reads have their own gate, pinned by
+//! `catalogue_gate_test`.
 
 use axum::body::Body;
 use axum::extract::ConnectInfo;
@@ -221,38 +222,7 @@ async fn contacts_list_is_served_to_the_native_client_on_loopback() {
     );
 }
 
-// ── Public surface: a peer still reaches the catalogue and the receivers ─────
-
-#[tokio::test]
-async fn the_catalogue_list_stays_reachable_from_the_lan() {
-    let db = setup_db().await;
-    insert_public_book(&db, "Public Book").await;
-    let status = status_of(db, "GET", "/books", Some(LAN_PEER.parse().unwrap()), None).await;
-    assert_eq!(
-        status,
-        StatusCode::OK,
-        "a peer must still browse the shared catalogue"
-    );
-}
-
-#[tokio::test]
-async fn a_single_catalogue_entry_stays_reachable_from_the_lan() {
-    let db = setup_db().await;
-    let id = insert_public_book(&db, "Public Book").await;
-    let status = status_of(
-        db,
-        "GET",
-        &format!("/books/{id}"),
-        Some(LAN_PEER.parse().unwrap()),
-        None,
-    )
-    .await;
-    assert_eq!(
-        status,
-        StatusCode::OK,
-        "a public book detail (redacted) must stay reachable to a peer"
-    );
-}
+// ── Public surface: a peer still reaches the handshake and the receivers ─────
 
 #[tokio::test]
 async fn the_config_handshake_stays_reachable_from_the_lan() {
@@ -267,14 +237,14 @@ async fn the_config_handshake_stays_reachable_from_the_lan() {
 
 #[tokio::test]
 async fn a_peer_receiver_is_not_blocked_by_the_guard() {
-    // `POST /peers/search` is a receiver a remote peer posts to. The guard must
+    // `POST /peers/request` is a receiver a remote peer posts to. The guard must
     // not turn it away; the handler may answer 200/400 depending on the body,
     // but never 403 from the loopback guard.
     let db = setup_db().await;
     let status = status_of(
         db,
         "POST",
-        "/peers/search",
+        "/peers/request",
         Some(LAN_PEER.parse().unwrap()),
         None,
     )
@@ -282,14 +252,14 @@ async fn a_peer_receiver_is_not_blocked_by_the_guard() {
     assert_ne!(
         status,
         StatusCode::FORBIDDEN,
-        "a peer must still reach the search receiver"
+        "a peer must still reach the loan request receiver"
     );
 }
 
 #[tokio::test]
 async fn a_write_to_the_catalogue_detail_path_is_still_guarded() {
-    // `/books/:id` is a split path: GET is public, PUT/DELETE are owner-only.
-    // Prove the write side is guarded even though the read side is public.
+    // `/books/:id` is a split path: GET is a catalogue read, PUT/DELETE are
+    // owner-only. Prove the write side keeps the owner guard.
     let db = setup_db().await;
     let id = insert_public_book(&db, "Public Book").await;
     let status = status_of(

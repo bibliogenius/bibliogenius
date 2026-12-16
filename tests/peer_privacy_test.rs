@@ -6,8 +6,8 @@
 //! reading timestamps) — to ANY unauthenticated caller on the LAN. This
 //! leaks personal data to strangers on shared WiFi.
 //!
-//! Decision: keep the endpoints publicly reachable (browse-before-pairing
-//! UX, mDNS discovery preserved per ADR-026), but:
+//! The network reaches these endpoints only when the owner opted in (ADR-051,
+//! pinned by `catalogue_gate_test`). Once it does:
 //! - Redact personal fields from the response when no valid JWT is present.
 //! - Filter out `private=true` books from unauthenticated responses.
 //!

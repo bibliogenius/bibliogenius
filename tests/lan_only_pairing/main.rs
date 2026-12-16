@@ -612,3 +612,43 @@ async fn an_address_carrying_more_than_its_origin_reaches_the_peer_at_its_origin
         .expect("neighbour requests");
     assert_eq!(received.len(), 1, "the neighbour received the request");
 }
+
+/// A neighbour that keeps its catalogue closed until paired answers with its
+/// own error code. The proxy forwards it, so the app can say so instead of
+/// showing an empty library; any other refusal stays a plain peer error.
+///
+/// The neighbour is played by a mock: between two instances on 127.0.0.1 the
+/// catalogue is always open, since the gate recognises this device by its
+/// loopback address.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn the_preview_of_a_closed_catalogue_says_why() {
+    let _hub = fake_hub().await;
+    hub_gate::set_open(false);
+    let borrower = Instance::start("borrower").await;
+
+    for (refusal, expected_status, expected_error) in [
+        ("catalogue_not_shared", 403, "catalogue_not_shared"),
+        ("something else", 502, "Peer returned an error"),
+    ] {
+        let neighbour = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(403).set_body_json(json!({ "error": refusal })))
+            .mount(&neighbour)
+            .await;
+
+        let (status, answer) = call(
+            reqwest::Method::POST,
+            format!("{}/api/peers/proxy_search", borrower.url()),
+            Some(json!({
+                "peer_url": neighbour.uri(),
+                "query": "",
+                "page": 0,
+                "limit": 20,
+            })),
+        )
+        .await;
+        assert_eq!(status, expected_status, "{refusal}: {answer}");
+        assert_eq!(answer["error"], expected_error, "{refusal}");
+    }
+}

@@ -4,6 +4,7 @@ pub mod author;
 pub mod backup;
 pub mod batch;
 pub mod books;
+mod catalogue_gate;
 pub mod chat;
 pub mod collections;
 pub mod contact;
@@ -55,7 +56,7 @@ pub fn api_router_with_state(state: AppState) -> Router {
     let tracker = view_counter::ViewCooldownTracker::new();
     let db_for_views = state.db().clone();
 
-    build_routes()
+    build_routes(&state)
         .with_state(state)
         // Layer order matters: outermost layer runs first.
         // 1. Extension layers add data to request extensions
@@ -79,35 +80,51 @@ pub fn api_router(db: DatabaseConnection) -> Router {
 /// the P2P receivers, but that same listener must not serve the owner's private
 /// data or accept writes from a stranger on the network. The router is therefore
 /// split by route AND method (e.g. `GET /books` is peer-facing, `POST /books` is
-/// not) into two halves merged on the one listener:
+/// not) into three parts merged on the one listener:
 ///
 ///   - [`public_routes`]: an explicit allow-list of peer-facing endpoints, kept
 ///     reachable from any host.
+///   - [`catalogue_routes`]: the plaintext catalogue, closed to the network
+///     unless the owner opted in ([`catalogue_gate`]).
 ///   - [`owner_routes`]: everything else, gated by [`auth::owner_only_layer`]
 ///     (loopback source, no browser `Origin`).
 ///
-/// Merging is by path+method: the split paths below appear in both halves with
-/// disjoint methods, and the guard `route_layer` applies only to the owner half.
-fn build_routes() -> Router<AppState> {
-    public_routes().merge(owner_routes().route_layer(axum::middleware::from_fn(
-        crate::infrastructure::auth::owner_only_layer,
-    )))
+/// Merging is by path+method: the split paths below appear in several parts with
+/// disjoint methods, and each guard `route_layer` applies only to its own part.
+fn build_routes(state: &AppState) -> Router<AppState> {
+    public_routes()
+        .merge(
+            catalogue_routes().route_layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                catalogue_gate::catalogue_gate_layer,
+            )),
+        )
+        .merge(owner_routes().route_layer(axum::middleware::from_fn(
+            crate::infrastructure::auth::owner_only_layer,
+        )))
+}
+
+/// The plaintext catalogue, for a library browsed before pairing. Private books
+/// are left out and personal fields redacted for anyone but the owner.
+fn catalogue_routes() -> Router<AppState> {
+    Router::new()
+        .route("/books", get(books::list_books))
+        .route("/books/:id", get(books::get_book))
+        .route("/peers/search", post(peer::search_local))
 }
 
 /// Peer-facing endpoints: reachable from any host on the LAN or via the relay.
 ///
 /// This is an allow-list, not a prefix rule: most `/peers/*` routes are local
 /// orchestrators that *call* peers and live in [`owner_routes`]. Only the routes
-/// a remote device actually constructs and calls belong here. Read endpoints
-/// that a peer reaches (`GET /books`, `GET /books/:id`) already redact personal
-/// fields and hide private rows for unauthenticated callers.
+/// a remote device actually constructs and calls belong here. The catalogue reads
+/// live in [`catalogue_routes`].
 fn public_routes() -> Router<AppState> {
     Router::new()
         // Liveness (no data)
         .route("/health", get(health::health_check))
-        // Catalogue reads (redacted for unauthenticated callers)
-        .route("/books", get(books::list_books))
-        .route("/books/:id", get(books::get_book))
+        // Photographed covers of paired libraries. Stays open: the book id is
+        // random and only known to someone who received the catalogue.
         .route("/books/:id/cover", get(books::get_book_cover))
         // Handshake / identity exchange
         .route("/config", get(setup::get_config))
@@ -127,7 +144,6 @@ fn public_routes() -> Router<AppState> {
             post(peer::receive_disconnect_notification),
         )
         .route("/peers/verify-disconnect", post(peer::verify_disconnect))
-        .route("/peers/search", post(peer::search_local))
         .route("/peers/request", post(peer::receive_request))
         .route("/peers/loans/offer", post(peer::receive_loan_offer))
         .route(
@@ -179,7 +195,7 @@ fn owner_routes() -> Router<AppState> {
         // Library config
         .route("/library/config", get(library::get_config))
         .route("/library/config", post(library::update_config))
-        // Books (writes; the read side lives in `public_routes`)
+        // Books (writes; the read side lives in `catalogue_routes`)
         .route("/books/search", get(search::search_books))
         .route("/books/tags", get(books::list_tags))
         .route("/chat", post(chat::chat_handler))

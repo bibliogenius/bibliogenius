@@ -1,6 +1,7 @@
 //! Local, proxied and federated peer search.
 
 use super::*;
+use crate::api::catalogue_gate;
 use crate::models::peer;
 use axum::{
     extract::{Json, State},
@@ -46,6 +47,10 @@ pub async fn search_local(
 
     let mut book_dtos = crate::models::Book::populate_authors(&db, books).await;
     crate::models::Book::rewrite_local_cover_urls(&mut book_dtos, None);
+    // Same redaction as every other lane that describes a book to a peer.
+    for book in &mut book_dtos {
+        book.redact_for_peer();
+    }
     (StatusCode::OK, Json(book_dtos)).into_response()
 }
 
@@ -129,6 +134,8 @@ async fn plaintext_proxy_search(
                     };
                     (StatusCode::OK, Json(books)).into_response()
                 }
+            } else if is_catalogue_refusal(response).await {
+                catalogue_gate::catalogue_not_shared()
             } else {
                 (
                     StatusCode::BAD_GATEWAY,
@@ -143,6 +150,16 @@ async fn plaintext_proxy_search(
         )
             .into_response(),
     }
+}
+
+/// Whether a library answered that it does not show its catalogue before
+/// pairing, as opposed to any other failure.
+async fn is_catalogue_refusal(response: reqwest::Response) -> bool {
+    response.status() == reqwest::StatusCode::FORBIDDEN
+        && response
+            .json::<serde_json::Value>()
+            .await
+            .is_ok_and(|body| body["error"] == catalogue_gate::CATALOGUE_NOT_SHARED)
 }
 
 /// Browses or searches the library of a peer this device has a row for:

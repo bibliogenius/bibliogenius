@@ -11,10 +11,12 @@
 //! read at their place, and could ask to borrow a book I never had.
 
 use axum::body::Body;
+use axum::extract::ConnectInfo;
 use axum::http::{Request, StatusCode, header};
 use rust_lib_app::api::api_router;
 use rust_lib_app::db;
 use sea_orm::{ActiveModelTrait, DatabaseConnection, Set};
+use std::net::SocketAddr;
 use tower::ServiceExt;
 
 async fn setup_db() -> DatabaseConnection {
@@ -40,12 +42,17 @@ async fn insert_book(db: &DatabaseConnection, title: &str, owned: bool, reading_
 }
 
 async fn search_titles(db: DatabaseConnection, query: &str) -> Vec<String> {
-    let request = Request::builder()
+    let mut request = Request::builder()
         .method("POST")
         .uri("/peers/search")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(format!(r#"{{"query":"{query}"}}"#)))
         .expect("request");
+    // Asked from the device itself: the network needs the owner's opt-in, which
+    // `catalogue_gate_test` covers.
+    request
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 54321))));
 
     let response = api_router(db).oneshot(request).await.expect("response");
     assert_eq!(response.status(), StatusCode::OK);
