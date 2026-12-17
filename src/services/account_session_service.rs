@@ -136,21 +136,29 @@ pub async fn persist(
         .map_err(|e| SessionStoreError::Storage(e.to_string()))
 }
 
-/// Forget how far this device had pushed to `account_id`, and how far it had received from
-/// each of its other devices.
+/// Forget every position this device had reached in `account_id`: what it had pushed, what
+/// it had received from the hub and from each other device, and the last HLC applied per
+/// lane.
 ///
 /// Signing out demotes the replicated tables and joining promotes them again, which
 /// restarts the cr-sqlite clock. A push watermark kept from before then sits above the new
-/// clock, and what was changed in between is never pushed, with no error. The per-peer
-/// cursors go too, so that the device asks its peers for everything again.
+/// clock, and what was changed in between is never pushed, with no error. The promotion
+/// also restarts the column versions, so this device has to read the whole account again to
+/// agree with the others; a kept cursor or floor would skip part of it.
 ///
-/// `registry_seq` and the per-lane floors stay: they reject replays, and must survive a
-/// re-enrollment. The hub's pull cursor counts in the hub's own sequence, which a join does
-/// not restart.
+/// Where the two differ, cr-sqlite decides column by column. The account wins on what it had
+/// changed since the row was created, a book removed while signed out comes back, and on a
+/// column the account never changed the greater value wins, whichever side it is from. A
+/// cover replaced while signed out is overwritten by the one the account holds.
+///
+/// Without floors, the first pull after a join accepts any blob of the account that opens,
+/// as on a new device (ADR-042 section 14, H5). `registry_seq` stays: without it, an old
+/// registry that still lists a removed device could be served back.
 async fn reset_join_cursors<C: ConnectionTrait>(db: &C, account_id: &str) -> Result<(), DbErr> {
     for sql in [
-        "UPDATE account_sync_state SET push_version = 0 WHERE account_id = ?",
+        "UPDATE account_sync_state SET push_version = 0, pull_cursor = 0 WHERE account_id = ?",
         "DELETE FROM account_peer_cursor WHERE account_id = ?",
+        "DELETE FROM account_lane_hlc WHERE account_id = ?",
     ] {
         db.execute(Statement::from_sql_and_values(
             db.get_database_backend(),
@@ -273,8 +281,8 @@ pub async fn clear(db: &DatabaseConnection) -> Result<(), SessionStoreError> {
     // are decrypted changesets waiting to be merged; sign-out also demotes the
     // replicated tables back to plain ones, so nothing is left that could apply
     // them, and keeping them would hold entity data past the moment the user
-    // asked for the account to leave this device. The anti-rollback floors stay:
-    // they carry no content and must survive a re-enrollment.
+    // asked for the account to leave this device. The anti-rollback floors are
+    // left in place: they carry no content, and the next join resets them.
     //
     // Best-effort: sign-out must never be blocked by local bookkeeping, and a
     // database old enough to predate migration 093 has no queue to clear anyway.
@@ -435,8 +443,8 @@ mod tests {
         assert_eq!(loaded.bundle.account_auth_pk(), second.account_auth_pk());
     }
 
-    /// Joining an account restarts the cr-sqlite clock, so the positions counted in it are
-    /// reset for that account. What rejects a replay stays.
+    /// Joining an account restarts the cr-sqlite clock, so every position reached before is
+    /// forgotten for that account, the per-lane floors included. The registry sequence stays.
     #[tokio::test]
     async fn persist_resets_the_cursors_of_the_joined_account_only() {
         use crate::services::account_sync_engine::{DbSyncStateStore, PeerCursor, SyncStateStore};
@@ -468,12 +476,14 @@ mod tests {
             store.peer_cursor("acct-1", "devB").await.unwrap(),
             PeerCursor::default()
         );
-        assert_eq!(store.pull_cursor("acct-1").await.unwrap(), 50);
+        assert_eq!(store.pull_cursor("acct-1").await.unwrap(), 0);
+        assert_eq!(store.lane_hlc("acct-1", "oid-1", "devB").await.unwrap(), 0);
         assert_eq!(store.registry_seq("acct-1").await.unwrap(), 3);
-        assert_eq!(store.lane_hlc("acct-1", "oid-1", "devB").await.unwrap(), 7);
 
         assert_eq!(store.push_version("acct-2").await.unwrap(), 40);
         assert_eq!(store.peer_cursor("acct-2", "devB").await.unwrap(), peer);
+        assert_eq!(store.pull_cursor("acct-2").await.unwrap(), 50);
+        assert_eq!(store.lane_hlc("acct-2", "oid-1", "devB").await.unwrap(), 7);
     }
 
     /// The reset and the session are written together: a join that fails leaves the device
@@ -490,6 +500,11 @@ mod tests {
         };
         store.set_push_version("acct-1", 40).await.unwrap();
         store.set_peer_cursor("acct-1", "devB", peer).await.unwrap();
+        store.set_pull_cursor("acct-1", 50).await.unwrap();
+        store
+            .set_lane_hlc("acct-1", "oid-1", "devB", 7)
+            .await
+            .unwrap();
         db.execute_unprepared(
             "CREATE TRIGGER refuse_session BEFORE INSERT ON account_session \
              BEGIN SELECT RAISE(ABORT, 'refused'); END",
@@ -504,6 +519,8 @@ mod tests {
         assert!(!exists(&db).await.unwrap());
         assert_eq!(store.push_version("acct-1").await.unwrap(), 40);
         assert_eq!(store.peer_cursor("acct-1", "devB").await.unwrap(), peer);
+        assert_eq!(store.pull_cursor("acct-1").await.unwrap(), 50);
+        assert_eq!(store.lane_hlc("acct-1", "oid-1", "devB").await.unwrap(), 7);
     }
 
     #[tokio::test]

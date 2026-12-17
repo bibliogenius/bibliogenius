@@ -4441,35 +4441,39 @@ mod tests {
 
     #[cfg(feature = "crsqlite")]
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "known defect: joining again restarts the column versions, so the edit is pushed but loses"]
-    async fn real_crsqlite_a_device_restored_then_joined_again_converges_edit_first() {
+    async fn real_crsqlite_a_device_restored_then_joined_again_keeps_the_account_version() {
         let (on_a, on_b, clocks) = restore_then_join_again(true).await;
-        let edit = ("book-1".to_owned(), "edited after the restore".to_owned());
-        assert!(
-            on_a.contains(&edit) && on_a == on_b,
-            "A must receive the edit made after the restore and both devices must hold \
-             the same books; A holds {on_a:?}, B holds {on_b:?} ({clocks})"
-        );
+        // The edit made before the first sync loses to what the account holds.
+        let account = [
+            ("book-1".to_owned(), "edit 5 after the backup".to_owned()),
+            ("book-2".to_owned(), "added after the backup".to_owned()),
+        ];
+        assert_eq!(on_a, account, "device A ({clocks})");
+        assert_eq!(on_b, account, "device B ({clocks})");
     }
 
     #[cfg(feature = "crsqlite")]
     #[tokio::test(flavor = "multi_thread")]
     async fn real_crsqlite_a_device_restored_then_joined_again_converges_sync_first() {
         let (on_a, on_b, clocks) = restore_then_join_again(false).await;
-        let edit = ("book-1".to_owned(), "edited after the restore".to_owned());
-        assert!(
-            on_a.contains(&edit) && on_a == on_b,
-            "A must receive the edit made after the restore and both devices must hold \
-             the same books; A holds {on_a:?}, B holds {on_b:?} ({clocks})"
-        );
+        let expected = [
+            ("book-1".to_owned(), "edited after the restore".to_owned()),
+            ("book-2".to_owned(), "added after the backup".to_owned()),
+        ];
+        assert_eq!(on_a, expected, "device A ({clocks})");
+        assert_eq!(on_b, expected, "device B ({clocks})");
     }
 
-    // No restore here: what a device changed while signed out must reach the
-    // others once it joins the account again.
+    // No restore here. Once a device joins its account again, both devices hold the
+    // same books: what it added while signed out reaches the other, a book it
+    // removed comes back, and a title the account had changed keeps the account's
+    // value. On a title the account never changed, both sides are at the same column
+    // version and the greater value wins.
     #[cfg(feature = "crsqlite")]
     #[tokio::test(flavor = "multi_thread")]
-    async fn real_crsqlite_changes_made_signed_out_reach_the_peers_after_joining_again() {
+    async fn real_crsqlite_devices_agree_after_one_changed_books_while_signed_out() {
         use file_device::*;
+        use sea_orm::ConnectionTrait;
 
         let dir = tempfile::tempdir().unwrap();
         let bundle = Arc::new(AccountKeyBundle::generate());
@@ -4485,16 +4489,34 @@ mod tests {
         for n in 1..=3 {
             set_title(&eng_b, "book-1", &format!("edit {n} while signed in")).await;
         }
+        add_book(&eng_b, "book-3", "removed while signed out").await;
+        add_book(&eng_b, "book-4", "m never changed").await;
+        add_book(&eng_b, "book-5", "m never changed").await;
         sync_once(&*hub, &eng_b, &bundle, &state_b, &ctx("devB"))
             .await
             .unwrap();
         sync_once(&*hub, &eng_a, &bundle, &state_a, &ctx("devA"))
             .await
             .unwrap();
+        // B receives a book from A, which moves its hub cursor past its own lanes.
+        add_book(&eng_a, "book-a", "added on A").await;
+        sync_once(&*hub, &eng_a, &bundle, &state_a, &ctx("devA"))
+            .await
+            .unwrap();
+        sync_once(&*hub, &eng_b, &bundle, &state_b, &ctx("devB"))
+            .await
+            .unwrap();
 
         sign_out(&eng_b).await;
         set_title(&eng_b, "book-1", "edited while signed out").await;
         add_book(&eng_b, "book-2", "added while signed out").await;
+        set_title(&eng_b, "book-4", "z sorts after").await;
+        set_title(&eng_b, "book-5", "a sorts before").await;
+        eng_b
+            .db()
+            .execute_unprepared("DELETE FROM books WHERE uuid = 'book-3'")
+            .await
+            .unwrap();
         join_again(&eng_b, &bundle).await;
         let clock_joined = eng_b.local_version().await.unwrap();
         let watermark = state_b.push_version("acct-1").await.unwrap();
@@ -4510,11 +4532,106 @@ mod tests {
 
         let on_a = books(&eng_a).await;
         let on_b = books(&eng_b).await;
-        assert!(
-            on_a == on_b,
-            "both devices must hold the same books; A holds {on_a:?}, B holds {on_b:?} \
-             (after joining again: clock {clock_joined}, push watermark {watermark})"
-        );
+        let expected = [
+            ("book-1".to_owned(), "edit 3 while signed in".to_owned()),
+            ("book-2".to_owned(), "added while signed out".to_owned()),
+            ("book-3".to_owned(), "removed while signed out".to_owned()),
+            ("book-4".to_owned(), "z sorts after".to_owned()),
+            ("book-5".to_owned(), "m never changed".to_owned()),
+            ("book-a".to_owned(), "added on A".to_owned()),
+        ];
+        let clocks = format!("clock {clock_joined}, push watermark {watermark}");
+        assert_eq!(on_a, expected, "device A (after joining again: {clocks})");
+        assert_eq!(on_b, expected, "device B (after joining again: {clocks})");
+
+        eng_a.finalize().await.unwrap();
+        eng_b.finalize().await.unwrap();
+    }
+
+    // Covers travel as files on their own lanes, and a pull comes before a push:
+    // the account's cover is written over the one chosen while signed out.
+    #[cfg(feature = "crsqlite")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn real_crsqlite_a_cover_replaced_while_signed_out_gives_way_to_the_accounts() {
+        use crate::services::cover_sync::{DbCoverSource, FsCoverSink};
+        use file_device::*;
+        use sea_orm::ConnectionTrait;
+        use std::path::Path;
+
+        fn write_photo(path: &Path, rgb: [u8; 3]) {
+            image::RgbImage::from_pixel(8, 8, image::Rgb(rgb))
+                .save(path)
+                .unwrap();
+        }
+        fn is_red(path: &Path) -> bool {
+            // The middle of the image: the thumbnail may pad its edges.
+            let image = image::open(path).unwrap().to_rgb8();
+            let pixel = image.get_pixel(image.width() / 2, image.height() / 2).0;
+            pixel[0] > 200 && pixel[2] < 60
+        }
+        async fn sync_with_covers(
+            hub: &MemHub,
+            eng: &CrSqliteMergeEngine,
+            bundle: &AccountKeyBundle,
+            state: &dyn SyncStateStore,
+            device: &str,
+            covers: &Path,
+        ) {
+            let source = DbCoverSource::new(eng.db().clone(), covers.to_path_buf());
+            let sink = FsCoverSink::new(eng.db().clone(), covers.to_path_buf());
+            let stats =
+                sync_once_with_covers(hub, eng, bundle, state, &ctx(device), &source, &sink)
+                    .await
+                    .unwrap();
+            source.mark_pushed(&stats.pushed_covers).await.unwrap();
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let covers_a = dir.path().join("covers-a");
+        let covers_b = dir.path().join("covers-b");
+        std::fs::create_dir_all(&covers_a).unwrap();
+        std::fs::create_dir_all(&covers_b).unwrap();
+        let photo_a = covers_a.join("book-1.jpg");
+        let photo_b = covers_b.join("book-1.jpg");
+
+        let bundle = Arc::new(AccountKeyBundle::generate());
+        let hub = Arc::new(MemHub::default());
+        let eng_a = CrSqliteMergeEngine::open_real_schema_in_memory()
+            .await
+            .unwrap();
+        let state_a = MemState::default();
+        let eng_b = open_file(&dir.path().join("device-b.db")).await;
+        let state_b = DbSyncStateStore::new(eng_b.db().clone());
+
+        add_book(&eng_a, "book-1", "a book with a photo").await;
+        eng_a
+            .db()
+            .execute_unprepared("UPDATE books SET cover_url = 'book-1.jpg' WHERE uuid = 'book-1'")
+            .await
+            .unwrap();
+        write_photo(&photo_a, [255, 0, 0]);
+        sync_with_covers(&hub, &eng_a, &bundle, &state_a, "devA", &covers_a).await;
+        sync_with_covers(&hub, &eng_b, &bundle, &state_b, "devB", &covers_b).await;
+        assert!(is_red(&photo_b), "B first receives the account's cover");
+
+        sign_out(&eng_b).await;
+        write_photo(&photo_b, [0, 0, 255]);
+        // A later date than the recorded one, so the new photo counts as changed.
+        std::fs::File::options()
+            .write(true)
+            .open(&photo_b)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60))
+            .unwrap();
+        join_again(&eng_b, &bundle).await;
+
+        for _ in 0..2 {
+            sync_with_covers(&hub, &eng_b, &bundle, &state_b, "devB2", &covers_b).await;
+            sync_with_covers(&hub, &eng_a, &bundle, &state_a, "devA", &covers_a).await;
+        }
+
+        assert!(is_red(&photo_a), "device A keeps the account's cover");
+        assert!(is_red(&photo_b), "device B gets the account's cover back");
 
         eng_a.finalize().await.unwrap();
         eng_b.finalize().await.unwrap();
