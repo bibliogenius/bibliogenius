@@ -85,7 +85,8 @@ pub async fn notifications_mark_all_read() -> Result<i32, String> {
         .map_err(|e| format!("{e:?}"))
 }
 
-/// Dismiss (hard delete) a single notification.
+/// Dismiss a single notification (soft delete: stamps `dismissed_at`;
+/// pruning removes the row later).
 #[flutter_rust_bridge::frb]
 pub async fn notifications_dismiss(id: i32) -> Result<bool, String> {
     use crate::domain::NotificationRepository;
@@ -94,7 +95,8 @@ pub async fn notifications_dismiss(id: i32) -> Result<bool, String> {
     repo.dismiss(id).await.map_err(|e| format!("{e:?}"))
 }
 
-/// Dismiss (hard delete) all notifications. Returns count of deleted rows.
+/// Dismiss all notifications (soft delete, as `notifications_dismiss`).
+/// Returns count of dismissed rows.
 #[flutter_rust_bridge::frb]
 pub async fn notifications_dismiss_all() -> Result<i32, String> {
     use crate::domain::NotificationRepository;

@@ -180,10 +180,12 @@ pub trait NotificationRepository: Send + Sync {
     /// Mark all notifications as read. Returns count updated.
     async fn mark_all_read(&self) -> Result<i64, DomainError>;
 
-    /// Dismiss (hard delete) a single notification. Returns true if found.
+    /// Dismiss a single notification (soft delete: stamps `dismissed_at`;
+    /// pruning removes the row later). Returns true if found.
     async fn dismiss(&self, id: i32) -> Result<bool, DomainError>;
 
-    /// Dismiss (hard delete) all notifications. Returns count of deleted rows.
+    /// Dismiss all notifications (soft delete, as `dismiss`). Returns count of
+    /// dismissed rows.
     async fn dismiss_all(&self) -> Result<i64, DomainError>;
 
     /// Run TTL + cap pruning. Returns count of deleted rows.
