@@ -192,6 +192,9 @@ async fn search_registered_peer(
         .await
         {
             Ok(Some(Some(response_msg))) => {
+                if crate::api::e2ee::is_connection_pending(&response_msg) {
+                    return crate::api::e2ee::connection_pending_response();
+                }
                 return (StatusCode::OK, Json(response_msg.payload)).into_response();
             }
             Ok(Some(None)) | Ok(None) | Err(_) => {
@@ -216,6 +219,9 @@ async fn search_registered_peer(
     .await
     {
         Ok(Some(Some(response_msg))) => {
+            if crate::api::e2ee::is_connection_pending(&response_msg) {
+                return crate::api::e2ee::connection_pending_response();
+            }
             // Got encrypted search results
             let results: Vec<crate::models::Book> = serde_json::from_value(
                 response_msg

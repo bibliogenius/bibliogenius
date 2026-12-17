@@ -1317,7 +1317,7 @@ async fn accepting_an_ex_peer_restores_its_pairing() {
     let id = pending_peer(&db, UUID_B, KEY_B_ED).await;
 
     let status = update_peer_status(
-        State(db.clone()),
+        State(crate::infrastructure::AppState::new(db.clone())),
         Path(id),
         Json(serde_json::from_value(serde_json::json!({ "status": "active" })).unwrap()),
     )
@@ -1345,7 +1345,7 @@ async fn turning_validation_off_never_lets_an_ex_peer_back_in() {
     let ex = pending_peer(&db, UUID_B, KEY_B_ED).await;
     let newcomer = pending_peer(&db, UUID_A, KEY_A_ED).await;
 
-    let status = auto_approve_all_peers(State(db.clone()))
+    let status = auto_approve_all_peers(State(crate::infrastructure::AppState::new(db.clone())))
         .await
         .into_response()
         .status();
@@ -1381,7 +1381,7 @@ async fn a_failed_acceptance_keeps_the_ex_peer_held_back() {
     .unwrap();
 
     let status = update_peer_status(
-        State(db.clone()),
+        State(crate::infrastructure::AppState::new(db.clone())),
         Path(id),
         Json(serde_json::from_value(serde_json::json!({ "status": "active" })).unwrap()),
     )

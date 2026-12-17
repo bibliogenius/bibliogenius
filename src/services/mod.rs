@@ -67,6 +67,8 @@ mod relay_catalog_size_tests;
 mod relay_empty_poll_tests;
 #[cfg(test)]
 mod relay_late_delivery_tests;
+#[cfg(test)]
+mod relay_pending_library_tests;
 pub mod relay_poller;
 pub mod relay_session;
 #[cfg(test)]

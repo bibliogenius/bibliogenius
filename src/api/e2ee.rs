@@ -134,6 +134,90 @@ pub fn build_known_peers(peers: &[peer::Model]) -> (Vec<PeerInfo>, Vec<peer::Mod
     (known_peers, peer_models)
 }
 
+/// The answer to each message that serves the catalogue.
+fn catalogue_response_type(request_type: &str) -> Option<&'static str> {
+    Some(match request_type {
+        "book_sync_request" => "book_sync_response",
+        "search_request" => "search_response",
+        "library_manifest_request" => "library_manifest_response",
+        "library_page_request" => "library_page_response",
+        "library_search_request" => "library_search_response",
+        "library_browse_request" => "library_browse_response",
+        "catalog_delta_request" => "catalog_delta_response",
+        _ => return None,
+    })
+}
+
+/// The error a library waiting for the owner's approval gets in place of the
+/// catalogue.
+pub const CONNECTION_PENDING: &str = "connection_pending";
+
+/// What to answer a catalogue request from a library the owner has not
+/// accepted yet: the usual response type, carrying [`CONNECTION_PENDING`]
+/// instead of books. `None` when the request is answered as usual.
+///
+/// Connection validation lets a library ask to pair, and keys are exchanged
+/// at that moment: without this check it could read the catalogue before
+/// the owner said yes. The answer is sealed like any other, so that only the
+/// owner can tell a library it is waiting (the requester empties its copy of
+/// the catalogue on it). Loan requests stay open: the owner sees and decides
+/// those already.
+pub(crate) async fn connection_pending_answer(
+    db: &DatabaseConnection,
+    sender_peer: &peer::Model,
+    request_type: &str,
+) -> Option<(&'static str, serde_json::Value)> {
+    let response_type = catalogue_response_type(request_type)?;
+    if crate::api::peer::is_peer_approved(db, sender_peer).await {
+        return None;
+    }
+    tracing::info!(
+        "E2EE: {request_type} from peer {} refused, connection awaiting approval",
+        sender_peer.id
+    );
+    Some((response_type, json!({ "error": CONNECTION_PENDING })))
+}
+
+/// Whether `answer` tells us its sender has not accepted our library yet.
+pub fn is_connection_pending(answer: &ClearMessage) -> bool {
+    answer.payload.get("error").and_then(|v| v.as_str()) == Some(CONNECTION_PENDING)
+}
+
+/// What the local backend tells the app when a library has not accepted ours
+/// yet, so that its screen explains the empty library.
+pub(crate) fn connection_pending_response() -> axum::response::Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({ "error": CONNECTION_PENDING })),
+    )
+        .into_response()
+}
+
+/// Requester side of [`connection_pending_answer`]: an owner who answered
+/// that our library waits for its approval has its catalogue removed from
+/// our cache (copied before it validated connections), delta cursor
+/// included. Only an answer opened with the owner's pinned keys may come
+/// here, so nobody else can empty the cache.
+pub(crate) async fn forget_catalogue_of_waiting_owner(
+    db: &DatabaseConnection,
+    owner: &peer::Model,
+    answer: &ClearMessage,
+) {
+    if !is_connection_pending(answer) {
+        return;
+    }
+    match crate::services::peer_delta_sync::forget_peer_catalogue(db, owner.id).await {
+        Ok(deleted) => tracing::info!(
+            "E2EE: peer {} awaits approval of our library, {deleted} cached books removed",
+            owner.id
+        ),
+        Err(e) => tracing::warn!(
+            "E2EE: peer {} awaits approval of our library, cache not removed: {e}",
+            owner.id
+        ),
+    }
+}
+
 /// Dispatch a decrypted ClearMessage to the appropriate handler.
 /// Shared by both the HTTP endpoint and the relay poller.
 pub async fn dispatch_clear_message(
@@ -173,6 +257,16 @@ pub async fn dispatch_clear_message(
             Json(json!({ "error": "Pairing ended" })),
         )
             .into_response();
+    }
+    if let Some((response_type, payload)) =
+        connection_pending_answer(db, sender_peer, &clear_message.message_type).await
+    {
+        return seal_response(
+            crypto_service,
+            &known_peers[peer_index],
+            response_type,
+            payload,
+        );
     }
     match clear_message.message_type.as_str() {
         "loan_request" => {

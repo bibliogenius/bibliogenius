@@ -652,3 +652,183 @@ async fn the_preview_of_a_closed_catalogue_says_why() {
         assert_eq!(answer["error"], expected_error, "{refusal}");
     }
 }
+
+/// A borrower paired with a lender that has one book, the borrower's copy
+/// of it made, then the lender switching connection validation on without
+/// accepting the borrower: the way a library paired under an older version
+/// finds itself waiting. Returns the borrower's row id of the lender.
+async fn borrower_waiting_for_lender(lender: &Instance, borrower: &Instance) -> i32 {
+    let logs = harness::logs();
+    allow_library_caching(lender).await;
+    book_service::create_book(
+        &lender.db,
+        Book {
+            title: "Martin Eden".to_string(),
+            isbn: Some("9782264024848".to_string()),
+            owned: Some(true),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("create book on the lender");
+    logs.clear();
+    let lender_id = pair(borrower, lender, false).await;
+    logs.wait_for("Background sync completed", Duration::from_secs(5))
+        .await;
+    assert_eq!(peer_books(borrower, lender_id).await.len(), 1, "copied");
+
+    let mut profile: installation_profile::ActiveModel =
+        installation_profile::Entity::find_by_id(1)
+            .one(&lender.db)
+            .await
+            .expect("profile query")
+            .expect("profile")
+            .into();
+    profile.enabled_modules =
+        Set(json!(["allow_library_caching", "connection_validation"]).to_string());
+    profile.update(&lender.db).await.expect("enable validation");
+    let mut borrower_row: rust_lib_app::models::peer::ActiveModel = lender
+        .peer_row(borrower.node_id())
+        .await
+        .expect("the lender stored the borrower")
+        .into();
+    borrower_row.connection_status = Set("pending".to_string());
+    borrower_row
+        .update(&lender.db)
+        .await
+        .expect("borrower pending");
+    lender_id
+}
+
+/// A library that the owner has not accepted (yet) gets no book on the
+/// encrypted lane, and forgets the copy it made before. The refusal comes
+/// sealed by the owner: what an address answers in clear cannot empty the
+/// cache.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_library_waiting_for_approval_forgets_the_catalogue() {
+    let _hub = fake_hub().await;
+    hub_gate::set_open(false);
+    let logs = harness::logs();
+    let lender = Instance::start("lender").await;
+    let borrower = Instance::start("borrower").await;
+    let lender_id = borrower_waiting_for_lender(&lender, &borrower).await;
+
+    // The sync the app runs (`sync_by_url`): encrypted first.
+    call(
+        reqwest::Method::POST,
+        format!("{}/api/peers/sync_by_url", borrower.url()),
+        Some(json!({ "url": lender.url() })),
+    )
+    .await;
+
+    assert!(
+        peer_books(&borrower, lender_id).await.is_empty(),
+        "the borrower still holds the lender's catalogue:\n{}",
+        logs.text()
+    );
+    assert!(
+        logs.line_with("List books request").is_none(),
+        "the borrower fell back to the plaintext catalogue:\n{}",
+        logs.text()
+    );
+}
+
+/// The app is told why a library shows no book, on each route its screen of
+/// that library calls: sync, page browse and search.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn the_app_learns_that_its_library_waits_for_approval() {
+    let _hub = fake_hub().await;
+    hub_gate::set_open(false);
+    let lender = Instance::start("lender").await;
+    let borrower = Instance::start("borrower").await;
+    let lender_id = borrower_waiting_for_lender(&lender, &borrower).await;
+
+    let calls = [
+        ("sync_by_url", json!({ "url": lender.url() })),
+        (
+            "proxy_search",
+            json!({ "peer_id": lender_id, "query": "", "page": 0, "limit": 20 }),
+        ),
+        (
+            "proxy_search",
+            json!({ "peer_id": lender_id, "query": "Martin" }),
+        ),
+    ];
+    for (route, body) in calls {
+        let (status, answer) = call(
+            reqwest::Method::POST,
+            format!("{}/api/peers/{route}", borrower.url()),
+            Some(body.clone()),
+        )
+        .await;
+        assert_eq!(status, 403, "{route} {body}: {answer}");
+        assert_eq!(answer["error"], "connection_pending", "{route} {body}");
+    }
+}
+
+/// Only the owner can make the borrower forget its catalogue. An address
+/// that answers `connection_pending` in clear (a 403, or a 200 without the
+/// encrypted header) leaves the cache as it was.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_refusal_in_clear_leaves_the_cache_alone() {
+    let _hub = fake_hub().await;
+    hub_gate::set_open(false);
+    let borrower = Instance::start("borrower").await;
+
+    // Both kept alive: a port freed by the first would come back for the
+    // second, and peer addresses are unique.
+    let mut impostors = Vec::new();
+    for (status, answer) in [(403, "403 in clear"), (200, "200 without the header")] {
+        let impostor = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(
+                ResponseTemplate::new(status)
+                    .set_body_json(json!({ "error": "connection_pending" })),
+            )
+            .mount(&impostor)
+            .await;
+
+        // A paired library, keys exchanged, whose address now answers for
+        // someone else. Its copy of the catalogue holds one book.
+        let keys = rust_lib_app::crypto::identity::NodeIdentity::generate();
+        let now = chrono::Utc::now().to_rfc3339();
+        let lender = rust_lib_app::models::peer::ActiveModel {
+            name: Set(format!("lender {status}")),
+            url: Set(impostor.uri()),
+            public_key: Set(Some(hex::encode(keys.verifying_key().as_bytes()))),
+            x25519_public_key: Set(Some(hex::encode(keys.x25519_public_key().as_bytes()))),
+            key_exchange_done: Set(true),
+            connection_status: Set("accepted".to_string()),
+            created_at: Set(now.clone()),
+            updated_at: Set(now.clone()),
+            ..Default::default()
+        }
+        .insert(&borrower.db)
+        .await
+        .expect("insert lender");
+        rust_lib_app::models::peer_book::ActiveModel {
+            peer_id: Set(lender.id),
+            remote_book_id: Set("copied".to_string()),
+            title: Set("Martin Eden".to_string()),
+            synced_at: Set(now),
+            owned: Set(true),
+            ..Default::default()
+        }
+        .insert(&borrower.db)
+        .await
+        .expect("cache book");
+
+        call(
+            reqwest::Method::POST,
+            format!("{}/api/peers/proxy_search", borrower.url()),
+            Some(json!({ "peer_id": lender.id, "query": "", "page": 0, "limit": 20 })),
+        )
+        .await;
+
+        assert_eq!(peer_books(&borrower, lender.id).await.len(), 1, "{answer}");
+        impostors.push(impostor);
+    }
+}

@@ -562,6 +562,16 @@ async fn process_relay_message(
 
     // ADR-012: Check if this is a response with a correlation_id
     if RESPONSE_TYPES.contains(&clear_message.message_type.as_str()) {
+        // Opened with the sender's pinned keys, a refusal is the owner's own.
+        // A fresh one is acted on at once. An older one only when somebody
+        // still waits for it: sealed before the owner accepted us and
+        // collected after, it would empty a copy that is valid by now.
+        let fresh = age_secs <= MAX_TIMESTAMP_DRIFT_SECS;
+        if fresh {
+            crate::api::e2ee::forget_catalogue_of_waiting_owner(db, sender_peer, &clear_message)
+                .await;
+        }
+
         // Update peer name if the response includes a library_name that
         // differs from what we have locally (relay peers have no other
         // sync path for name changes).
@@ -597,6 +607,14 @@ async fn process_relay_message(
 
         if let Some(ref corr_id) = clear_message.correlation_id {
             if state.resolve_relay_request(corr_id, clear_message.payload.clone()) {
+                if !fresh {
+                    crate::api::e2ee::forget_catalogue_of_waiting_owner(
+                        db,
+                        sender_peer,
+                        &clear_message,
+                    )
+                    .await;
+                }
                 tracing::info!(
                     "Relay poller: Resolved correlation {} for '{}'",
                     corr_id,
@@ -773,91 +791,105 @@ async fn handle_relay_request_response(
     )
     .await;
 
-    // Determine response type and compute payload
-    let (response_type, response_payload) = match clear_message.message_type.as_str() {
-        "library_manifest_request" => (
-            "library_manifest_response",
-            crate::api::e2ee::handle_library_manifest_request(
-                db,
-                state.identity_service.library_uuid(),
-            )
-            .await,
-        ),
-        "library_page_request" => (
-            "library_page_response",
-            crate::api::e2ee::handle_library_page_request(db, clear_message).await,
-        ),
-        "library_search_request" => (
-            "library_search_response",
-            crate::api::e2ee::handle_library_search_via_relay(db, clear_message).await,
-        ),
-        "book_sync_request" => {
-            let client_hash = clear_message
-                .payload
-                .get("catalog_hash")
-                .and_then(|v| v.as_str());
-            (
-                "book_sync_response",
-                crate::api::e2ee::handle_book_sync_request(db, client_hash).await,
-            )
-        }
-        "search_request" => (
-            "search_response",
-            crate::api::e2ee::handle_search_request(db, clear_message).await,
-        ),
-        "loan_request" => (
-            "loan_request_response",
-            crate::api::e2ee::handle_loan_request_for_relay(db, sender_peer, clear_message).await,
-        ),
-        "request_status_query" => (
-            "request_status_response",
-            crate::api::e2ee::handle_request_status_query(db, clear_message).await,
-        ),
-        // ADR-022: leaderboard relay sync - bundle all four leaderboard stats in one round-trip
-        "public_stats_request" => (
-            "public_stats_response",
-            crate::utils::leaderboard_relay::build_local_stats_bundle(state).await,
-        ),
-        // ADR-029: delta sync over E2EE relay
-        "catalog_delta_request" => (
-            "catalog_delta_response",
-            crate::api::e2ee::handle_catalog_delta_request(state, clear_message).await,
-        ),
-        // ADR-025: avatar + library_name sync over E2EE relay
-        "avatar_sync_request" => (
-            "avatar_sync_response",
-            crate::api::e2ee::handle_avatar_sync_request(state, clear_message).await,
-        ),
-        _ => {
-            // For other request-response types, fall back to standard dispatch
-            let our_uuid = state.identity_service.library_uuid().map(|s| s.to_string());
-            let response = dispatch_clear_message(
-                state,
-                crypto_service,
-                clear_message,
-                known_peers,
-                peer_index,
-                sender_peer,
-                our_uuid.as_deref(),
-            )
+    // A library the owner has not accepted yet is told so, in place of the
+    // catalogue it asked for.
+    let pending_answer =
+        crate::api::e2ee::connection_pending_answer(db, sender_peer, &clear_message.message_type)
             .await;
-            if response.status().is_server_error() {
-                return Err(format!(
-                    "handler returned {} for '{}' from peer {}",
-                    response.status(),
-                    clear_message.message_type,
-                    sender_peer.name
-                ));
+    let withheld = pending_answer.is_some();
+
+    // Determine response type and compute payload
+    let (response_type, response_payload) = if let Some(answer) = pending_answer {
+        answer
+    } else {
+        match clear_message.message_type.as_str() {
+            "library_manifest_request" => (
+                "library_manifest_response",
+                crate::api::e2ee::handle_library_manifest_request(
+                    db,
+                    state.identity_service.library_uuid(),
+                )
+                .await,
+            ),
+            "library_page_request" => (
+                "library_page_response",
+                crate::api::e2ee::handle_library_page_request(db, clear_message).await,
+            ),
+            "library_search_request" => (
+                "library_search_response",
+                crate::api::e2ee::handle_library_search_via_relay(db, clear_message).await,
+            ),
+            "book_sync_request" => {
+                let client_hash = clear_message
+                    .payload
+                    .get("catalog_hash")
+                    .and_then(|v| v.as_str());
+                (
+                    "book_sync_response",
+                    crate::api::e2ee::handle_book_sync_request(db, client_hash).await,
+                )
             }
-            return Ok(());
+            "search_request" => (
+                "search_response",
+                crate::api::e2ee::handle_search_request(db, clear_message).await,
+            ),
+            "loan_request" => (
+                "loan_request_response",
+                crate::api::e2ee::handle_loan_request_for_relay(db, sender_peer, clear_message)
+                    .await,
+            ),
+            "request_status_query" => (
+                "request_status_response",
+                crate::api::e2ee::handle_request_status_query(db, clear_message).await,
+            ),
+            // ADR-022: leaderboard relay sync - bundle all four leaderboard stats in one round-trip
+            "public_stats_request" => (
+                "public_stats_response",
+                crate::utils::leaderboard_relay::build_local_stats_bundle(state).await,
+            ),
+            // ADR-029: delta sync over E2EE relay
+            "catalog_delta_request" => (
+                "catalog_delta_response",
+                crate::api::e2ee::handle_catalog_delta_request(state, clear_message).await,
+            ),
+            // ADR-025: avatar + library_name sync over E2EE relay
+            "avatar_sync_request" => (
+                "avatar_sync_response",
+                crate::api::e2ee::handle_avatar_sync_request(state, clear_message).await,
+            ),
+            _ => {
+                // For other request-response types, fall back to standard dispatch
+                let our_uuid = state.identity_service.library_uuid().map(|s| s.to_string());
+                let response = dispatch_clear_message(
+                    state,
+                    crypto_service,
+                    clear_message,
+                    known_peers,
+                    peer_index,
+                    sender_peer,
+                    our_uuid.as_deref(),
+                )
+                .await;
+                if response.status().is_server_error() {
+                    return Err(format!(
+                        "handler returned {} for '{}' from peer {}",
+                        response.status(),
+                        clear_message.message_type,
+                        sender_peer.name
+                    ));
+                }
+                return Ok(());
+            }
         }
     };
 
     // Count relay-based library views (browsing/search) with per-peer cooldown
-    if matches!(
-        clear_message.message_type.as_str(),
-        "library_manifest_request" | "library_page_request" | "library_search_request"
-    ) {
+    if !withheld
+        && matches!(
+            clear_message.message_type.as_str(),
+            "library_manifest_request" | "library_page_request" | "library_search_request"
+        )
+    {
         count_relay_view(db, sender_peer.id).await;
     }
 

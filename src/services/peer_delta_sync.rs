@@ -22,7 +22,10 @@
 //! rather than handled here: the caller decides, because the legacy path has
 //! UI implications (progress bar restart) that cannot be hidden in a helper.
 
-use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set,
+    TransactionTrait,
+};
 
 use crate::infrastructure::AppState;
 use crate::models::{peer, peer_book};
@@ -63,6 +66,10 @@ pub enum DeltaSyncOutcome {
     /// E2EE is not available for this peer (no keys or crypto not
     /// initialised). Caller should stay on the legacy plaintext path.
     E2eeUnavailable,
+    /// The peer has not accepted our library yet: no catalogue until it
+    /// does. Our copy of it and the cursor are already gone (see
+    /// [`forget_peer_catalogue`]); the legacy flow would be refused too.
+    ConnectionPending,
 }
 
 /// Default scan budget when shaping a `catalog_delta_request`. Bounded by
@@ -120,6 +127,12 @@ pub async fn fetch_and_apply_peer_delta(
         }
         Err(e) => return Err(format!("try_send_e2ee: {e}")),
     };
+
+    // Checked before anything is persisted: the refusal carries no cursor,
+    // and writing back the old one would undo the reset.
+    if crate::api::e2ee::is_connection_pending(&response) {
+        return Ok(DeltaSyncOutcome::ConnectionPending);
+    }
 
     let reset_required = response
         .payload
@@ -327,6 +340,32 @@ async fn persist_peer_cursor(
         .exec(db)
         .await?;
     Ok(())
+}
+
+/// Forget everything cached of a peer's catalogue: its books and the delta
+/// cursor, so that the next sync starts from the beginning instead of from
+/// where the forgotten copy stopped. Both or neither: books gone with the
+/// old cursor kept would leave the next delta sync with a partial copy.
+pub async fn forget_peer_catalogue(
+    db: &DatabaseConnection,
+    peer_id: i32,
+) -> Result<u64, sea_orm::DbErr> {
+    let txn = db.begin().await?;
+    let deleted = peer_book::Entity::delete_many()
+        .filter(peer_book::Column::PeerId.eq(peer_id))
+        .exec(&txn)
+        .await?
+        .rows_affected;
+    peer::Entity::update_many()
+        .filter(peer::Column::Id.eq(peer_id))
+        .col_expr(
+            peer::Column::LastDeltaCursor,
+            sea_orm::sea_query::Expr::value(Option::<i32>::None),
+        )
+        .exec(&txn)
+        .await?;
+    txn.commit().await?;
+    Ok(deleted)
 }
 
 /// Public wrapper around [`persist_peer_cursor`] exposed to the FFI layer.

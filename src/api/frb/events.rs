@@ -101,6 +101,8 @@ pub async fn try_peer_catalog_delta(peer_id: i32) -> bool {
 /// - `applied:<ops>:<cursor>:<has_more>`: delta applied.
 /// - `fallback_required`: peer did not respond.
 /// - `e2ee_unavailable`: no E2EE capability.
+/// - `connection_pending`: the peer has not accepted our library yet; our
+///   copy of its catalogue is gone, the legacy flow would be refused too.
 /// - `reset_required`: cursor pruned upstream, responder did not populate
 ///   `current_cursor` (older codebase).
 /// - `reset_required:<N>`: cursor pruned upstream, responder reports its
@@ -124,6 +126,7 @@ pub async fn try_peer_catalog_delta_detailed(peer_id: i32) -> String {
         }) => format!("applied:{operations_applied}:{latest_cursor}:{has_more}"),
         Ok(DeltaSyncOutcome::FallbackRequired) => "fallback_required".to_string(),
         Ok(DeltaSyncOutcome::E2eeUnavailable) => "e2ee_unavailable".to_string(),
+        Ok(DeltaSyncOutcome::ConnectionPending) => "connection_pending".to_string(),
         Ok(DeltaSyncOutcome::ResetRequired { current_cursor }) => match current_cursor {
             Some(n) => format!("reset_required:{n}"),
             None => "reset_required".to_string(),

@@ -98,29 +98,61 @@ pub fn schedule_if_peer_visibility_changed(
     true
 }
 
+/// Tell one peer, newly accepted, that our catalogue is now open to it.
+///
+/// A library that asked to pair while connection validation was on got no
+/// book until the owner accepted it. This notice lets an open screen of our
+/// library reload at once; otherwise the next opening of that screen does.
+/// Like the broadcast, it only travels through the relay, and it is not
+/// subject to the broadcast's debounce.
+pub fn schedule_catalog_changed_for_peer(state: AppState, peer: peer::Model) {
+    if !crate::services::hub_gate::is_open() {
+        tracing::debug!("Catalog notify: skipped, hub gate closed");
+        return;
+    }
+    tokio::spawn(async move {
+        if let Some((relay, message)) = prepare_catalog_changed(&state) {
+            send_catalog_changed(&state, &relay, &message, &peer).await;
+        }
+    });
+}
+
+/// The relay transport and the `catalog_changed` message, or `None` when
+/// this library cannot send it yet.
+fn prepare_catalog_changed(state: &AppState) -> Option<(RelayTransport, ClearMessage)> {
+    // Crypto service is required for E2EE sends.
+    let Some(crypto_service) = state.crypto_service().cloned() else {
+        tracing::warn!("Catalog notify: skipped, crypto service not ready");
+        return None;
+    };
+
+    // Our library UUID is included in the payload so the recipient can match
+    // the notification to the correct peer without a DB lookup.
+    let Some(library_uuid) = state.identity_service.library_uuid().map(str::to_string) else {
+        tracing::debug!("Catalog notify: skipped, library UUID not available");
+        return None;
+    };
+
+    let message = ClearMessage {
+        message_type: "catalog_changed".to_string(),
+        payload: json!({ "library_uuid": library_uuid }),
+        timestamp: chrono::Utc::now().timestamp(),
+        message_id: uuid::Uuid::new_v4().to_string(),
+        correlation_id: None,
+        reply_to_mailbox: None,
+        reply_to_write_token: None,
+    };
+    Some((RelayTransport::new(Some(crypto_service)), message))
+}
+
 /// Send `catalog_changed` to every accepted E2EE peer that has relay
 /// credentials. Fire-and-forget per peer (individual failures are logged
 /// but do not abort the loop).
 async fn notify_peers_catalog_changed(state: AppState) {
     let db = state.db();
 
-    // Crypto service is required for E2EE sends.
-    let crypto_service = match state.crypto_service() {
-        Some(svc) => svc.clone(),
-        None => {
-            tracing::warn!("Catalog notify: skipped — crypto service not ready");
-            return;
-        }
-    };
-
-    // Our library UUID is included in the payload so the recipient can match
-    // the notification to the correct peer without a DB lookup.
-    let library_uuid = match state.identity_service.library_uuid() {
-        Some(uuid) => uuid.to_string(),
-        None => {
-            tracing::debug!("Catalog notify: skipped — library UUID not available");
-            return;
-        }
+    let Some((relay, message)) = prepare_catalog_changed(&state) else {
+        return;
     };
 
     // Load accepted peers that have completed key exchange AND have relay
@@ -145,88 +177,86 @@ async fn notify_peers_catalog_changed(state: AppState) {
         return;
     }
 
-    let message = ClearMessage {
-        message_type: "catalog_changed".to_string(),
-        payload: json!({ "library_uuid": library_uuid }),
-        timestamp: chrono::Utc::now().timestamp(),
-        message_id: uuid::Uuid::new_v4().to_string(),
-        correlation_id: None,
-        reply_to_mailbox: None,
-        reply_to_write_token: None,
+    for p in &peers {
+        send_catalog_changed(&state, &relay, &message, p).await;
+    }
+}
+
+/// Deposit `message` in the relay mailbox of `p`, when it has one we may
+/// write to.
+async fn send_catalog_changed(
+    state: &AppState,
+    relay: &RelayTransport,
+    message: &ClearMessage,
+    p: &peer::Model,
+) {
+    // ADR-032: skip peers flagged with a stale write_token inside the
+    // retry window; otherwise every catalog_changed broadcast 404s them.
+    if !p.relay_gate_allows_send() {
+        tracing::debug!(
+            "Catalog notify: peer {} write_token flagged stale (ADR-032), skipping",
+            p.name
+        );
+        return;
+    }
+    let (Some(relay_url), Some(mailbox_id), Some(write_token)) =
+        (&p.relay_url, &p.mailbox_id, &p.relay_write_token)
+    else {
+        tracing::warn!(
+            "Catalog notify: peer {} has no relay credentials (relay_url/mailbox_id/write_token), skipping",
+            p.name
+        );
+        return;
     };
 
-    let relay = RelayTransport::new(Some(crypto_service));
+    // Parse peer's X25519 public key for encryption.
+    let Some(x25519_hex) = &p.x25519_public_key else {
+        tracing::warn!(
+            "Catalog notify: peer {} missing x25519 key, skipping",
+            p.name
+        );
+        return;
+    };
+    let Ok(x_bytes) = hex::decode(x25519_hex) else {
+        tracing::warn!(
+            "Catalog notify: peer {} has invalid x25519 hex, skipping",
+            p.name
+        );
+        return;
+    };
+    let Ok(x_arr) = <[u8; 32]>::try_from(x_bytes.as_slice()) else {
+        tracing::warn!(
+            "Catalog notify: peer {} x25519 key wrong length ({}), skipping",
+            p.name,
+            x_bytes.len()
+        );
+        return;
+    };
+    let peer_x25519 = x25519_dalek::PublicKey::from(x_arr);
 
-    for p in &peers {
-        // ADR-032: skip peers flagged with a stale write_token inside the
-        // retry window; otherwise every catalog_changed broadcast 404s them.
-        if !p.relay_gate_allows_send() {
-            tracing::debug!(
-                "Catalog notify: peer {} write_token flagged stale (ADR-032), skipping",
-                p.name
-            );
-            continue;
+    match relay
+        .send(relay_url, mailbox_id, write_token, &peer_x25519, message)
+        .await
+    {
+        Ok(()) => {
+            tracing::info!("Catalog notify: notified peer {} ({})", p.name, p.id);
         }
-        let (Some(relay_url), Some(mailbox_id), Some(write_token)) =
-            (&p.relay_url, &p.mailbox_id, &p.relay_write_token)
-        else {
-            tracing::warn!(
-                "Catalog notify: peer {} has no relay credentials (relay_url/mailbox_id/write_token), skipping",
+        Err(crate::services::e2ee_transport::E2eeTransportError::PeerError(404, _)) => {
+            // ADR-032: flag the peer's write_token as stale so the next
+            // hour of broadcasts short-circuit at the gate, instead of
+            // re-hammering the dead mailbox once per change event.
+            crate::api::peer::mark_peer_invite_stale(state.db(), p.id).await;
+            tracing::info!(
+                "Catalog notify: peer {} mailbox expired (404), flagged stale (ADR-032)",
                 p.name
             );
-            continue;
-        };
-
-        // Parse peer's X25519 public key for encryption.
-        let Some(x25519_hex) = &p.x25519_public_key else {
+        }
+        Err(e) => {
             tracing::warn!(
-                "Catalog notify: peer {} missing x25519 key, skipping",
-                p.name
-            );
-            continue;
-        };
-        let Ok(x_bytes) = hex::decode(x25519_hex) else {
-            tracing::warn!(
-                "Catalog notify: peer {} has invalid x25519 hex, skipping",
-                p.name
-            );
-            continue;
-        };
-        if x_bytes.len() != 32 {
-            tracing::warn!(
-                "Catalog notify: peer {} x25519 key wrong length ({}), skipping",
+                "Catalog notify: failed to notify peer {} ({}): {e}",
                 p.name,
-                x_bytes.len()
+                p.id
             );
-            continue;
-        }
-        let x_arr: [u8; 32] = x_bytes.try_into().unwrap();
-        let peer_x25519 = x25519_dalek::PublicKey::from(x_arr);
-
-        match relay
-            .send(relay_url, mailbox_id, write_token, &peer_x25519, &message)
-            .await
-        {
-            Ok(()) => {
-                tracing::info!("Catalog notify: notified peer {} ({})", p.name, p.id);
-            }
-            Err(crate::services::e2ee_transport::E2eeTransportError::PeerError(404, _)) => {
-                // ADR-032: flag the peer's write_token as stale so the next
-                // hour of broadcasts short-circuit at the gate, instead of
-                // re-hammering the dead mailbox once per change event.
-                crate::api::peer::mark_peer_invite_stale(state.db(), p.id).await;
-                tracing::info!(
-                    "Catalog notify: peer {} mailbox expired (404), flagged stale (ADR-032)",
-                    p.name
-                );
-            }
-            Err(e) => {
-                tracing::warn!(
-                    "Catalog notify: failed to notify peer {} ({}): {e}",
-                    p.name,
-                    p.id
-                );
-            }
         }
     }
 }

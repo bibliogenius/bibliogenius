@@ -147,6 +147,9 @@ pub async fn try_send_e2ee_with_timeout(
             // Only its pinned keys could have answered, so it has no new keys.
             state.clear_peer_direct_failed(peer.id);
             state.clear_peer_keys_changed(peer.id);
+            if let Some(answer) = &response {
+                crate::api::e2ee::forget_catalogue_of_waiting_owner(state.db(), peer, answer).await;
+            }
             tracing::info!(
                 "E2EE: Sent '{}' to peer {} ({})",
                 message_type,

@@ -15,7 +15,10 @@ use serde_json::json;
 /// Bulk-approve all pending peers (called when connection_validation is toggled OFF).
 /// A library whose pairing the owner ended keeps waiting: the setting is
 /// not about it, and only accepting it one by one restores it (ADR-072 D4).
-pub async fn auto_approve_all_peers(State(db): State<DatabaseConnection>) -> impl IntoResponse {
+pub async fn auto_approve_all_peers(
+    State(state): State<crate::infrastructure::AppState>,
+) -> impl IntoResponse {
+    let db = state.db().clone();
     let pending = peer::Entity::find()
         .filter(peer::Column::ConnectionStatus.eq("pending"))
         .all(&db)
@@ -37,7 +40,14 @@ pub async fn auto_approve_all_peers(State(db): State<DatabaseConnection>) -> imp
         active.connection_status = Set("accepted".to_string());
         active.auto_approve = Set(true);
         active.updated_at = Set(chrono::Utc::now().to_rfc3339());
-        let _ = active.update(&db).await;
+        // Like accepting one library: it waited without any book, tell it
+        // the catalogue is open now.
+        if let Ok(accepted) = active.update(&db).await {
+            crate::services::catalog_notification::schedule_catalog_changed_for_peer(
+                state.clone(),
+                accepted,
+            );
+        }
     }
 
     tracing::info!("✅ Auto-approved {} pending peers", count);
@@ -129,10 +139,11 @@ pub struct UpdatePeerStatusRequest {
 
 /// Update a peer's status (accept or reject a connection request)
 pub async fn update_peer_status(
-    State(db): State<DatabaseConnection>,
+    State(state): State<crate::infrastructure::AppState>,
     Path(peer_id): Path<i32>,
     Json(payload): Json<UpdatePeerStatusRequest>,
 ) -> impl IntoResponse {
+    let db = state.db().clone();
     // Find the peer
     let peer = match peer::Entity::find_by_id(peer_id).one(&db).await {
         Ok(Some(p)) => p,
@@ -236,6 +247,12 @@ pub async fn update_peer_status(
                     },
                 )
                 .await;
+                // The library waited without any book: tell it the
+                // catalogue is open now.
+                crate::services::catalog_notification::schedule_catalog_changed_for_peer(
+                    state.clone(),
+                    updated.clone(),
+                );
             }
 
             (

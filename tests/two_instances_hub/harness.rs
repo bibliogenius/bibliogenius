@@ -647,7 +647,7 @@ impl Instance {
     pub async fn accept_peer(&self, peer_id: i32) {
         let app = Router::new()
             .route("/peers/:id/status", put(api::peer::update_peer_status))
-            .with_state(self.db.clone());
+            .with_state(self.state.clone());
         self.owner_call(
             app,
             "PUT",

@@ -1363,6 +1363,9 @@ pub async fn sync_peer_by_url(
     let books: Vec<crate::models::Book> =
         match try_send_e2ee(&state, &peer, "book_sync_request", request_payload).await {
             Ok(Some(Some(response_msg))) => {
+                if crate::api::e2ee::is_connection_pending(&response_msg) {
+                    return crate::api::e2ee::connection_pending_response();
+                }
                 let answer = BookSyncAnswer::from_payload(&response_msg.payload);
                 // Avatar and library name for relay-only sync (5G fallback)
                 e2ee_avatar = answer.avatar_config;
