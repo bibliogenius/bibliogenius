@@ -875,10 +875,13 @@ async fn apply_pulled_lanes(
         // to its lane but NOT to a sequence, so a hostile hub can re-serve an
         // old-but-valid blob that still decrypts. Reject any blob whose
         // in-ciphertext HLC does not advance past the last one we applied for
-        // this lane. This closes the cold-bootstrap / per-lane-regression gap
-        // that the monotonic pull cursor + LWW leave open: even after the cursor
-        // is reset (e.g. a forced resync) the per-lane floor persists, so a
-        // stale or duplicate blob is dropped rather than rolling the entity back.
+        // this lane. This closes the per-lane-regression gap that the monotonic
+        // pull cursor + LWW leave open: the floor outlives a reset of the pull
+        // cursor (the replay after a new replicated table), so a stale or
+        // duplicate blob is dropped rather than rolling the entity back.
+        // Joining an account clears the floors along with the cursor
+        // (`reset_join_cursors`): until the device has read the account again,
+        // it is as exposed to a replay as a new device (ADR-042 §14, H5).
         let last_hlc = state
             .lane_hlc(&ctx.account_id, &lane.opaque_id, &lane.device_id)
             .await?;
