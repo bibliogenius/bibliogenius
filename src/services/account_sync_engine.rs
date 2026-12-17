@@ -4548,6 +4548,61 @@ mod tests {
         eng_b.finalize().await.unwrap();
     }
 
+    // The other side of the previous case: what the account removed while this
+    // device was away must stay removed, although this device still holds it.
+    #[cfg(feature = "crsqlite")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn real_crsqlite_a_book_removed_on_the_account_does_not_come_back_on_joining_again() {
+        use file_device::*;
+        use sea_orm::ConnectionTrait;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = Arc::new(AccountKeyBundle::generate());
+        let hub = Arc::new(MemHub::default());
+        let eng_a = CrSqliteMergeEngine::open_real_schema_in_memory()
+            .await
+            .unwrap();
+        let state_a = MemState::default();
+        let eng_b = open_file(&dir.path().join("device-b.db")).await;
+        let state_b = DbSyncStateStore::new(eng_b.db().clone());
+
+        add_book(&eng_b, "book-1", "kept").await;
+        add_book(&eng_b, "book-2", "removed on A").await;
+        sync_once(&*hub, &eng_b, &bundle, &state_b, &ctx("devB"))
+            .await
+            .unwrap();
+        sync_once(&*hub, &eng_a, &bundle, &state_a, &ctx("devA"))
+            .await
+            .unwrap();
+
+        sign_out(&eng_b).await;
+        eng_a
+            .db()
+            .execute_unprepared("DELETE FROM books WHERE uuid = 'book-2'")
+            .await
+            .unwrap();
+        sync_once(&*hub, &eng_a, &bundle, &state_a, &ctx("devA"))
+            .await
+            .unwrap();
+        join_again(&eng_b, &bundle).await;
+
+        for _ in 0..2 {
+            sync_once(&*hub, &eng_b, &bundle, &state_b, &ctx("devB2"))
+                .await
+                .unwrap();
+            sync_once(&*hub, &eng_a, &bundle, &state_a, &ctx("devA"))
+                .await
+                .unwrap();
+        }
+
+        let expected = [("book-1".to_owned(), "kept".to_owned())];
+        assert_eq!(books(&eng_a).await, expected, "device A");
+        assert_eq!(books(&eng_b).await, expected, "device B");
+
+        eng_a.finalize().await.unwrap();
+        eng_b.finalize().await.unwrap();
+    }
+
     // Covers travel as files on their own lanes, and a pull comes before a push:
     // the account's cover is written over the one chosen while signed out.
     #[cfg(feature = "crsqlite")]
