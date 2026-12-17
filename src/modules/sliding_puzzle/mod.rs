@@ -4,10 +4,12 @@
 //! all domain types, models, repository, service, and handlers
 //! are contained within this folder.
 //!
-//! Integration points (only 2-3 lines needed in the rest of the codebase):
+//! Integration points in the rest of the codebase (ADR-005):
 //!   - `modules/mod.rs`:  pub mod sliding_puzzle;
 //!   - `api/mod.rs`:  .merge(modules::sliding_puzzle::routes())
 //!   - `infrastructure/db.rs`:  modules::sliding_puzzle::migrate(&db).await?;
+//!   - `api/frb/`: FFI functions for the native app, which does not use the routes
+//!   - core callers: `services/gamification_service.rs`, `services/game_finish.rs`, peer leaderboard sync
 
 pub mod domain;
 pub(crate) mod handlers;
