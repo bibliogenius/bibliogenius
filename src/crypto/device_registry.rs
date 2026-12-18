@@ -45,6 +45,36 @@ pub struct DeviceEntry {
     pub name: String,
 }
 
+impl DeviceEntry {
+    /// Whether `other` is the same physical device seen under another enrollment: same
+    /// identity key AND same name. Every join (passphrase or QR) mints a fresh
+    /// `device_id`, so a device that signs out (a restore does) and joins again leaves
+    /// one entry per join. The old ids stay authorized on purpose: a fresh id avoids the
+    /// clock-regression rejection a reused id would hit after a restore (ADR-042
+    /// section 14, H5), and keeping the old ones means peers still accept what was sent
+    /// under them. The key alone is not enough: a migration to another device (a
+    /// restore that carries the identity) copies the key, and the two devices must not
+    /// be merged. When unsure, a duplicate row is shown rather than a device hidden.
+    pub fn is_same_device_as(&self, other: &DeviceEntry) -> bool {
+        self.ed25519_pk == other.ed25519_pk && self.name == other.name
+    }
+}
+
+/// Group registry entries that are the same device ([`DeviceEntry::is_same_device_as`]),
+/// for display: one group per device, in the order each device first appears, entries in
+/// registry order within a group (the last one is the most recent enrollment). A display
+/// helper only: the registry itself keeps every entry authorized.
+pub fn group_same_devices(devices: &[DeviceEntry]) -> Vec<Vec<&DeviceEntry>> {
+    let mut groups: Vec<Vec<&DeviceEntry>> = Vec::new();
+    for d in devices {
+        match groups.iter_mut().find(|g| g[0].is_same_device_as(d)) {
+            Some(group) => group.push(d),
+            None => groups.push(vec![d]),
+        }
+    }
+    groups
+}
+
 /// The authorized-device set for one account, serialized + signed + published opaque.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceRegistry {
@@ -66,6 +96,21 @@ impl DeviceRegistry {
     /// Look up a device's entry (e.g. to fetch its X25519 key for path-B sealing).
     pub fn device(&self, device_id: &str) -> Option<&DeviceEntry> {
         self.devices.iter().find(|d| d.device_id == device_id)
+    }
+
+    /// The ids of every entry that is the same device as `device_id`
+    /// ([`DeviceEntry::is_same_device_as`]), itself included, in registry order. Just
+    /// `[device_id]` when the id is absent, so removing an unknown id stays a no-op.
+    pub fn device_group_ids(&self, device_id: &str) -> Vec<String> {
+        match self.device(device_id) {
+            Some(target) => self
+                .devices
+                .iter()
+                .filter(|d| d.is_same_device_as(target))
+                .map(|d| d.device_id.clone())
+                .collect(),
+            None => vec![device_id.to_string()],
+        }
     }
 
     /// Return a new registry with `entry` added (or replaced, if its `device_id` is
@@ -105,12 +150,18 @@ impl DeviceRegistry {
     /// The primitive is deliberately **policy-free** (no self / last-device / "who may
     /// remove" guard) so a future authorization model can restrict the caller without
     /// changing this method — the same `without_device` primitive serves both models.
-    /// Those guards live at the call sites (the FFI refuses removing the current device).
+    /// Those guards live at the call sites (`account_sync_engine::remove_device` refuses
+    /// removing the current device).
     pub fn without_device(&self, device_id: &str) -> DeviceRegistry {
+        self.without_devices(&[device_id])
+    }
+
+    /// [`Self::without_device`] for several ids at once: one registry edit, one seq bump.
+    pub fn without_devices(&self, device_ids: &[&str]) -> DeviceRegistry {
         let devices: Vec<DeviceEntry> = self
             .devices
             .iter()
-            .filter(|d| d.device_id != device_id)
+            .filter(|d| !device_ids.contains(&d.device_id.as_str()))
             .cloned()
             .collect();
         DeviceRegistry {
@@ -289,6 +340,65 @@ mod tests {
         assert!(!reg.is_authorized("devX"));
         assert_eq!(reg.device("devA").unwrap().name, "device devA");
         assert!(reg.device("devX").is_none());
+    }
+
+    fn entry_with(id: &str, pk: u8, name: &str) -> DeviceEntry {
+        DeviceEntry {
+            device_id: id.to_string(),
+            ed25519_pk: [pk; 32],
+            x25519_pk: [2u8; 32],
+            name: name.to_string(),
+        }
+    }
+
+    #[test]
+    fn device_group_needs_same_key_and_same_name() {
+        let reg = DeviceRegistry {
+            account_id: "acct-1".to_string(),
+            registry_seq: 1,
+            devices: vec![
+                entry_with("old", 7, "android"),
+                entry_with("other-name", 7, "tablet"),
+                entry_with("other-key", 8, "android"),
+                entry_with("new", 7, "android"),
+            ],
+        };
+        assert_eq!(reg.device_group_ids("new"), vec!["old", "new"]);
+        assert_eq!(reg.device_group_ids("other-name"), vec!["other-name"]);
+        assert_eq!(reg.device_group_ids("other-key"), vec!["other-key"]);
+        assert_eq!(reg.device_group_ids("absent"), vec!["absent"]);
+    }
+
+    #[test]
+    fn group_same_devices_merges_reconnections_only() {
+        let devices = vec![
+            entry_with("old", 7, "android"),
+            entry_with("mac", 9, "mac"),
+            entry_with("other-name", 7, "tablet"),
+            entry_with("other-key", 8, "android"),
+            entry_with("new", 7, "android"),
+        ];
+        let ids: Vec<Vec<&str>> = group_same_devices(&devices)
+            .iter()
+            .map(|g| g.iter().map(|d| d.device_id.as_str()).collect())
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                vec!["old", "new"],
+                vec!["mac"],
+                vec!["other-name"],
+                vec!["other-key"],
+            ]
+        );
+    }
+
+    #[test]
+    fn without_devices_drops_all_ids_in_one_bump() {
+        let reg = registry(); // seq 3, devA + devB
+        let reduced = reg.without_devices(&["devA", "devB"]);
+        assert_eq!(reduced.registry_seq, 4);
+        assert!(reduced.devices.is_empty());
     }
 
     #[test]

@@ -378,33 +378,43 @@ pub async fn account_refresh_devices_ffi() -> Result<String, String> {
     ))
 }
 
-/// Serialize an authorized-device list for the UI, tagging the current device with
-/// `is_self` (the UI hides the "remove" action on it — self-removal goes through
-/// `account_logout_ffi` instead). Shared by the refresh and remove FFIs.
+/// Serialize an authorized-device list for the UI, one row per device: entries that are
+/// the same device signed in again (same key and name, see
+/// `device_registry::group_same_devices`) share a row, so a restore followed by a new
+/// join does not list the device twice. `connection_count` says how many entries the row
+/// stands for. The row holding the current device is tagged `is_self` (the UI hides the
+/// "remove" action on it — self-removal goes through `account_logout_ffi` instead) and
+/// carries the current `device_id`; any other row carries its most recent one. Removing a
+/// row by that id removes the whole group (`account_sync_engine::remove_device`). Shared
+/// by the refresh and remove FFIs.
 fn account_devices_json(
     devices: &[crate::crypto::device_registry::DeviceEntry],
     self_device_id: &str,
 ) -> String {
-    let list: Vec<serde_json::Value> = devices
+    let list: Vec<serde_json::Value> = crate::crypto::device_registry::group_same_devices(devices)
         .iter()
-        .map(|d| {
+        .map(|group| {
+            let current = group.iter().find(|d| d.device_id == self_device_id);
+            let shown = current.or(group.last()).expect("groups are never empty");
             serde_json::json!({
-                "device_id": d.device_id,
-                "name": d.name,
-                "is_self": d.device_id == self_device_id,
+                "device_id": shown.device_id,
+                "name": shown.name,
+                "is_self": current.is_some(),
+                "connection_count": group.len(),
             })
         })
         .collect();
     serde_json::json!({ "devices": list }).to_string()
 }
 
-/// Remove another device from the account's signed registry (soft revocation): shrink
-/// the registry, bump its seq, re-sign, and publish, so every other device stops
-/// applying the removed device's lanes (H3). Returns the refreshed device list JSON.
+/// Remove another device, with all its earlier enrollments, from the account's signed
+/// registry (soft revocation): shrink the registry, bump its seq, re-sign, and publish, so
+/// every other device stops applying the removed device's lanes (H3). Returns the
+/// refreshed device list JSON.
 ///
-/// Refuses to remove THIS device (`device_id == session.device_id`): dropping the current
-/// device from its own registry would strip its lanes while leaving it signed in — a
-/// footgun. Leaving the account on this device is `account_logout_ffi` instead.
+/// Refuses to remove THIS device, or a group of entries that holds it: dropping the
+/// current device from its own registry would strip its lanes while leaving it signed in
+/// — a footgun. Leaving the account on this device is `account_logout_ffi` instead.
 ///
 /// This is a soft, not cryptographic, removal — the removed device keeps the trousseau
 /// and can still read current content or re-add itself; a hard lockout needs key rotation
@@ -425,6 +435,7 @@ pub async fn account_remove_device_ffi(device_id: String) -> Result<String, Stri
         &session.bundle,
         &session.account_id,
         &device_id,
+        &session.device_id,
     )
     .await
     .map_err(|e| e.to_string())?;
@@ -753,5 +764,58 @@ pub async fn account_change_passphrase_ffi(new_passphrase: String) -> Result<Str
             ))
         }
         Err(e) => Err(e.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod account_devices_json_tests {
+    use super::account_devices_json;
+    use crate::crypto::device_registry::DeviceEntry;
+
+    fn entry(id: &str, pk: u8, name: &str) -> DeviceEntry {
+        DeviceEntry {
+            device_id: id.to_string(),
+            ed25519_pk: [pk; 32],
+            x25519_pk: [0u8; 32],
+            name: name.to_string(),
+        }
+    }
+
+    fn rows(devices: &[DeviceEntry], self_id: &str) -> Vec<serde_json::Value> {
+        let json: serde_json::Value =
+            serde_json::from_str(&account_devices_json(devices, self_id)).unwrap();
+        json["devices"].as_array().unwrap().clone()
+    }
+
+    #[test]
+    fn a_device_that_signed_in_again_is_one_row_with_its_latest_id() {
+        let devices = [
+            entry("phone-1", 7, "android"),
+            entry("mac", 9, "mac"),
+            entry("phone-2", 7, "android"),
+        ];
+        let rows = rows(&devices, "mac");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["device_id"], "phone-2");
+        assert_eq!(rows[0]["connection_count"], 2);
+        assert_eq!(rows[0]["is_self"], false);
+        assert_eq!(rows[1]["device_id"], "mac");
+        assert_eq!(rows[1]["connection_count"], 1);
+        assert_eq!(rows[1]["is_self"], true);
+    }
+
+    #[test]
+    fn the_row_of_the_current_device_carries_its_own_id() {
+        // The current device is an older entry of its group: the row is still "this
+        // device" and names the current id, not the group's most recent one.
+        let devices = [
+            entry("phone-now", 7, "android"),
+            entry("phone-later", 7, "android"),
+        ];
+        let rows = rows(&devices, "phone-now");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["device_id"], "phone-now");
+        assert_eq!(rows[0]["is_self"], true);
+        assert_eq!(rows[0]["connection_count"], 2);
     }
 }

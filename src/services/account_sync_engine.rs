@@ -1396,21 +1396,35 @@ pub async fn enroll_device(
 /// longer authorized, so H3 filters its lanes and it can no longer write into the shared
 /// library. This is a **soft** removal — the removed device keeps the trousseau and can
 /// still read current content or re-sign itself back in; a hard lockout needs account key
-/// rotation (deferred, ADR-042 section 13.5). Authorization ("who may remove") is enforced
-/// by the caller, not here (the FFI refuses removing the current device). Returns
-/// [`SyncError::Registry`] if the hub has no registry yet (nothing to remove from).
+/// rotation (deferred, ADR-042 section 13.5). Who may remove is the caller's call; the
+/// one guard kept here is the current device's, below. Returns [`SyncError::Registry`] if
+/// the hub has no registry yet (nothing to remove from).
+///
+/// The device is removed with every other entry of the same device (same key and name,
+/// see [`DeviceRegistry::device_group_ids`]), in one registry edit: the UI shows them as
+/// one row, so removing that row must not leave its older enrollments behind. The group
+/// is resolved on the registry just fetched, and the call is refused if it contains
+/// `self_device_id`: removing the current device goes through sign out instead.
 pub async fn remove_device(
     transport: &dyn LaneTransport,
     state: &dyn SyncStateStore,
     bundle: &AccountKeyBundle,
     account_id: &str,
     device_id: &str,
+    self_device_id: &str,
 ) -> std::result::Result<DeviceRegistry, SyncError> {
     let current = fetch_and_adopt(transport, state, account_id, bundle)
         .await?
         .ok_or_else(|| SyncError::Registry("no registry to remove from".to_string()))?;
 
-    let updated = current.registry.without_device(device_id);
+    let group = current.registry.device_group_ids(device_id);
+    if group.iter().any(|id| id == self_device_id) {
+        return Err(SyncError::Registry(
+            "cannot remove the current device; use sign out instead".to_string(),
+        ));
+    }
+    let group: Vec<&str> = group.iter().map(String::as_str).collect();
+    let updated = current.registry.without_devices(&group);
     publish_updated_registry(transport, state, bundle, account_id, &updated, current.sealed)
         .await?;
     Ok(updated)
@@ -3666,7 +3680,7 @@ mod tests {
         let state = MemState::default();
         seed_sealed_registry(&hub, &registry_for(&["devA", "devB"]), &bundle).await;
 
-        remove_device(&hub, &state, &bundle, "acct-1", "devB")
+        remove_device(&hub, &state, &bundle, "acct-1", "devB", "devA")
             .await
             .unwrap();
 
@@ -3701,7 +3715,7 @@ mod tests {
         let state = MemState::default();
         seed_registry(&hub, &registry_for(&["devA", "devB"]), &bundle).await; // seq 1
 
-        let updated = remove_device(&hub, &state, &bundle, "acct-1", "devB")
+        let updated = remove_device(&hub, &state, &bundle, "acct-1", "devB", "devA")
             .await
             .unwrap();
         assert_eq!(updated.registry_seq, 2);
@@ -3717,12 +3731,74 @@ mod tests {
         assert_eq!(published.registry_seq, 2);
     }
 
+    fn enrollment(id: &str, pk: u8, name: &str) -> crate::crypto::device_registry::DeviceEntry {
+        crate::crypto::device_registry::DeviceEntry {
+            device_id: id.to_string(),
+            ed25519_pk: [pk; 32],
+            x25519_pk: [0u8; 32],
+            name: name.to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn remove_drops_every_enrollment_of_the_same_device_in_one_edit() {
+        // The phone signed out and joined again twice: three entries, same key and name.
+        // A tablet shares the key but not the name: it is another device and stays.
+        let bundle = AccountKeyBundle::generate();
+        let hub = MemHub::default();
+        let state = MemState::default();
+        let mut reg = registry_for(&["devA"]);
+        reg.devices.extend([
+            enrollment("phone-1", 7, "android"),
+            enrollment("phone-2", 7, "android"),
+            enrollment("tablet", 7, "tablet"),
+            enrollment("phone-3", 7, "android"),
+        ]);
+        seed_registry(&hub, &reg, &bundle).await; // seq 1
+
+        let updated = remove_device(&hub, &state, &bundle, "acct-1", "phone-3", "devA")
+            .await
+            .unwrap();
+        assert_eq!(
+            updated.registry_seq, 2,
+            "one registry edit for the whole group"
+        );
+        let ids: Vec<&str> = updated
+            .devices
+            .iter()
+            .map(|d| d.device_id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["devA", "tablet"]);
+    }
+
+    #[tokio::test]
+    async fn remove_refuses_a_group_that_holds_the_current_device() {
+        let bundle = AccountKeyBundle::generate();
+        let hub = MemHub::default();
+        let state = MemState::default();
+        let mut reg = registry_for(&[]);
+        reg.devices.extend([
+            enrollment("phone-old", 7, "android"),
+            enrollment("phone-now", 7, "android"),
+        ]);
+        seed_registry(&hub, &reg, &bundle).await;
+
+        let err = remove_device(&hub, &state, &bundle, "acct-1", "phone-old", "phone-now")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SyncError::Registry(_)));
+        let resp = hub.fetch_registry().await.unwrap();
+        let blob = decode_blob_standard(&resp.blob.unwrap()).unwrap();
+        let published = DeviceRegistry::verify(&blob, &bundle.verifying_key()).unwrap();
+        assert_eq!(published.registry_seq, 1, "nothing was republished");
+    }
+
     #[tokio::test]
     async fn remove_without_existing_registry_errors() {
         let bundle = AccountKeyBundle::generate();
         let hub = MemHub::default(); // no registry published
         let state = MemState::default();
-        let err = remove_device(&hub, &state, &bundle, "acct-1", "devB")
+        let err = remove_device(&hub, &state, &bundle, "acct-1", "devB", "devA")
             .await
             .unwrap_err();
         assert!(matches!(err, SyncError::Registry(_)));
@@ -3746,7 +3822,7 @@ mod tests {
             .unwrap();
 
         // devA removes devX (republishes seq 2 without devX).
-        remove_device(&hub, &state_a, &bundle, "acct-1", "devX")
+        remove_device(&hub, &state_a, &bundle, "acct-1", "devX", "devA")
             .await
             .unwrap();
 
