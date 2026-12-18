@@ -134,37 +134,43 @@ fn enrollment_status_json(
     .to_string()
 }
 
-/// Rehydrate the in-RAM session from disk if empty: decrypt the trousseau under the
-/// device-local key and re-authenticate with the hub. Errors if no session is persisted.
+/// Rebuild the unlocked session from the stored row: decrypt the trousseau under the
+/// device-local key and hand it to `client` with renewal armed. No network call: the hub
+/// need not be reachable to open the account (ADR-075), the client logs in on its first
+/// bearer-protected call, and again whenever the hub expires its token.
+async fn restore_account_session(
+    db: &DatabaseConnection,
+    library_uuid: &str,
+    mut client: crate::services::account_sync_client::AccountSyncClient,
+) -> Result<AccountSession, String> {
+    let persisted = crate::services::account_session_service::load(db, library_uuid)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("No account session on this device")?;
+    let bundle = std::sync::Arc::new(persisted.bundle);
+    // The hub's session token dies 30 minutes after login and this session object
+    // outlives it: the client mints its own, from the first call on.
+    client.enable_auto_reauth(persisted.email.clone(), std::sync::Arc::clone(&bundle));
+    Ok(AccountSession {
+        bundle,
+        client,
+        account_id: persisted.account_id,
+        device_id: persisted.device_id,
+        email: persisted.email,
+    })
+}
+
+/// Open the in-RAM session from disk if empty. Errors if no session is persisted.
+/// Never contacts the hub: see [`restore_account_session`].
 async fn ensure_account_session<'a>(
     guard: &'a mut tokio::sync::MutexGuard<'_, Option<AccountSession>>,
 ) -> Result<&'a mut AccountSession, String> {
     if guard.is_none() {
         let db = db().ok_or("Database not initialized")?;
         let lib = account_library_uuid()?;
-        let persisted = crate::services::account_session_service::load(db, &lib)
-            .await
-            .map_err(|e| e.to_string())?
-            .ok_or("No account session on this device")?;
-        let mut client = crate::services::account_sync_client::AccountSyncClient::new()
+        let client = crate::services::account_sync_client::AccountSyncClient::new()
             .map_err(|e| e.to_string())?;
-        // Re-authenticate from the trousseau (the stored token is not persisted).
-        client
-            .login(&persisted.email, &persisted.bundle)
-            .await
-            .map_err(|e| e.to_string())?;
-        let bundle = std::sync::Arc::new(persisted.bundle);
-        // The token minted just above dies after 30 minutes (the hub's session TTL) and
-        // this session object outlives it: arm the client's own renewal, or every call
-        // past that mark 401s until the app restarts.
-        client.enable_auto_reauth(persisted.email.clone(), std::sync::Arc::clone(&bundle));
-        **guard = Some(AccountSession {
-            bundle,
-            client,
-            account_id: persisted.account_id,
-            device_id: persisted.device_id,
-            email: persisted.email,
-        });
+        **guard = Some(restore_account_session(db, &lib, client).await?);
     }
     Ok(guard.as_mut().expect("session populated above"))
 }
@@ -638,6 +644,10 @@ pub async fn shutdown_backend_ffi() -> Result<String, String> {
 pub async fn account_logout_ffi() -> Result<String, String> {
     let db = db().ok_or("Database not initialized")?;
 
+    // The session lock comes first and is held to the end. An exchange in progress holds
+    // it while it writes its cursors, so none can land after the reset below.
+    let mut session = ACCOUNT_SESSION.lock().await;
+
     // Demote the replicated tables from CRRs back to plain tables so the database is
     // no longer locked to cr-sqlite builds (writable by any build), reversing the
     // enrollment lock-in. Done before clearing the session row so the invariant
@@ -651,7 +661,7 @@ pub async fn account_logout_ffi() -> Result<String, String> {
     crate::services::account_session_service::clear(db)
         .await
         .map_err(|e| e.to_string())?;
-    *ACCOUNT_SESSION.lock().await = None;
+    *session = None;
     *PENDING_PAIRING_DEVICE_ID.lock().await = None;
     Ok("Signed out".to_string())
 }
@@ -817,5 +827,114 @@ mod account_devices_json_tests {
         assert_eq!(rows[0]["device_id"], "phone-now");
         assert_eq!(rows[0]["is_self"], true);
         assert_eq!(rows[0]["connection_count"], 2);
+    }
+}
+
+#[cfg(test)]
+mod restore_account_session_tests {
+    use super::restore_account_session;
+    use crate::crypto::account_keys::AccountKeyBundle;
+    use crate::services::account_session_service::{generate_device_id, persist};
+    use crate::services::account_sync_client::AccountSyncClient;
+    use sea_orm::Database;
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    async fn db_with_session(lib: &str) -> (sea_orm::DatabaseConnection, String) {
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        crate::infrastructure::db::run_migrations(&db)
+            .await
+            .unwrap();
+        let device_id = generate_device_id();
+        persist(
+            &db,
+            lib,
+            "acct-1",
+            "r@e.org",
+            &device_id,
+            &AccountKeyBundle::generate(),
+        )
+        .await
+        .unwrap();
+        (db, device_id)
+    }
+
+    /// The account opens with the hub down: no request leaves, and the session carries the
+    /// stored identity and trousseau.
+    #[tokio::test]
+    async fn opens_the_account_without_reaching_the_hub() {
+        let (db, device_id) = db_with_session("lib-1").await;
+        // Nothing listens here: any request would fail.
+        let client = AccountSyncClient::with_base_url("http://127.0.0.1:1");
+
+        let session = restore_account_session(&db, "lib-1", client).await.unwrap();
+
+        assert_eq!(session.account_id, "acct-1");
+        assert_eq!(session.email, "r@e.org");
+        assert_eq!(session.device_id, device_id);
+        assert!(!session.client.is_authenticated());
+    }
+
+    /// The first protected call logs in with the stored trousseau, then goes through.
+    #[tokio::test]
+    async fn the_first_call_logs_in_by_itself() {
+        let (db, _) = db_with_session("lib-2").await;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/account/challenge"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "challenge": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc",
+                "expires_at": "2026-01-01T00:00:00Z",
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/account/login"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "token": "fresh",
+                "account_id": "acct-1",
+                "descriptor": {
+                    "account_salt": "c2FsdA",
+                    "kdf_params": {"algo":"argon2id","version":19,"m":65536,"t":3,"p":1},
+                    "schema_version": 1,
+                    "auth_method": "passphrase",
+                    "aead_alg": "AES-256-GCM",
+                    "account_auth_pk": "cGs",
+                    "descriptor_sig": "c2ln",
+                },
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/account/registry"))
+            .and(header("authorization", "Bearer fresh"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"registry_seq": 0, "blob": null})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AccountSyncClient::with_base_url(server.uri());
+        let session = restore_account_session(&db, "lib-2", client).await.unwrap();
+
+        session.client.get_registry().await.unwrap();
+        assert!(session.client.is_authenticated());
+    }
+
+    #[tokio::test]
+    async fn refuses_when_no_session_is_stored() {
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        crate::infrastructure::db::run_migrations(&db)
+            .await
+            .unwrap();
+        let client = AccountSyncClient::with_base_url("http://127.0.0.1:1");
+        let err = restore_account_session(&db, "lib-3", client)
+            .await
+            .err()
+            .expect("no session stored");
+        assert!(err.contains("No account session"));
     }
 }

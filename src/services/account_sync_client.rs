@@ -595,15 +595,26 @@ impl AccountSyncClient {
     /// `build` rebuilds the request rather than taking one, because a `RequestBuilder` is
     /// consumed on send and the retry needs a second, identical one carrying the new token.
     /// A 401 that we cannot renew away (no credentials armed, or the re-login itself
-    /// fails) is surfaced to the caller.
+    /// fails) is surfaced to the caller. A missing token is handled the same way as an
+    /// expired one when credentials are armed.
     async fn send_authed<T, F>(&self, build: F) -> Result<T>
     where
         T: DeserializeOwned,
         F: Fn() -> RequestBuilder,
     {
-        let token = self
-            .current_token()
-            .ok_or(AccountSyncError::NotAuthenticated)?;
+        let token = match self.current_token() {
+            Some(token) => token,
+            // A session opened from the stored trousseau holds no token until its first
+            // call (the hub need not be reachable to open it): with renewal armed, no
+            // token is an expired one. Without it, there is nothing to log in with.
+            None => {
+                if !self.renew_session("").await? {
+                    return Err(AccountSyncError::NotAuthenticated);
+                }
+                self.current_token()
+                    .ok_or(AccountSyncError::NotAuthenticated)?
+            }
+        };
         match self.send_json(build().bearer_auth(token.as_str())).await {
             Err(AccountSyncError::Hub(401, body)) => {
                 if !self.renew_session(&token).await? {
@@ -920,6 +931,55 @@ mod tests {
         assert_eq!(resp.high_change_seq, 42);
         // The renewed token is the one kept for subsequent calls.
         assert_eq!(client.current_token().unwrap().as_str(), "fresh");
+    }
+
+    /// A session rebuilt from the stored trousseau holds no token until its first call
+    /// (the hub may be unreachable when it is opened, ADR-075). With renewal armed, a
+    /// missing token is an expired one: log in, then send the call once.
+    #[tokio::test]
+    async fn missing_token_is_renewed_when_auto_reauth_is_armed() {
+        let server = MockServer::start().await;
+        mount_login(&server, "fresh", 1).await;
+        Mock::given(method("POST"))
+            .and(path("/api/account/push"))
+            .and(wiremock::matchers::header("authorization", "Bearer fresh"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"accepted": 0, "high_change_seq": 5})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut client = AccountSyncClient::with_base_url(server.uri());
+        client.enable_auto_reauth("a@b.co", Arc::new(AccountKeyBundle::generate()));
+        assert!(!client.is_authenticated());
+
+        let resp = client.push("dev-1", &[]).await.unwrap();
+        assert_eq!(resp.high_change_seq, 5);
+        assert_eq!(client.current_token().unwrap().as_str(), "fresh");
+    }
+
+    /// Two calls racing on a client with no token log in once: the loser finds the token
+    /// the winner installed.
+    #[tokio::test]
+    async fn concurrent_calls_without_a_token_log_in_once() {
+        let server = MockServer::start().await;
+        mount_login(&server, "fresh", 1).await;
+        Mock::given(method("GET"))
+            .and(path("/api/account/registry"))
+            .and(wiremock::matchers::header("authorization", "Bearer fresh"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"registry_seq": 0, "blob": null})),
+            )
+            .mount(&server)
+            .await;
+
+        let mut client = AccountSyncClient::with_base_url(server.uri());
+        client.enable_auto_reauth("a@b.co", Arc::new(AccountKeyBundle::generate()));
+        let (a, b) = tokio::join!(client.get_registry(), client.get_registry());
+        assert!(a.is_ok() && b.is_ok());
     }
 
     /// Without credentials armed (the one-shot signup/enrollment clients) there is nothing
