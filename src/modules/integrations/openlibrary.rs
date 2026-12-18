@@ -380,7 +380,7 @@ async fn try_fetch_cover_url_at(covers_base: &str, isbn: &str) -> Result<Option<
     // Encoded: the ISBN column has no validator, so a hand-typed "/" or "?"
     // would otherwise alter the path or truncate it.
     let cover_url = format!("{}/b/isbn/{}-L.jpg", covers_base, urlencoding::encode(isbn));
-    let check_url = format!("{}?default=false", &cover_url);
+    let check_url = format!("{}?default=false", cover_url);
 
     // Redirects are not followed: an existing cover is answered with a
     // redirect to an archive.org image server, slow to reach (1.5 to 2.1 s on

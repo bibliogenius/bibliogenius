@@ -230,11 +230,7 @@ async fn is_book_eligible_for_deletion<C: ConnectionTrait>(
         .filter(book_tags::Column::BookId.eq(book_id))
         .count(db)
         .await?;
-    if tags > 0 {
-        return Ok(false);
-    }
-
-    Ok(true)
+    Ok(tags == 0)
 }
 
 #[cfg(test)]
