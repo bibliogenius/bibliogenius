@@ -738,7 +738,7 @@ async fn merge_lane(
 /// local write fail are the same ones that make a merge fail. Every one of those
 /// failures is self-correcting on the next cycle. Raising the anti-rollback floor
 /// is NOT bookkeeping and stays fatal: it is the H5 obligation.
-async fn retry_pending_lanes(
+pub(crate) async fn retry_pending_lanes(
     engine: &dyn MergeEngine,
     state: &dyn SyncStateStore,
     account_id: &str,
@@ -879,7 +879,7 @@ async fn forget_pending_lane(
 /// the cursor held for each device reached over the local network. The
 /// fingerprint is stored once per account, so a source that checked it on its
 /// own would consume the change, and the other sources would never replay.
-async fn replay_if_replicated_set_changed(
+pub(crate) async fn replay_if_replicated_set_changed(
     engine: &dyn MergeEngine,
     state: &dyn SyncStateStore,
     account_id: &str,
@@ -905,12 +905,12 @@ async fn replay_if_replicated_set_changed(
 
 /// Counters carried across the pages of one cycle's pull.
 #[derive(Debug, Default)]
-struct PullProgress {
+pub(crate) struct PullProgress {
     /// Lanes in the retry queue, kept under [`MAX_PENDING_LANES`].
-    queued: usize,
+    pub(crate) queued: usize,
     /// Lanes skipped because this build does not replicate their type, logged
     /// once at the end of the cycle.
-    skipped_unknown: usize,
+    pub(crate) skipped_unknown: usize,
 }
 
 /// Authenticate, open and apply a page of other devices' sealed lanes.
@@ -922,7 +922,7 @@ struct PullProgress {
 /// local network serves the same sealed lanes and goes through the same path, so
 /// a lane received by both roads gives the result of receiving it once.
 #[allow(clippy::too_many_arguments)]
-async fn apply_pulled_lanes(
+pub(crate) async fn apply_pulled_lanes(
     engine: &dyn MergeEngine,
     bundle: &AccountKeyBundle,
     state: &dyn SyncStateStore,

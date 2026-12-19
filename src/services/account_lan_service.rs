@@ -242,14 +242,18 @@ pub fn senders_of(registry: &DeviceRegistry, own_device_id: &str) -> Vec<PeerInf
         .devices
         .iter()
         .filter(|d| !own.contains(&d.device_id))
-        .filter_map(|d| {
-            let verifying_key = ed25519_dalek::VerifyingKey::from_bytes(&d.ed25519_pk).ok()?;
-            Some(PeerInfo {
-                verifying_key,
-                x25519_public: x25519_dalek::PublicKey::from(d.x25519_pk),
-            })
-        })
+        .filter_map(peer_info_of)
         .collect()
+}
+
+/// The keys an envelope to or from the device of `entry` is matched against, or `None`
+/// when its Ed25519 key is not a valid point.
+pub fn peer_info_of(entry: &crate::crypto::device_registry::DeviceEntry) -> Option<PeerInfo> {
+    let verifying_key = ed25519_dalek::VerifyingKey::from_bytes(&entry.ed25519_pk).ok()?;
+    Some(PeerInfo {
+        verifying_key,
+        x25519_public: x25519_dalek::PublicKey::from(entry.x25519_pk),
+    })
 }
 
 /// Whether `sender` is one of the other devices of the account: both its keys are the
