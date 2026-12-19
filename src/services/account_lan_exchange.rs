@@ -33,7 +33,7 @@ use crate::services::account_lan_service::{
 use crate::services::account_sync_client::{LanePull, decode_blob_standard};
 use crate::services::account_sync_engine::{
     COVER_ENTITY_TYPE, ChangeCursor, CoverSink, MergeEngine, PeerCursor, PullProgress, SyncContext,
-    SyncError, SyncStateStore, SyncStats, apply_pulled_lanes, local_registry_copy,
+    SyncError, SyncStateStore, SyncStats, apply_pulled_lanes, cover_beats, local_registry_copy,
     replay_if_replicated_set_changed, retry_pending_lanes,
 };
 use crate::services::crypto_service::{CryptoService, NonceStore, PeerInfo};
@@ -368,17 +368,19 @@ impl LanExchange<'_> {
             let lane = self
                 .bundle
                 .opaque_id_b64(COVER_ENTITY_TYPE, &entry.book_uuid);
-            let mut held = authored_here.get(&entry.book_uuid).copied().unwrap_or(0);
-            for device in &registry.devices {
-                if device.device_id != self.device_id {
-                    held = held.max(
-                        self.state
-                            .lane_hlc(self.account_id, &lane, &device.device_id)
-                            .await?,
-                    );
-                }
-            }
-            if entry.h > held {
+            // The best cover this device holds: the one it set itself, by its file's time,
+            // or the best lane applied from any device. The peer's wins by the same rule
+            // as when a lane is applied (`cover_beats`), the same second included.
+            let own = authored_here
+                .get(&entry.book_uuid)
+                .map(|h| (*h, self.device_id.to_string()));
+            let applied = self.state.highest_lane_hlc(self.account_id, &lane).await?;
+            let held = own.into_iter().chain(applied).max();
+            let asked = match &held {
+                Some((h, device)) => cover_beats(entry.h, peer_device_id, *h, device),
+                None => entry.h > 0,
+            };
+            if asked {
                 wanted.push(entry.book_uuid.clone());
             }
         }
@@ -1564,6 +1566,55 @@ mod tests {
             .collect();
         assert_eq!(asked, [vec!["b2".to_string(), "b4".to_string()]]);
         assert_eq!(stats.covers_asked, 2);
+    }
+
+    #[tokio::test]
+    async fn two_covers_of_the_same_second_are_settled_by_device_id_as_on_the_hub_road() {
+        let w = World::new().await;
+        // The peer is `dev-server`, which sorts after `dev-requester` and `dev-aaa` and
+        // before `dev-third`. Every cover below is of the second the peer lists.
+        let lane = |uuid: &str| w.bundle.opaque_id_b64("cover", uuid);
+        w.requester_state
+            .set_lane_hlc(ACCOUNT, &lane("held-by-greater"), "dev-third", 100)
+            .await
+            .unwrap();
+        w.requester_state
+            .set_lane_hlc(ACCOUNT, &lane("held-by-lesser"), "dev-aaa", 100)
+            .await
+            .unwrap();
+        let own = Covers {
+            authored: vec![("set-here".to_string(), 100)],
+        };
+        let listed = ["held-by-greater", "held-by-lesser", "set-here"].map(|u| CoverEntry {
+            book_uuid: u.to_string(),
+            h: 100,
+        });
+        let script = Scripted::new(vec![
+            ok(|_| {}),
+            ok(|r| r.cover_list = listed.to_vec()),
+            ok(|_| {}),
+            ok(|_| {}),
+        ]);
+        let (mine, sink) = (RecordingEngine::default(), RecordingSink::default());
+
+        w.requester(&mine, &sink, &own)
+            .exchange(&script, SERVER)
+            .await
+            .unwrap();
+
+        let asked: Vec<_> = script
+            .requests()
+            .into_iter()
+            .filter_map(|r| match r.part {
+                LanesPart::Covers { book_uuids } => Some(book_uuids),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            asked,
+            [vec!["held-by-lesser".to_string(), "set-here".to_string()]],
+            "the peer's cover wins against a lesser id, loses against a greater one"
+        );
     }
 
     #[tokio::test]

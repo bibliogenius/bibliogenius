@@ -97,22 +97,28 @@ fn local_covers(
             continue;
         }
         let path = covers_dir.join(cover_url::local_cover_filename(&uuid));
-        let Ok(meta) = std::fs::metadata(&path) else {
-            // cover_url says local but the file is absent (e.g. not yet
-            // received from the originating device): nothing to push.
+        // cover_url says local but the file may be absent (e.g. not yet received
+        // from the originating device): nothing to push.
+        let Some(mtime) = file_mtime(&path) else {
             continue;
         };
-        // Freshness clock: the file mtime advances when the user replaces
-        // the photo, so the receiver rewrites only on a real change.
-        let mtime = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
         out.push(LocalCover { uuid, path, mtime });
     }
     out
+}
+
+/// The cover file's mtime in epoch seconds, `None` when it cannot be read. Freshness
+/// clock: it advances when the user replaces the photo, so the receiver rewrites only
+/// on a real change.
+fn file_mtime(path: &std::path::Path) -> Option<i64> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some(
+        meta.modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0),
+    )
 }
 
 /// Read a cover file and re-encode it to fit a lane blob, or say why not.
@@ -317,6 +323,30 @@ impl CoverSink for FsCoverSink {
             .await
             .map_err(|e| SyncError::State(format!("record received cover {book_uuid}: {e}")))?;
         Ok(())
+    }
+
+    /// The file time of the cover this device holds when the device put it there
+    /// itself: the same test that decides which covers it serves to its peers. A
+    /// received cover, untouched since it was written, has none: its date is its
+    /// lane's.
+    async fn local_cover_hlc(&self, book_uuid: &str) -> Result<Option<i64>, SyncError> {
+        if !is_safe_uuid(book_uuid) {
+            return Ok(None);
+        }
+        let path = self
+            .covers_dir
+            .join(cover_url::local_cover_filename(book_uuid));
+        let Some(mtime) = tokio::task::spawn_blocking(move || file_mtime(&path))
+            .await
+            .map_err(|e| SyncError::State(format!("cover stat task: {e}")))?
+        else {
+            return Ok(None);
+        };
+        let received = cover_sync_state::received_mtime(&self.db, book_uuid)
+            .await
+            .map_err(|e| SyncError::State(format!("load received cover {book_uuid}: {e}")))?;
+        // Received at this very mtime and untouched since: not its own.
+        Ok((received != Some(mtime)).then_some(mtime))
     }
 }
 
@@ -537,6 +567,47 @@ mod tests {
             mtime
         );
         assert!(!cover_sync_state::serves(&received, "book-r", mtime));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn the_sink_dates_only_a_cover_put_on_the_device_by_its_file() {
+        let db = db().await;
+        let dir = std::env::temp_dir().join(format!("bg_cover_local_hlc_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sink = FsCoverSink::new(db.clone(), dir.clone());
+        assert_eq!(
+            sink.local_cover_hlc("book-l").await.unwrap(),
+            None,
+            "no file"
+        );
+
+        // Received: the file is as recent as its reception, and says nothing.
+        sink.write_cover("book-l", b"JPEGDATA", 42).await.unwrap();
+        assert_eq!(sink.local_cover_hlc("book-l").await.unwrap(), None);
+
+        // The user replaces the photo afterwards: the file's time counts.
+        let replaced = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(dir.join("book-l.jpg"))
+            .unwrap()
+            .set_modified(replaced)
+            .unwrap();
+        let expected = replaced
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        assert_eq!(
+            sink.local_cover_hlc("book-l").await.unwrap(),
+            Some(expected)
+        );
+
+        // A photo this device never recorded is its own.
+        std::fs::write(dir.join("book-own.jpg"), b"x").unwrap();
+        assert!(sink.local_cover_hlc("book-own").await.unwrap().is_some());
+        // And a uuid that is not a file name is nobody's.
+        assert_eq!(sink.local_cover_hlc("../x").await.unwrap(), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

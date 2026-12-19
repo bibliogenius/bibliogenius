@@ -520,6 +520,15 @@ pub trait SyncStateStore: Send + Sync {
         device_id: &str,
         hlc: i64,
     ) -> std::result::Result<(), SyncError>;
+    /// The freshest lane seen for an entity across every device of the account, as
+    /// `(hlc, device_id)`; `None` when no device has a floor for it. For a cover,
+    /// whose lane is the same for all devices, this is the cover this device holds
+    /// from the account (see [`cover_beats`]).
+    async fn highest_lane_hlc(
+        &self,
+        account_id: &str,
+        opaque_id: &str,
+    ) -> std::result::Result<Option<(i64, String)>, SyncError>;
 
     /// Lanes an earlier cycle pulled but could not merge, oldest first, each paired
     /// with its lane's current anti-rollback floor (ADR-058). Retried at the start
@@ -572,6 +581,26 @@ pub trait CoverSink: Send + Sync {
         bytes: &[u8],
         hlc: i64,
     ) -> std::result::Result<(), SyncError>;
+
+    /// The freshness clock of the cover this device holds for the book when the
+    /// device put it there itself (the user's own photo), `None` when it holds none
+    /// or only a received one. A received cover is dated by the lane it came from,
+    /// never by its file: the file is written at reception time, which is always later
+    /// than the lane's clock.
+    async fn local_cover_hlc(
+        &self,
+        _book_uuid: &str,
+    ) -> std::result::Result<Option<i64>, SyncError> {
+        Ok(None)
+    }
+}
+
+/// Whether a cover made at `hlc` by `author` replaces the one held, made at
+/// `held_hlc` by `held_author`: the latest wins, and when two covers share the same
+/// second the greater device id wins. Every device applies the same rule, so they all
+/// end on the same cover whatever order the lanes reach them in.
+pub(crate) fn cover_beats(hlc: i64, author: &str, held_hlc: i64, held_author: &str) -> bool {
+    (hlc, author) > (held_hlc, held_author)
 }
 
 /// A cover source/sink that produces and persists nothing. Used by the row-only
@@ -913,6 +942,30 @@ pub(crate) struct PullProgress {
     pub(crate) skipped_unknown: usize,
 }
 
+/// Whether a pulled cover lane replaces the cover this device holds for the book.
+async fn cover_wins(
+    state: &dyn SyncStateStore,
+    cover_sink: &dyn CoverSink,
+    ctx: &SyncContext,
+    lane: &LanePull,
+    frame: &LaneBlob,
+) -> std::result::Result<bool, SyncError> {
+    if let Some((held_hlc, held_device)) = state
+        .highest_lane_hlc(&ctx.account_id, &lane.opaque_id)
+        .await?
+        && !cover_beats(frame.h, &lane.device_id, held_hlc, &held_device)
+    {
+        return Ok(false);
+    }
+    // A photo put on this device itself is dated by its file, the only clock it has.
+    if let Some(own_hlc) = cover_sink.local_cover_hlc(&frame.u).await?
+        && !cover_beats(frame.h, &lane.device_id, own_hlc, &ctx.device_id)
+    {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
 /// Authenticate, open and apply a page of other devices' sealed lanes.
 ///
 /// The checks do not depend on where the lanes came from: H3 against the
@@ -987,6 +1040,21 @@ pub(crate) async fn apply_pulled_lanes(
             // A cover write failure (e.g. a full disk) is isolated: log and skip
             // this lane WITHOUT raising the HLC floor, so the cover is retried on
             // the next cycle and one bad cover never blocks row convergence.
+            //
+            // Two devices can replace the cover of the same book, on lanes of their
+            // own, so the floor above does not compare them: the latest cover wins
+            // (`cover_beats`), against the best lane already seen for this cover and
+            // against a photo put on this device itself. A cover that loses is
+            // settled all the same, floor raised and nothing written, so it is not
+            // looked at again. The best lane is read from the floors, never from the
+            // file on disk: the file is written when the lane is received, which is
+            // always later than the lane's clock.
+            if !cover_wins(state, cover_sink, ctx, lane, &frame).await? {
+                state
+                    .set_lane_hlc(&ctx.account_id, &lane.opaque_id, &lane.device_id, frame.h)
+                    .await?;
+                continue;
+            }
             if let Err(e) = cover_sink.write_cover(&frame.u, &frame.c, frame.h).await {
                 tracing::warn!(book = %frame.u, error = %e, "failed to write a synced cover; will retry next cycle");
                 continue;
@@ -1850,6 +1918,33 @@ impl SyncStateStore for DbSyncStateStore {
         Ok(())
     }
 
+    async fn highest_lane_hlc(
+        &self,
+        account_id: &str,
+        opaque_id: &str,
+    ) -> std::result::Result<Option<(i64, String)>, SyncError> {
+        let row = self
+            .db
+            .query_one(Statement::from_sql_and_values(
+                self.db.get_database_backend(),
+                "SELECT last_hlc, device_id FROM account_lane_hlc \
+                 WHERE account_id = ? AND opaque_id = ? \
+                 ORDER BY last_hlc DESC, device_id DESC LIMIT 1",
+                [account_id.into(), opaque_id.into()],
+            ))
+            .await
+            .map_err(|e| SyncError::State(e.to_string()))?;
+        row.map(|r| {
+            Ok((
+                r.try_get::<i64>("", "last_hlc")
+                    .map_err(|e| SyncError::State(e.to_string()))?,
+                r.try_get::<String>("", "device_id")
+                    .map_err(|e| SyncError::State(e.to_string()))?,
+            ))
+        })
+        .transpose()
+    }
+
     async fn pending_lanes(
         &self,
         account_id: &str,
@@ -2122,6 +2217,20 @@ mod tests {
             );
             self.lane.lock().unwrap().insert(key, hlc);
             Ok(())
+        }
+        async fn highest_lane_hlc(
+            &self,
+            account_id: &str,
+            opaque_id: &str,
+        ) -> std::result::Result<Option<(i64, String)>, SyncError> {
+            Ok(self
+                .lane
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|((acct, oid, _), _)| acct == account_id && oid == opaque_id)
+                .map(|((_, _, device), hlc)| (*hlc, device.clone()))
+                .max())
         }
 
         async fn pending_lanes(
@@ -2468,6 +2577,8 @@ mod tests {
     struct CollectingCovers {
         to_push: Mutex<Vec<OutboundCover>>,
         written: Mutex<Vec<(String, Vec<u8>, i64)>>,
+        // The covers this device put there itself, by book uuid, with their clock.
+        own: Mutex<HashMap<String, i64>>,
     }
 
     #[async_trait]
@@ -2490,6 +2601,12 @@ mod tests {
                 .unwrap()
                 .push((book_uuid.to_string(), bytes.to_vec(), hlc));
             Ok(())
+        }
+        async fn local_cover_hlc(
+            &self,
+            book_uuid: &str,
+        ) -> std::result::Result<Option<i64>, SyncError> {
+            Ok(self.own.lock().unwrap().get(book_uuid).copied())
         }
     }
 
@@ -2711,6 +2828,195 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(b_covers.written.lock().unwrap().len(), 1, "no rewrite");
+    }
+
+    /// Device `device` makes `book-1`'s cover at `hlc` and pushes it to the hub.
+    async fn push_cover(hub: &MemHub, bundle: &AccountKeyBundle, device: &str, hlc: i64) {
+        let covers = CollectingCovers::default();
+        covers.to_push.lock().unwrap().push(OutboundCover {
+            book_uuid: "book-1".to_string(),
+            bytes: format!("from-{device}").into_bytes(),
+            hlc,
+        });
+        sync_once_with_covers(
+            hub,
+            &FakeEngine::new(device),
+            bundle,
+            &MemState::default(),
+            &ctx(device),
+            &covers,
+            &NoopCovers {},
+        )
+        .await
+        .unwrap();
+    }
+
+    /// One pull by `device` into `covers`, from a hub that already holds the lanes.
+    async fn pull_covers(
+        hub: &MemHub,
+        bundle: &AccountKeyBundle,
+        state: &MemState,
+        device: &str,
+        covers: &CollectingCovers,
+    ) {
+        sync_once_with_covers(
+            hub,
+            &FakeEngine::new(device),
+            bundle,
+            state,
+            &ctx(device),
+            &NoopCovers {},
+            covers,
+        )
+        .await
+        .unwrap();
+    }
+
+    /// The bytes of the cover the sink was left with: the last one written.
+    fn final_cover(covers: &CollectingCovers) -> Option<Vec<u8>> {
+        covers.written.lock().unwrap().last().map(|w| w.1.clone())
+    }
+
+    /// Hub holding the covers `makers` made, pushed in that order (the hub serves
+    /// them in the order it received them).
+    async fn hub_with_covers(bundle: &AccountKeyBundle, makers: &[(&str, i64)]) -> MemHub {
+        let hub = MemHub::default();
+        for (device, hlc) in makers {
+            push_cover(&hub, bundle, device, *hlc).await;
+        }
+        hub
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_devices_replacing_one_cover_leave_the_latest_whatever_the_arrival_order() {
+        let bundle = AccountKeyBundle::generate();
+        for order in [
+            [("devA", 100), ("devB", 200)],
+            [("devB", 200), ("devA", 100)],
+        ] {
+            let hub = hub_with_covers(&bundle, &order).await;
+            let covers = CollectingCovers::default();
+
+            pull_covers(&hub, &bundle, &MemState::default(), "devC", &covers).await;
+
+            assert_eq!(
+                final_cover(&covers).as_deref(),
+                Some(&b"from-devB"[..]),
+                "arrival order {order:?}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cover_that_lost_is_not_written_even_for_a_moment() {
+        let bundle = AccountKeyBundle::generate();
+        let hub = hub_with_covers(&bundle, &[("devB", 200), ("devA", 100)]).await;
+        let covers = CollectingCovers::default();
+        let state = MemState::default();
+
+        pull_covers(&hub, &bundle, &state, "devC", &covers).await;
+
+        assert_eq!(covers.written.lock().unwrap().len(), 1, "only the winner");
+        // Its floor is raised all the same: the lane is settled, not retried.
+        let oid = bundle.opaque_id_b64(COVER_ENTITY_TYPE, "book-1");
+        assert_eq!(state.lane_hlc("acct-1", &oid, "devA").await.unwrap(), 100);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_covers_of_the_same_second_are_settled_by_the_greater_device_id() {
+        let bundle = AccountKeyBundle::generate();
+        for order in [
+            [("devA", 100), ("devB", 100)],
+            [("devB", 100), ("devA", 100)],
+        ] {
+            let hub = hub_with_covers(&bundle, &order).await;
+            let covers = CollectingCovers::default();
+
+            pull_covers(&hub, &bundle, &MemState::default(), "devC", &covers).await;
+
+            assert_eq!(
+                final_cover(&covers).as_deref(),
+                Some(&b"from-devB"[..]),
+                "arrival order {order:?}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_two_authors_of_a_same_second_cover_agree_on_the_winner() {
+        let bundle = AccountKeyBundle::generate();
+        let hub = hub_with_covers(&bundle, &[("devA", 100), ("devB", 100)]).await;
+        // A and B each made their own cover in that second; each pulls the other's.
+        let on_a = CollectingCovers::default();
+        on_a.own.lock().unwrap().insert("book-1".to_string(), 100);
+        let on_b = CollectingCovers::default();
+        on_b.own.lock().unwrap().insert("book-1".to_string(), 100);
+
+        pull_covers(&hub, &bundle, &MemState::default(), "devA", &on_a).await;
+        pull_covers(&hub, &bundle, &MemState::default(), "devB", &on_b).await;
+
+        assert_eq!(
+            final_cover(&on_a).as_deref(),
+            Some(&b"from-devB"[..]),
+            "A gives way to B"
+        );
+        assert_eq!(final_cover(&on_b), None, "B keeps its own");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cover_put_on_this_device_is_kept_against_an_older_lane_and_replaced_by_a_newer() {
+        let bundle = AccountKeyBundle::generate();
+        let hub = hub_with_covers(&bundle, &[("devA", 200)]).await;
+        let oid = bundle.opaque_id_b64(COVER_ENTITY_TYPE, "book-1");
+
+        // The photo taken here is more recent than the lane: kept, and the lane is
+        // settled so it is not looked at again.
+        let newer = CollectingCovers::default();
+        newer.own.lock().unwrap().insert("book-1".to_string(), 300);
+        let state = MemState::default();
+        pull_covers(&hub, &bundle, &state, "devC", &newer).await;
+        assert!(newer.written.lock().unwrap().is_empty());
+        assert_eq!(state.lane_hlc("acct-1", &oid, "devA").await.unwrap(), 200);
+
+        // An older one gives way.
+        let older = CollectingCovers::default();
+        older.own.lock().unwrap().insert("book-1".to_string(), 50);
+        pull_covers(&hub, &bundle, &MemState::default(), "devC", &older).await;
+        assert_eq!(final_cover(&older).as_deref(), Some(&b"from-devA"[..]));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_received_cover_is_dated_by_its_lane_not_by_the_time_it_was_written() {
+        let bundle = AccountKeyBundle::generate();
+        let covers = CollectingCovers::default();
+        let state = MemState::default();
+        let hub = MemHub::default();
+
+        // A's cover arrives, then B's later one, then A republishes at 120, after B's
+        // 150: the write times on this device are all later than any of those clocks,
+        // and only the lanes' clocks decide.
+        push_cover(&hub, &bundle, "devA", 100).await;
+        pull_covers(&hub, &bundle, &state, "devC", &covers).await;
+        push_cover(&hub, &bundle, "devB", 150).await;
+        pull_covers(&hub, &bundle, &state, "devC", &covers).await;
+        assert_eq!(final_cover(&covers).as_deref(), Some(&b"from-devB"[..]));
+        push_cover(&hub, &bundle, "devA", 120).await;
+        pull_covers(&hub, &bundle, &state, "devC", &covers).await;
+
+        assert_eq!(final_cover(&covers).as_deref(), Some(&b"from-devB"[..]));
+        assert_eq!(covers.written.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_cover_beats_the_one_held_by_clock_then_by_device_id() {
+        assert!(cover_beats(2, "a", 1, "z"));
+        assert!(!cover_beats(1, "z", 2, "a"));
+        assert!(cover_beats(1, "b", 1, "a"));
+        assert!(!cover_beats(1, "a", 1, "b"));
+        assert!(
+            !cover_beats(1, "a", 1, "a"),
+            "the same cover does not replace itself"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -5035,11 +5341,12 @@ mod tests {
         eng_b.finalize().await.unwrap();
     }
 
-    // Covers travel as files on their own lanes, and a pull comes before a push:
-    // the account's cover is written over the one chosen while signed out.
+    // Covers travel as files on their own lanes, and the latest wins: a photo chosen
+    // while signed out, more recent than the account's cover, survives the join and
+    // goes out to the other devices.
     #[cfg(feature = "crsqlite")]
     #[tokio::test(flavor = "multi_thread")]
-    async fn real_crsqlite_a_cover_replaced_while_signed_out_gives_way_to_the_accounts() {
+    async fn real_crsqlite_a_cover_replaced_while_signed_out_survives_the_join() {
         use crate::services::cover_sync::{DbCoverSource, FsCoverSink};
         use file_device::*;
         use sea_orm::ConnectionTrait;
@@ -5055,6 +5362,11 @@ mod tests {
             let image = image::open(path).unwrap().to_rgb8();
             let pixel = image.get_pixel(image.width() / 2, image.height() / 2).0;
             pixel[0] > 200 && pixel[2] < 60
+        }
+        fn is_blue(path: &Path) -> bool {
+            let image = image::open(path).unwrap().to_rgb8();
+            let pixel = image.get_pixel(image.width() / 2, image.height() / 2).0;
+            pixel[2] > 200 && pixel[0] < 60
         }
         async fn sync_with_covers(
             hub: &MemHub,
@@ -5117,8 +5429,8 @@ mod tests {
             sync_with_covers(&hub, &eng_a, &bundle, &state_a, "devA", &covers_a).await;
         }
 
-        assert!(is_red(&photo_a), "device A keeps the account's cover");
-        assert!(is_red(&photo_b), "device B gets the account's cover back");
+        assert!(is_blue(&photo_b), "device B keeps the more recent photo");
+        assert!(is_blue(&photo_a), "device A receives it");
 
         eng_a.finalize().await.unwrap();
         eng_b.finalize().await.unwrap();

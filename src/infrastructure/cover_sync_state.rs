@@ -110,6 +110,23 @@ pub async fn received_mtimes(db: &DatabaseConnection) -> Result<HashMap<String, 
     Ok(out)
 }
 
+/// The mtime at which this device received the cover of `book_uuid`, `None` when it
+/// did not (its own, or of unknown origin). One row, for a caller that asks about one
+/// book: [`received_mtimes`] reads them all.
+pub async fn received_mtime(
+    db: &DatabaseConnection,
+    book_uuid: &str,
+) -> Result<Option<i64>, DbErr> {
+    let row = db
+        .query_one(Statement::from_sql_and_values(
+            db.get_database_backend(),
+            "SELECT file_mtime FROM cover_sync_state WHERE book_uuid = ? AND received = 1",
+            [book_uuid.into()],
+        ))
+        .await?;
+    row.map(|r| r.try_get("", "file_mtime")).transpose()
+}
+
 /// Whether this device serves the cover of `book_uuid` whose file has `file_mtime`
 /// on the local network: unless it holds it as received at that very mtime. A file
 /// touched since was replaced here, and a book with no row was never synced: both
