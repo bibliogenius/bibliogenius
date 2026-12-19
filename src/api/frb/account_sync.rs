@@ -912,7 +912,8 @@ async fn lan_devices_seen(
 /// this same device answers `Busy` to anyone who asks meanwhile.
 ///
 /// JSON `{"synced":true,"applied","covers","failed","registry_adopted","restarted"}`, or
-/// `{"synced":false,"reason"}` for `restart_required`, `peer_not_seen` and
+/// `{"synced":false,"reason"}` for `restart_required`, `peer_not_seen`, `peer_busy` (the peer
+/// held its session through every try, as when both devices tap together), `signed_out` and
 /// `data_engine_unavailable`: states the UI explains, not failures.
 pub async fn account_lan_sync_ffi(peer_device_id: String) -> Result<String, String> {
     #[cfg(feature = "account_sync")]
@@ -1035,7 +1036,8 @@ type DeliverTo<'a> = dyn Fn(
 enum LanSync {
     /// The exchange completed: the JSON object the app reads (`"synced":true` and the counts).
     Synced(serde_json::Value),
-    /// A state the UI explains, not a failure (`restart_required`, `peer_not_seen`).
+    /// A state the UI explains, not a failure (`restart_required`, `peer_not_seen`,
+    /// `peer_busy`).
     NotSynced(&'static str),
 }
 
@@ -1145,8 +1147,16 @@ async fn lan_sync_report<'a, N: crate::services::crypto_service::NonceStore>(
         retry: RetryPolicy::default(),
     }
     .exchange(&transport, peer_device_id)
-    .await
-    .map_err(log_sync_failure)?;
+    .await;
+    let stats = match stats {
+        Ok(stats) => stats,
+        // Two devices that tap together each hold their session for their own pull and
+        // answer each other "busy". Not a failure: the person taps again.
+        Err(crate::services::account_sync_engine::SyncError::PeerBusy) => {
+            return Ok(LanSync::NotSynced("peer_busy"));
+        }
+        Err(e) => return Err(log_sync_failure(e)),
+    };
 
     let applied = stats.rows_applied + stats.retried_applied;
     tracing::info!(
@@ -1254,9 +1264,10 @@ async fn lan_sync_both<'a, N: crate::services::crypto_service::NonceStore>(
 
     let (report, asked) = {
         let guard = lock.lock().await;
-        let session = guard
-            .as_ref()
-            .ok_or_else(|| log_sync_failure("no open account session"))?;
+        // The session was opened a moment ago; a sign-out since leaves nothing to tap with.
+        let Some(session) = guard.as_ref() else {
+            return Ok(LanSync::NotSynced("signed_out").into_json());
+        };
         let report = lan_sync_report(
             db,
             session,
@@ -2528,6 +2539,89 @@ mod account_lan_serving_tests {
         assert_eq!(out["reason"], "peer_not_seen");
         assert!(out.get("peer").is_none());
         assert_eq!(asked.load(Ordering::SeqCst), 0);
+        me.engine.finalize().await.unwrap();
+        server.engine.finalize().await.unwrap();
+    }
+
+    /// Two devices that tap together each hold their session for their own pull and answer
+    /// the other "busy": neither can pull. The tap says so with a reason the screen can show,
+    /// instead of failing, and asks nobody to pull since its own pull did not happen.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tap_against_a_peer_that_stays_busy_says_so_and_asks_nobody() {
+        let server = fixture().await;
+        let me = requester_of(&server).await;
+        let crypto = CryptoService::new(copy_of(&me.requester), InMemoryNonceStore::new());
+        let (pulled, asked) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let to_server = |_: &crate::services::account_lan_http::SeenDevice| {
+            Ok(Box::new(ToServer {
+                server: &server,
+                asked: &pulled,
+            }) as Box<dyn Deliver + '_>)
+        };
+        let ask = |_: &crate::services::account_lan_http::SeenDevice| {
+            Ok(Box::new(Stub {
+                reply: || Ok(Delivered::Busy),
+                asked: &asked,
+            }) as Box<dyn Deliver + '_>)
+        };
+        // The peer is in an exchange of its own for as long as this one tries.
+        let peer_busy = server.lock.lock().await;
+
+        let out = lan_sync_both(
+            me.engine.db(),
+            &me.lock,
+            &[announced(&server.server, "192.168.1.20")],
+            None,
+            &crypto,
+            &to_server,
+            &ask,
+            "dev-server",
+        )
+        .await
+        .unwrap();
+
+        let out: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(out["synced"], false);
+        assert_eq!(out["reason"], "peer_busy");
+        assert_eq!(asked.load(Ordering::SeqCst), 0);
+        assert_eq!(authors_of(&me).await, 0);
+        drop(peer_busy);
+        me.engine.finalize().await.unwrap();
+        server.engine.finalize().await.unwrap();
+    }
+
+    /// The session is opened, then let go of, then taken again for the tap: a sign-out in
+    /// between leaves nothing to tap with, and says so.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tap_after_a_sign_out_says_so() {
+        let server = fixture().await;
+        let me = requester_of(&server).await;
+        let crypto = CryptoService::new(copy_of(&me.requester), InMemoryNonceStore::new());
+        let pulled = AtomicUsize::new(0);
+        let to_server = |_: &crate::services::account_lan_http::SeenDevice| {
+            Ok(Box::new(ToServer {
+                server: &server,
+                asked: &pulled,
+            }) as Box<dyn Deliver + '_>)
+        };
+        *me.lock.lock().await = None;
+
+        let out = lan_sync_both(
+            me.engine.db(),
+            &me.lock,
+            &[announced(&server.server, "192.168.1.20")],
+            None,
+            &crypto,
+            &to_server,
+            &to_server,
+            "dev-server",
+        )
+        .await
+        .unwrap();
+
+        let out: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(out["synced"], false);
+        assert_eq!(out["reason"], "signed_out");
         me.engine.finalize().await.unwrap();
         server.engine.finalize().await.unwrap();
     }

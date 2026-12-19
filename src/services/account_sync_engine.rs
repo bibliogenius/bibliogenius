@@ -76,6 +76,10 @@ pub enum SyncError {
     /// Device-registry verification/adoption failed (bad signature, wrong account, or a
     /// rollback / replay attempt).
     Registry(String),
+    /// The peer answered "busy" or "rate limited" to every try of an exchange on the local
+    /// network (it holds its session for an exchange of its own). Nothing is wrong: the
+    /// person tries again, and the screen says so.
+    PeerBusy,
 }
 
 impl std::fmt::Display for SyncError {
@@ -87,6 +91,7 @@ impl std::fmt::Display for SyncError {
             Self::State(e) => write!(f, "Sync state error: {e}"),
             Self::Encoding(e) => write!(f, "Encoding error: {e}"),
             Self::Registry(e) => write!(f, "Device registry error: {e}"),
+            Self::PeerBusy => write!(f, "The peer stayed busy: try again later"),
         }
     }
 }

@@ -526,9 +526,7 @@ impl LanExchange<'_> {
                 tokio::time::sleep(self.retry.delay(attempt)).await;
             }
         }
-        Err(SyncError::Transport(
-            "the peer stayed busy: try again later".to_string(),
-        ))
+        Err(SyncError::PeerBusy)
     }
 
     /// Adopt the registry the peer sent, when it sent one. It goes through the same
@@ -1517,7 +1515,7 @@ mod tests {
         let mine = RecordingEngine::default();
         server.busy.store(100, Ordering::SeqCst);
         let result = w.run(&server, &mine, &sink, &NoCovers).await;
-        assert!(matches!(&result, Err(SyncError::Transport(m)) if m.contains("busy")));
+        assert!(matches!(&result, Err(SyncError::PeerBusy)));
         assert!(mine.applied_uuids().is_empty());
         assert_eq!(
             w.requester_state
