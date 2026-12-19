@@ -796,6 +796,231 @@ async fn serve_account_lan<N: crate::services::crypto_service::NonceStore>(
     }
 }
 
+/// The signed device registry this device holds, with no call to the hub.
+async fn lan_registry(
+    db: &DatabaseConnection,
+    session: &AccountSession,
+) -> Result<Option<crate::crypto::device_registry::DeviceRegistry>, String> {
+    let state = crate::services::account_sync_engine::DbSyncStateStore::new(db.clone());
+    crate::services::account_sync_engine::local_registry_copy(
+        &state,
+        &session.account_id,
+        &session.bundle,
+    )
+    .await
+    .map(|found| found.map(|(registry, _)| registry))
+    .map_err(|e| e.to_string())
+}
+
+/// The other devices of the account that announce themselves on the local network now.
+///
+/// JSON `{"devices":[{"device_id","name"}]}`, empty when the registry is not held yet. The
+/// address of each stays inside: the app picks a device by its id (ADR-075, D5).
+pub async fn account_lan_devices_ffi() -> Result<String, String> {
+    let db = db().ok_or("Database not initialized")?;
+    let mut guard = ACCOUNT_SESSION.lock().await;
+    let session = ensure_account_session(&mut guard).await?;
+    let seen = lan_devices_seen(db, session, &crate::services::mdns::get_local_peers()).await?;
+    let devices: Vec<_> = seen
+        .iter()
+        .map(|d| serde_json::json!({ "device_id": d.device_id, "name": d.name }))
+        .collect();
+    Ok(serde_json::json!({ "devices": devices }).to_string())
+}
+
+async fn lan_devices_seen(
+    db: &DatabaseConnection,
+    session: &AccountSession,
+    on_network: &[crate::services::mdns::DiscoveredPeer],
+) -> Result<Vec<crate::services::account_lan_http::SeenDevice>, String> {
+    Ok(match lan_registry(db, session).await? {
+        Some(registry) => crate::services::account_lan_http::devices_seen(
+            &registry,
+            &session.device_id,
+            on_network,
+        ),
+        None => Vec::new(),
+    })
+}
+
+/// Pull from another device of the account, over the local network, what it authored
+/// (ADR-075, D1 to D3). One direction: this device asks, the other answers.
+///
+/// The session lock is held from the start to the end, as the hub cycle holds it: the
+/// cursors written at the end cannot interleave with a sign-out, and the serving side of
+/// this same device answers `Busy` to anyone who asks meanwhile.
+///
+/// JSON `{"synced":true,"applied","covers","failed","registry_adopted","restarted"}`, or
+/// `{"synced":false,"reason"}` for `restart_required`, `peer_not_seen` and
+/// `data_engine_unavailable`: states the UI explains, not failures.
+pub async fn account_lan_sync_ffi(peer_device_id: String) -> Result<String, String> {
+    #[cfg(feature = "account_sync")]
+    {
+        use crate::services::account_lan_exchange::Deliver;
+        use crate::services::account_lan_http::HttpDeliver;
+
+        let db = db().ok_or("Database not initialized")?;
+        let covers_dir = covers_dir().map(|dir| dir.as_path());
+        let crypto = lan_crypto(db)?;
+        let mut guard = ACCOUNT_SESSION.lock().await;
+        let session = ensure_account_session(&mut guard)
+            .await
+            .map_err(log_sync_failure)?;
+        lan_sync(
+            db,
+            session,
+            &crate::services::mdns::get_local_peers(),
+            covers_dir,
+            &crypto,
+            &|device| Ok(Box::new(HttpDeliver::new(&device.url)?) as Box<dyn Deliver>),
+            &peer_device_id,
+        )
+        .await
+    }
+
+    #[cfg(not(feature = "account_sync"))]
+    {
+        let _ = peer_device_id;
+        Ok(serde_json::json!({
+            "synced": false,
+            "reason": "data_engine_unavailable",
+        })
+        .to_string())
+    }
+}
+
+/// This device's keys with the replay store of the database, for the envelopes of an exchange.
+#[cfg(feature = "account_sync")]
+fn lan_crypto(
+    db: &DatabaseConnection,
+) -> Result<
+    crate::services::crypto_service::CryptoService<
+        crate::infrastructure::nonce_store::SqliteNonceStore,
+    >,
+    String,
+> {
+    let identity = IDENTITY_SERVICE
+        .get()
+        .ok_or("Identity not initialized")?
+        .identity()?;
+    let (signing, x25519) = identity.export_secret_bytes();
+    Ok(crate::services::crypto_service::CryptoService::new(
+        crate::crypto::identity::NodeIdentity::from_bytes(&signing, &x25519),
+        crate::infrastructure::nonce_store::SqliteNonceStore::new(db.clone()),
+    ))
+}
+
+/// How [`lan_sync`] gets the carrying to a device: HTTP in the app, the serving side in the
+/// same process in the tests.
+#[cfg(feature = "account_sync")]
+type DeliverTo<'a> = dyn Fn(
+        &crate::services::account_lan_http::SeenDevice,
+    ) -> Result<
+        Box<dyn crate::services::account_lan_exchange::Deliver + 'a>,
+        crate::services::account_sync_engine::SyncError,
+    > + Sync
+    + 'a;
+
+/// The exchange with `peer_device_id`, on a session the caller holds. `deliver_to` carries
+/// the requests to a device the registry and the network agree on: HTTP in the app, the
+/// serving side in the same process in the tests.
+#[cfg(feature = "account_sync")]
+async fn lan_sync<'a, N: crate::services::crypto_service::NonceStore>(
+    db: &DatabaseConnection,
+    session: &AccountSession,
+    on_network: &[crate::services::mdns::DiscoveredPeer],
+    covers_dir: Option<&std::path::Path>,
+    crypto: &crate::services::crypto_service::CryptoService<N>,
+    deliver_to: &DeliverTo<'a>,
+    peer_device_id: &str,
+) -> Result<String, String> {
+    use crate::services::account_lan_exchange::{LanExchange, RetryPolicy, SealedTransport};
+    use crate::services::account_lan_service::{LanCovers, NoCovers, peer_info_of};
+    use crate::services::account_sync_engine::{CoverSink, NoopCovers};
+
+    // The tables are not CRRs until the restart that follows enrollment: say so, as the hub
+    // cycle does, rather than failing on a missing `crsql_*` function.
+    if !crate::infrastructure::crsqlite_crr::crrs_present(db)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        return Ok(
+            serde_json::json!({ "synced": false, "reason": "restart_required" }).to_string(),
+        );
+    }
+
+    let registry = lan_registry(db, session)
+        .await?
+        .ok_or_else(|| log_sync_failure("no device registry: nobody is authorized"))?;
+    let seen =
+        crate::services::account_lan_http::devices_seen(&registry, &session.device_id, on_network);
+    let Some(device) = seen.iter().find(|d| d.device_id == peer_device_id) else {
+        return Ok(serde_json::json!({ "synced": false, "reason": "peer_not_seen" }).to_string());
+    };
+    let peer = registry
+        .device(peer_device_id)
+        .and_then(peer_info_of)
+        .ok_or_else(|| log_sync_failure("the peer's key is not valid"))?;
+    let deliver = deliver_to(device).map_err(log_sync_failure)?;
+    let transport = SealedTransport::new(crypto, peer, deliver.as_ref());
+
+    let engine = crate::services::crsqlite_engine::CrSqliteMergeEngine::new(db.clone());
+    let state = crate::services::account_sync_engine::DbSyncStateStore::new(db.clone());
+    // Custom covers are files: without the covers directory (the server binary) there are
+    // none to take or to give.
+    let fs_sink = covers_dir
+        .map(|dir| crate::services::cover_sync::FsCoverSink::new(db.clone(), dir.to_path_buf()));
+    let own_covers = covers_dir
+        .map(|dir| crate::services::cover_sync::DbLanCovers::new(db.clone(), dir.to_path_buf()));
+    let noop = NoopCovers {};
+    let sink: &dyn CoverSink = match &fs_sink {
+        Some(sink) => sink,
+        None => &noop,
+    };
+    let own: &dyn LanCovers = match &own_covers {
+        Some(covers) => covers,
+        None => &NoCovers,
+    };
+
+    let stats = LanExchange {
+        engine: &engine,
+        state: &state,
+        bundle: &session.bundle,
+        account_id: &session.account_id,
+        device_id: &session.device_id,
+        cover_sink: sink,
+        own_covers: own,
+        retry: RetryPolicy::default(),
+    }
+    .exchange(&transport, peer_device_id)
+    .await
+    .map_err(log_sync_failure)?;
+
+    let applied = stats.rows_applied + stats.retried_applied;
+    tracing::info!(
+        applied,
+        covers = stats.covers_applied,
+        failed = stats.failed,
+        "account_lan_sync: exchange complete"
+    );
+    // The hub cycle merges a second favorites collection a lane may have brought in; so
+    // does this road, with the same idempotent merge.
+    if applied > 0
+        && let Err(e) = crate::services::favorites_service::resolve_favorites_collection(db).await
+    {
+        tracing::warn!(error = ?e, "favorites merge after sync failed; next favorites access retries");
+    }
+    Ok(serde_json::json!({
+        "synced": true,
+        "applied": applied,
+        "covers": stats.covers_applied,
+        "failed": stats.failed,
+        "registry_adopted": stats.registry_adopted,
+        "restarted": stats.restarted,
+    })
+    .to_string())
+}
+
 /// Score a candidate passphrase locally for the signup strength meter. No network, no DB,
 /// no logging (SECURITY_GUIDELINES F7: the check is 100% local). Returns JSON
 /// `{score 0-4, length, acceptable, warning, suggestions}`; the UI gates the signup button
@@ -1593,5 +1818,213 @@ mod account_lan_serving_tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         f.engine.finalize().await.unwrap();
+    }
+
+    // -- the requesting side ------------------------------------------------
+
+    use super::lan_sync;
+    use crate::services::account_lan_exchange::{Deliver, Delivered};
+    use crate::services::account_sync_engine::SyncError;
+    use crate::services::mdns::DiscoveredPeer;
+    use async_trait::async_trait;
+    use sea_orm::{EntityTrait, PaginatorTrait};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// The serving device of a fixture, reached in the same process.
+    struct ToServer<'a> {
+        server: &'a Fixture,
+        asked: &'a AtomicUsize,
+    }
+
+    #[async_trait]
+    impl Deliver for ToServer<'_> {
+        async fn deliver(
+            &self,
+            envelope: &crate::crypto::envelope::EncryptedEnvelope,
+        ) -> Result<Delivered, SyncError> {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            match serve_account_lan(
+                self.server.engine.db(),
+                &self.server.lock,
+                &open_gate(),
+                None,
+                &server_crypto(self.server),
+                LanInput::Envelope(envelope),
+            )
+            .await
+            {
+                AccountLan::Answer(answer) => Ok(Delivered::Envelope(*answer)),
+                AccountLan::Busy => Ok(Delivered::Busy),
+                AccountLan::Refused(e) => Err(SyncError::Transport(e.to_string())),
+            }
+        }
+    }
+
+    /// The requesting device: its own database, the account's key, the same registry.
+    async fn requester_of(server: &Fixture) -> Fixture {
+        let engine = CrSqliteMergeEngine::open_real_schema_in_memory()
+            .await
+            .unwrap();
+        let registry = DeviceRegistry {
+            account_id: "acct-1".to_string(),
+            registry_seq: 2,
+            devices: vec![
+                entry("dev-server", &server.server),
+                entry("dev-requester", &server.requester),
+            ],
+        };
+        DbSyncStateStore::new(engine.db().clone())
+            .store_registry(
+                "acct-1",
+                2,
+                &registry.sign(&server.bundle.signing_key()).unwrap(),
+            )
+            .await
+            .unwrap();
+        let session = AccountSession {
+            bundle: server.bundle.clone(),
+            client: AccountSyncClient::with_base_url("http://127.0.0.1:1"),
+            account_id: "acct-1".to_string(),
+            device_id: "dev-requester".to_string(),
+            email: "r@e.org".to_string(),
+        };
+        Fixture {
+            engine,
+            lock: tokio::sync::Mutex::new(Some(session)),
+            bundle: server.bundle.clone(),
+            server: copy_of(&server.server),
+            requester: copy_of(&server.requester),
+        }
+    }
+
+    fn announced(identity: &NodeIdentity, address: &str) -> DiscoveredPeer {
+        DiscoveredPeer {
+            name: "lib".to_string(),
+            host: "host.local.".to_string(),
+            port: 8080,
+            addresses: vec![address.to_string()],
+            library_id: None,
+            ed25519_public_key: Some(hex::encode(identity.verifying_key().to_bytes())),
+            x25519_public_key: Some(hex::encode(identity.x25519_public_key().to_bytes())),
+            discovered_at: "2026-12-19T00:00:00Z".to_string(),
+        }
+    }
+
+    async fn authors_of(f: &Fixture) -> u64 {
+        crate::models::author::Entity::find()
+            .count(f.engine.db())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_device_seen_on_the_network_is_pulled_from() {
+        let server = fixture().await;
+        let me = requester_of(&server).await;
+        let asked = AtomicUsize::new(0);
+        let crypto = CryptoService::new(copy_of(&me.requester), InMemoryNonceStore::new());
+        let guard = me.lock.lock().await;
+        let session = guard.as_ref().unwrap();
+
+        let out = lan_sync(
+            me.engine.db(),
+            session,
+            &[announced(&server.server, "192.168.1.20")],
+            None,
+            &crypto,
+            &|_| {
+                Ok(Box::new(ToServer {
+                    server: &server,
+                    asked: &asked,
+                }) as Box<dyn Deliver + '_>)
+            },
+            "dev-server",
+        )
+        .await
+        .unwrap();
+
+        let out: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(out["synced"], true);
+        assert_eq!(out["applied"], 3);
+        assert_eq!(out["failed"], 0);
+        assert_eq!(authors_of(&me).await, 3);
+        assert!(
+            asked.load(Ordering::SeqCst) >= 2,
+            "the rows, then the covers"
+        );
+        drop(guard);
+        me.engine.finalize().await.unwrap();
+        server.engine.finalize().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_device_that_is_not_on_the_network_is_not_asked() {
+        let server = fixture().await;
+        let me = requester_of(&server).await;
+        let asked = AtomicUsize::new(0);
+        let crypto = CryptoService::new(copy_of(&me.requester), InMemoryNonceStore::new());
+        let guard = me.lock.lock().await;
+        let session = guard.as_ref().unwrap();
+        let stranger = NodeIdentity::generate();
+
+        for on_network in [
+            Vec::new(),
+            // Announced by someone who has not the keys of the entry.
+            vec![announced(&stranger, "192.168.1.20")],
+            // The right keys at an address that leaves the local network.
+            vec![announced(&server.server, "8.8.8.8")],
+        ] {
+            let out = lan_sync(
+                me.engine.db(),
+                session,
+                &on_network,
+                None,
+                &crypto,
+                &|_| {
+                    Ok(Box::new(ToServer {
+                        server: &server,
+                        asked: &asked,
+                    }) as Box<dyn Deliver + '_>)
+                },
+                "dev-server",
+            )
+            .await
+            .unwrap();
+            let out: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(out["synced"], false);
+            assert_eq!(out["reason"], "peer_not_seen");
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), 0);
+        assert_eq!(authors_of(&me).await, 0);
+        drop(guard);
+        me.engine.finalize().await.unwrap();
+        server.engine.finalize().await.unwrap();
+    }
+
+    /// Only the other devices of the account are offered, never this one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_devices_offered_are_the_other_ones_that_announce_themselves() {
+        use super::lan_devices_seen;
+        let server = fixture().await;
+        let me = requester_of(&server).await;
+        let guard = me.lock.lock().await;
+        let session = guard.as_ref().unwrap();
+
+        let seen = lan_devices_seen(
+            me.engine.db(),
+            session,
+            &[
+                announced(&server.server, "192.168.1.20"),
+                announced(&server.requester, "192.168.1.21"),
+            ],
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].device_id, "dev-server");
+        drop(guard);
+        me.engine.finalize().await.unwrap();
+        server.engine.finalize().await.unwrap();
     }
 }

@@ -5,6 +5,7 @@
 
 pub mod account_enrollment;
 pub mod account_lan_exchange;
+pub mod account_lan_http;
 pub mod account_lan_service;
 pub mod account_pairing;
 pub mod account_passphrase_rotation;
