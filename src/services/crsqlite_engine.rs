@@ -24,13 +24,15 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Mutex;
 
 use async_trait::async_trait;
+use futures::TryStreamExt;
 use sea_orm::{ConnectionTrait, DatabaseConnection, Statement};
 use serde::{Deserialize, Serialize};
 use sqlx::sqlite::SqliteRow;
 use sqlx::{Row, TypeInfo, ValueRef};
 
 use super::account_sync_engine::{
-    ApplyOutcome, EntityRef, InboundChange, MergeEngine, MergeEngineError, OutboundChange,
+    ApplyOutcome, ChangeCursor, ChangePage, EntityRef, InboundChange, MergeEngine,
+    MergeEngineError, OutboundChange,
 };
 
 /// A SQLite value as carried in a `crsql_changes.val` cell (ANY-typed).
@@ -170,6 +172,68 @@ impl CrSqliteMergeEngine {
         Ok(())
     }
 
+    /// The FULL column set of `changed` entities, grouped per entity (ADR-056). The
+    /// lane store keeps one blob per (entity, device) and overwrites it on every
+    /// push, so a blob that carried only the columns above the watermark would
+    /// overwrite the only complete copy of the row and leave a late-bootstrapping
+    /// device with a changeset it cannot apply on an empty database. This read is
+    /// deliberately unfiltered on both `db_version` and `site_id`: the blob must
+    /// carry the whole row, including columns last written long before the
+    /// watermark and columns authored by another device.
+    ///
+    /// It IS narrowed to the tables that actually changed. `crsql_changes` spans
+    /// every CRR, so without this an edit to one book would read the clock rows of
+    /// the whole library on every cycle, which the constrained-device budget does
+    /// not allow. Correctness does not depend on the predicate being pushed down
+    /// into the virtual table: unfiltered rows are dropped by the `changed` lookup
+    /// below either way.
+    async fn full_rows_of(
+        &self,
+        changed: &HashSet<(String, Vec<u8>)>,
+    ) -> Result<BTreeMap<(String, Vec<u8>), Vec<ChangeRow>>, MergeEngineError> {
+        let pool = self.db.get_sqlite_connection_pool();
+        let tables: BTreeSet<&str> = changed.iter().map(|(t, _)| t.as_str()).collect();
+        let placeholders = vec!["?"; tables.len()].join(", ");
+        let sql = format!(
+            "SELECT \"table\" AS tbl, pk, cid, val, col_version, db_version, site_id, cl, seq \
+             FROM crsql_changes WHERE \"table\" IN ({placeholders})"
+        );
+        let mut query = sqlx::query(&sql);
+        for table in &tables {
+            query = query.bind(*table);
+        }
+
+        // Group rows per entity — keyed by (table, packed pk), since cr-sqlite's
+        // `crsql_changes` spans every CRR and the same packed pk can recur across
+        // tables. Deterministic order via the BTreeMap.
+        //
+        // Read as a stream and filtered as it goes: a page asks for a few hundred
+        // entities of a table that may hold the clock rows of a whole library, and
+        // `fetch_all` would hold every one of them in memory for each page.
+        let mut grouped: BTreeMap<(String, Vec<u8>), Vec<ChangeRow>> = Default::default();
+        let mut rows = query.fetch(pool);
+        while let Some(row) = rows.try_next().await.map_err(err)? {
+            let pk: Vec<u8> = row.try_get("pk").map_err(err)?;
+            let table: String = row.try_get("tbl").map_err(err)?;
+            if !changed.contains(&(table.clone(), pk.clone())) {
+                continue;
+            }
+            let change = ChangeRow {
+                table: table.clone(),
+                pk: pk.clone(),
+                cid: row.try_get("cid").map_err(err)?,
+                val: decode_any(&row, "val")?,
+                col_version: row.try_get("col_version").map_err(err)?,
+                db_version: row.try_get("db_version").map_err(err)?,
+                site_id: row.try_get("site_id").map_err(err)?,
+                cl: row.try_get("cl").map_err(err)?,
+                seq: row.try_get("seq").map_err(err)?,
+            };
+            grouped.entry((table, pk)).or_default().push(change);
+        }
+        Ok(grouped)
+    }
+
     /// Run `crsql_finalize()` before the connection is closed (cr-sqlite contract).
     ///
     /// `Drop` cannot do this here because teardown is async (sqlx). Callers hold the
@@ -221,56 +285,8 @@ impl MergeEngine for CrSqliteMergeEngine {
             ));
         }
 
-        // Pass 2 — the FULL column set of those entities (ADR-056). The lane store
-        // keeps one blob per (entity, device) and overwrites it on every push, so a
-        // blob that carried only the columns above the watermark would overwrite the
-        // only complete copy of the row and leave a late-bootstrapping device with a
-        // changeset it cannot apply on an empty database. This pass is deliberately
-        // unfiltered on both `db_version` and `site_id`: the blob must carry the
-        // whole row, including columns last written long before the watermark and
-        // columns authored by another device.
-        //
-        // It IS narrowed to the tables that actually changed. `crsql_changes` spans
-        // every CRR, so without this an edit to one book would read the clock rows of
-        // the whole library on every cycle, which the constrained-device budget does
-        // not allow. Correctness does not depend on the predicate being pushed down
-        // into the virtual table: unfiltered rows are dropped by the `changed` lookup
-        // below either way.
-        let tables: BTreeSet<&str> = changed.iter().map(|(t, _)| t.as_str()).collect();
-        let placeholders = vec!["?"; tables.len()].join(", ");
-        let sql = format!(
-            "SELECT \"table\" AS tbl, pk, cid, val, col_version, db_version, site_id, cl, seq \
-             FROM crsql_changes WHERE \"table\" IN ({placeholders})"
-        );
-        let mut query = sqlx::query(&sql);
-        for table in &tables {
-            query = query.bind(*table);
-        }
-        let rows = query.fetch_all(pool).await.map_err(err)?;
-
-        // Group rows per entity — keyed by (table, packed pk), since cr-sqlite's
-        // `crsql_changes` spans every CRR and the same packed pk can recur across
-        // tables. Deterministic order via the BTreeMap.
-        let mut grouped: BTreeMap<(String, Vec<u8>), Vec<ChangeRow>> = Default::default();
-        for row in rows {
-            let pk: Vec<u8> = row.try_get("pk").map_err(err)?;
-            let table: String = row.try_get("tbl").map_err(err)?;
-            if !changed.contains(&(table.clone(), pk.clone())) {
-                continue;
-            }
-            let change = ChangeRow {
-                table: table.clone(),
-                pk: pk.clone(),
-                cid: row.try_get("cid").map_err(err)?,
-                val: decode_any(&row, "val")?,
-                col_version: row.try_get("col_version").map_err(err)?,
-                db_version: row.try_get("db_version").map_err(err)?,
-                site_id: row.try_get("site_id").map_err(err)?,
-                cl: row.try_get("cl").map_err(err)?,
-                seq: row.try_get("seq").map_err(err)?,
-            };
-            grouped.entry((table, pk)).or_default().push(change);
-        }
+        // Pass 2 — the FULL column set of those entities (ADR-056).
+        let grouped = self.full_rows_of(&changed).await?;
 
         // The lane HLC is this device's merge clock AT SEAL TIME, not the maximum
         // `db_version` inside the changeset. Both are monotonic per device, so a
@@ -281,28 +297,110 @@ impl MergeEngine for CrSqliteMergeEngine {
         let hlc = self.local_version().await?;
         let mut out = Vec::with_capacity(grouped.len());
         for ((table, pk), change_rows) in grouped {
-            // The entity uuid is the table's single TEXT primary key (our entities);
-            // for a composite/non-text PK (the junctions) fall back to an opaque hex
-            // key — stable per entity, which is all the lane needs there. `repair`
-            // only acts on the single-uuid entity tables, where the decode succeeds.
-            let entity_uuid = decode_single_text_pk(&pk).unwrap_or_else(|| hex::encode(&pk));
-            let changeset = rmp_serde::to_vec(&change_rows).map_err(err)?;
-            // `deleted` stays false: a cr-sqlite delete is carried as tombstone rows
-            // INSIDE the changeset (apply re-inserts them, and `repair_after_apply`
-            // cascades the orphans), so the delete propagates without a lane-level
-            // flag. Set this true only if the transport/hub ever needs a lane-level
-            // delete signal (e.g. for GC); today nothing reads it.
-            out.push(OutboundChange {
-                entity: EntityRef {
-                    entity_type: table,
-                    entity_uuid,
-                },
-                deleted: false,
-                changeset,
-                hlc,
-            });
+            out.push(outbound_change(table, &pk, &change_rows, hlc)?);
         }
         Ok(out)
+    }
+
+    async fn changes_page(
+        &self,
+        after: &ChangeCursor,
+        max_lanes: usize,
+        max_bytes: usize,
+    ) -> Result<ChangePage, MergeEngineError> {
+        let pool = self.db.get_sqlite_connection_pool();
+        // Read first: whatever is written while the copy runs lands above it.
+        let version = self.local_version().await?;
+        // A bound this large asks for everything. `as i64` would wrap it negative and
+        // `+ 1` would make it `LIMIT 0`: an empty page read as the end of the copy.
+        let limit = max_lanes.clamp(1, i64::MAX as usize - 1);
+
+        // WHICH entities, in order: this device's own, by the highest version it
+        // authored for each. `db_version >= ?` lets the clock index narrow the scan;
+        // the strictness is in HAVING, because the entities AT the cursor's version
+        // that sort after its last entity are still to come. One more than the page
+        // tells whether there is a next one.
+        let mut sql = String::from(
+            "SELECT \"table\" AS tbl, pk, MAX(db_version) AS v FROM crsql_changes \
+             WHERE site_id IS crsql_site_id() AND db_version >= ? \
+             GROUP BY \"table\", pk HAVING ",
+        );
+        sql.push_str(if after.last.is_some() {
+            "MAX(db_version) > ? OR (MAX(db_version) = ? AND (\"table\", pk) > (?, ?)) "
+        } else {
+            "MAX(db_version) > ? "
+        });
+        sql.push_str("ORDER BY v, tbl, pk LIMIT ?");
+        let mut query = sqlx::query(&sql).bind(after.version).bind(after.version);
+        if let Some((table, pk)) = &after.last {
+            query = query
+                .bind(after.version)
+                .bind(table.clone())
+                .bind(pk.clone());
+        }
+        let rows = query
+            .bind(limit as i64 + 1)
+            .fetch_all(pool)
+            .await
+            .map_err(err)?;
+        let mut ordered: Vec<(String, Vec<u8>, i64)> = Vec::with_capacity(rows.len());
+        for row in &rows {
+            ordered.push((
+                row.try_get("tbl").map_err(err)?,
+                row.try_get("pk").map_err(err)?,
+                row.try_get("v").map_err(err)?,
+            ));
+        }
+        let more_after_limit = ordered.len() > limit;
+        ordered.truncate(limit);
+        if ordered.is_empty() {
+            return Ok(ChangePage {
+                changes: Vec::new(),
+                next: None,
+                version,
+            });
+        }
+
+        let wanted: HashSet<(String, Vec<u8>)> = ordered
+            .iter()
+            .map(|(t, pk, _)| (t.clone(), pk.clone()))
+            .collect();
+        let mut grouped = self.full_rows_of(&wanted).await?;
+
+        let hlc = self.local_version().await?;
+        let mut changes = Vec::with_capacity(ordered.len());
+        let mut bytes = 0usize;
+        let mut stopped_at: Option<ChangeCursor> = None;
+        for (table, pk, v) in ordered {
+            let at = ChangeCursor {
+                version: v,
+                last: Some((table.clone(), pk.clone())),
+            };
+            if let Some(change_rows) = grouped.remove(&(table.clone(), pk.clone())) {
+                let change = outbound_change(table, &pk, &change_rows, hlc)?;
+                bytes += change.changeset.len();
+                changes.push(change);
+            }
+            stopped_at = Some(at);
+            if bytes >= max_bytes {
+                break;
+            }
+        }
+        // `stopped_at` is the last entity looked at. It is a next page only if
+        // something may follow: the byte cap cut the page short, or the query had
+        // more rows than the page. If `max_bytes` was reached on the very last
+        // entity there is one empty page, which costs nothing.
+        let reached_cap = bytes >= max_bytes;
+        let next = if reached_cap || more_after_limit {
+            stopped_at
+        } else {
+            None
+        };
+        Ok(ChangePage {
+            changes,
+            next,
+            version,
+        })
     }
 
     async fn apply(&self, change: &InboundChange) -> Result<ApplyOutcome, MergeEngineError> {
@@ -407,6 +505,35 @@ impl MergeEngine for CrSqliteMergeEngine {
             &self.replicated,
         ))
     }
+}
+
+/// One entity's lane: its full changeset under the entity's uuid.
+fn outbound_change(
+    table: String,
+    pk: &[u8],
+    change_rows: &[ChangeRow],
+    hlc: i64,
+) -> Result<OutboundChange, MergeEngineError> {
+    // The entity uuid is the table's single TEXT primary key (our entities);
+    // for a composite/non-text PK (the junctions) fall back to an opaque hex
+    // key — stable per entity, which is all the lane needs there. `repair`
+    // only acts on the single-uuid entity tables, where the decode succeeds.
+    let entity_uuid = decode_single_text_pk(pk).unwrap_or_else(|| hex::encode(pk));
+    let changeset = rmp_serde::to_vec(change_rows).map_err(err)?;
+    // `deleted` stays false: a cr-sqlite delete is carried as tombstone rows
+    // INSIDE the changeset (apply re-inserts them, and `repair_after_apply`
+    // cascades the orphans), so the delete propagates without a lane-level
+    // flag. Set this true only if the transport/hub ever needs a lane-level
+    // delete signal (e.g. for GC); today nothing reads it.
+    Ok(OutboundChange {
+        entity: EntityRef {
+            entity_type: table,
+            entity_uuid,
+        },
+        deleted: false,
+        changeset,
+        hlc,
+    })
 }
 
 /// Decode cr-sqlite's packed `crsql_changes.pk` to a single TEXT primary key (our
@@ -1202,5 +1329,220 @@ mod tests {
             sender.finalize().await.unwrap();
             receiver.finalize().await.unwrap();
         }
+    }
+
+    // --- Paging by version (ADR-075, "Before PR 2", point 4) ---
+
+    use crate::services::account_sync_engine::{ChangeCursor, ChangePage};
+    use sea_orm::TransactionTrait;
+
+    /// `n` authors written in ONE transaction: one `db_version` for all of them, as
+    /// `crsql_as_crr` gives every row that existed before it.
+    async fn insert_authors_in_one_version(eng: &CrSqliteMergeEngine, prefix: &str, n: usize) {
+        let txn = eng.db().begin().await.unwrap();
+        for i in 0..n {
+            crate::models::author::ActiveModel {
+                id: Set(format!("{prefix}-{i:03}")),
+                name: Set(format!("Author {prefix} {i}")),
+                created_at: Set("2026-06-29T00:00:00Z".to_owned()),
+                updated_at: Set("2026-06-29T00:00:00Z".to_owned()),
+            }
+            .insert(&txn)
+            .await
+            .unwrap();
+        }
+        txn.commit().await.unwrap();
+    }
+
+    /// Walk every page from `start`, returning the entity uuids in order and the pages.
+    async fn walk(
+        eng: &CrSqliteMergeEngine,
+        start: ChangeCursor,
+        max_lanes: usize,
+        max_bytes: usize,
+    ) -> (Vec<String>, Vec<ChangePage>) {
+        let mut cursor = start;
+        let (mut seen, mut pages) = (Vec::new(), Vec::new());
+        loop {
+            let page = eng
+                .changes_page(&cursor, max_lanes, max_bytes)
+                .await
+                .unwrap();
+            seen.extend(page.changes.iter().map(|c| c.entity.entity_uuid.clone()));
+            let next = page.next.clone();
+            pages.push(page);
+            match next {
+                Some(n) => cursor = n,
+                None => return (seen, pages),
+            }
+            assert!(pages.len() < 100, "the walk does not end");
+        }
+    }
+
+    // A version shared by many entities is split across pages, and the pages together
+    // hold every entity once, in a stable order.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_version_is_paged_without_losing_or_repeating_an_entity() {
+        let eng = CrSqliteMergeEngine::open_real_schema_in_memory()
+            .await
+            .unwrap();
+        insert_authors_in_one_version(&eng, "a", 7).await;
+
+        let (seen, pages) = walk(&eng, ChangeCursor::default(), 3, usize::MAX).await;
+
+        assert_eq!(
+            pages.iter().map(|p| p.changes.len()).collect::<Vec<_>>(),
+            vec![3, 3, 1]
+        );
+        let mut sorted = seen.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(sorted.len(), 7, "every author once: {seen:?}");
+        assert_eq!(
+            seen, sorted,
+            "pages follow the packed key order inside a version"
+        );
+        // The watermark to keep once the copy is done is the clock read before it.
+        assert_eq!(pages[2].version, eng.local_version().await.unwrap());
+        assert!(pages[2].next.is_none());
+        eng.finalize().await.unwrap();
+    }
+
+    // A page holding exactly the limit is the last one: no empty page follows.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_page_that_ends_exactly_at_the_limit_has_no_next() {
+        let eng = CrSqliteMergeEngine::open_real_schema_in_memory()
+            .await
+            .unwrap();
+        insert_authors_in_one_version(&eng, "a", 3).await;
+
+        let page = eng
+            .changes_page(&ChangeCursor::default(), 3, usize::MAX)
+            .await
+            .unwrap();
+
+        assert_eq!(page.changes.len(), 3);
+        assert!(page.next.is_none());
+        let empty = CrSqliteMergeEngine::open_real_schema_in_memory()
+            .await
+            .unwrap();
+        let none = empty
+            .changes_page(&ChangeCursor::default(), 3, usize::MAX)
+            .await
+            .unwrap();
+        assert!(none.changes.is_empty() && none.next.is_none());
+        eng.finalize().await.unwrap();
+        empty.finalize().await.unwrap();
+    }
+
+    // Older versions come before newer ones, and a copy that stored a complete version
+    // asks only for what is above it: an edit of an old entity moves it to the end.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pages_follow_the_authored_version_and_resume_above_a_complete_one() {
+        let eng = CrSqliteMergeEngine::open_real_schema_in_memory()
+            .await
+            .unwrap();
+        insert_authors_in_one_version(&eng, "old", 2).await;
+        insert_authors_in_one_version(&eng, "new", 2).await;
+
+        let (seen, pages) = walk(&eng, ChangeCursor::default(), 10, usize::MAX).await;
+        assert_eq!(seen, vec!["old-000", "old-001", "new-000", "new-001"]);
+
+        // Complete version kept; then one old author is edited.
+        let kept = pages[0].version;
+        eng.exec("UPDATE authors SET name = 'Edited' WHERE uuid = 'old-001'")
+            .await
+            .unwrap();
+        let (again, _) = walk(&eng, ChangeCursor::after_version(kept), 10, usize::MAX).await;
+        assert_eq!(
+            again,
+            vec!["old-001"],
+            "only what is above the kept version"
+        );
+
+        // The re-sent entity still carries its whole row (ADR-056).
+        let page = eng
+            .changes_page(&ChangeCursor::after_version(kept), 10, usize::MAX)
+            .await
+            .unwrap();
+        let rows: Vec<ChangeRow> = rmp_serde::from_slice(&page.changes[0].changeset).unwrap();
+        let full: Vec<ChangeRow> = rmp_serde::from_slice(
+            &eng.changes_since(0)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|c| c.entity.entity_uuid == "old-001")
+                .unwrap()
+                .changeset,
+        )
+        .unwrap();
+        assert_eq!(rows.len(), full.len());
+        eng.finalize().await.unwrap();
+    }
+
+    // The byte cap closes a page after the lane that crosses it, so a lane larger than
+    // the cap still goes through, alone, and the walk still reaches the end.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_byte_cap_closes_a_page_but_never_blocks_the_walk() {
+        let eng = CrSqliteMergeEngine::open_real_schema_in_memory()
+            .await
+            .unwrap();
+        insert_authors_in_one_version(&eng, "a", 4).await;
+
+        let (seen, pages) = walk(&eng, ChangeCursor::default(), 500, 1).await;
+
+        assert_eq!(seen.len(), 4);
+        assert!(pages.iter().all(|p| p.changes.len() <= 1));
+        eng.finalize().await.unwrap();
+    }
+
+    // A device serves what it authored, never an entity it only received.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_received_entity_is_not_paged_back() {
+        let sender = CrSqliteMergeEngine::open_real_schema_in_memory()
+            .await
+            .unwrap();
+        insert_authors_in_one_version(&sender, "a", 2).await;
+        let receiver = CrSqliteMergeEngine::open_real_schema_in_memory()
+            .await
+            .unwrap();
+        for c in sender.changes_since(0).await.unwrap() {
+            receiver
+                .apply(&InboundChange {
+                    entity: c.entity,
+                    deleted: false,
+                    changeset: c.changeset,
+                })
+                .await
+                .unwrap();
+        }
+
+        let page = receiver
+            .changes_page(&ChangeCursor::default(), 10, usize::MAX)
+            .await
+            .unwrap();
+
+        assert!(page.changes.is_empty() && page.next.is_none());
+        sender.finalize().await.unwrap();
+        receiver.finalize().await.unwrap();
+    }
+
+    // An unbounded request is not an empty page: a bound larger than `i64::MAX` once
+    // wrapped to `LIMIT 0`, which a requester reads as the end of the copy.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unbounded_lane_limit_serves_everything() {
+        let eng = CrSqliteMergeEngine::open_real_schema_in_memory()
+            .await
+            .unwrap();
+        insert_authors_in_one_version(&eng, "a", 4).await;
+
+        let page = eng
+            .changes_page(&ChangeCursor::default(), usize::MAX, usize::MAX)
+            .await
+            .unwrap();
+
+        assert_eq!(page.changes.len(), 4);
+        assert!(page.next.is_none());
+        eng.finalize().await.unwrap();
     }
 }

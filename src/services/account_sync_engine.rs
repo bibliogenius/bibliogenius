@@ -205,6 +205,55 @@ pub struct PeerCursor {
     pub cover_hlc: i64,
 }
 
+/// Lanes in one page of the local-network exchange (ADR-075, "Before PR 2", point 4).
+pub const CHANGE_PAGE_LANES: usize = 500;
+/// A page is also closed once its changesets reach this many bytes, before sealing
+/// (about 4 MB once sealed and encoded). The lane that crosses the line is included,
+/// so one large entity still goes through alone.
+pub const CHANGE_PAGE_BYTES: usize = 4 * 1024 * 1024;
+
+/// A position in the order a device serves the entities it authored: by the highest
+/// `db_version` it authored for each entity, then by table, then by packed primary
+/// key (ADR-075, "Before PR 2", point 4).
+///
+/// The lanes of one push all carry the same HLC, and `crsql_as_crr` gives every row
+/// that existed before it the same version, so a version alone cannot be paged on:
+/// the cursor may fall inside a version. Only a COMPLETE version is worth keeping
+/// (it is [`PeerCursor::row_version`]); `last` lives in memory for the time of one
+/// exchange, and an interrupted copy starts that version again.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangeCursor {
+    /// Entities whose highest authored version is above this are all still to come.
+    pub version: i64,
+    /// The last entity served at exactly `version` as `(table, packed pk)`, or `None`
+    /// when `version` was served in full (or never started): then only the entities
+    /// above it follow.
+    pub last: Option<(String, Vec<u8>)>,
+}
+
+impl ChangeCursor {
+    /// Everything strictly above a version that was received in full.
+    pub fn after_version(version: i64) -> Self {
+        Self {
+            version,
+            last: None,
+        }
+    }
+}
+
+/// One page of [`MergeEngine::changes_page`].
+#[derive(Debug, Clone)]
+pub struct ChangePage {
+    /// The entities of this page, each with its FULL changeset, in cursor order.
+    pub changes: Vec<OutboundChange>,
+    /// Where the next page starts, or `None` when this was the last one.
+    pub next: Option<ChangeCursor>,
+    /// The device's `db_version` read BEFORE the page was built. Once the last page is
+    /// applied this is the complete version to keep: an edit made while the copy ran
+    /// is above it and comes with the next exchange.
+    pub version: i64,
+}
+
 /// One custom cover's bytes to publish this cycle (ADR-046, producer side).
 #[derive(Debug, Clone)]
 pub struct OutboundCover {
@@ -255,6 +304,28 @@ pub trait MergeEngine: Send + Sync {
         &self,
         since: i64,
     ) -> std::result::Result<Vec<OutboundChange>, MergeEngineError>;
+    /// One page of the entities this device authored, in [`ChangeCursor`] order, at
+    /// most `max_lanes` of them and closing once `max_bytes` of changesets are
+    /// reached (ADR-075, point 4). Same content per entity as [`Self::changes_since`]:
+    /// the cursor selects WHICH entities, never which columns.
+    ///
+    /// Default: everything above `after.version` in one page, for an engine with no
+    /// per-entity version order (the in-memory test store).
+    async fn changes_page(
+        &self,
+        after: &ChangeCursor,
+        _max_lanes: usize,
+        _max_bytes: usize,
+    ) -> std::result::Result<ChangePage, MergeEngineError> {
+        let version = self.local_version().await?;
+        let changes = self.changes_since(after.version).await?;
+        Ok(ChangePage {
+            changes,
+            next: None,
+            version,
+        })
+    }
+
     /// Apply a remote changeset; the engine merges (field-level LWW, OR-Set, tombstones).
     ///
     /// Borrowed, not consumed: a lane the engine refuses is queued for retry with
