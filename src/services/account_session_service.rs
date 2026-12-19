@@ -106,6 +106,17 @@ pub async fn persist(
     zeroize_key(&mut key);
     let sealed = sealed?;
 
+    // The floors are what tells a cover this device received from one it authored, and
+    // the join below clears them: settle the covers recorded before the origin column
+    // existed first (ADR-075, "Before PR 2", point 3). Best-effort: a failure leaves them
+    // unresolved, which reads as authored.
+    #[cfg(feature = "account_sync")]
+    if let Err(e) =
+        crate::services::cover_sync::resolve_cover_origins(db, bundle, account_id, device_id).await
+    {
+        tracing::warn!(error = %e, "could not settle the origin of the synced covers");
+    }
+
     let txn = db
         .begin()
         .await
@@ -504,6 +515,53 @@ mod tests {
         assert_eq!(store.peer_cursor("acct-2", "devB").await.unwrap(), peer);
         assert_eq!(store.pull_cursor("acct-2").await.unwrap(), 50);
         assert_eq!(store.lane_hlc("acct-2", "oid-1", "devB").await.unwrap(), 7);
+    }
+
+    /// The floors are what tells a received cover from an authored one, and a join clears
+    /// them: the covers recorded before the origin column existed are settled first.
+    #[cfg(feature = "account_sync")]
+    #[tokio::test]
+    async fn persist_settles_the_origin_of_older_covers_before_clearing_the_floors() {
+        use crate::infrastructure::cover_sync_state;
+        use crate::services::account_sync_engine::{DbSyncStateStore, SyncStateStore};
+
+        let db = setup_db().await;
+        let bundle = AccountKeyBundle::generate();
+        // Two rows from before the column: one this device received, one it authored.
+        db.execute_unprepared(
+            "INSERT INTO cover_sync_state (book_uuid, file_mtime) \
+             VALUES ('c-received', 10), ('c-own', 20)",
+        )
+        .await
+        .unwrap();
+        let store = DbSyncStateStore::new(db.clone());
+        let received_lane = bundle.opaque_id_b64("cover", "c-received");
+        store
+            .set_lane_hlc("acct-1", &received_lane, "devB", 7)
+            .await
+            .unwrap();
+
+        persist(&db, "u", "acct-1", "r@e.org", "dev-a", &bundle)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            store
+                .lane_hlc("acct-1", &received_lane, "devB")
+                .await
+                .unwrap(),
+            0,
+            "the join cleared the floor"
+        );
+        assert!(
+            cover_sync_state::unresolved_origins(&db)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let received = cover_sync_state::received_mtimes(&db).await.unwrap();
+        assert_eq!(received.get("c-received"), Some(&10));
+        assert!(!received.contains_key("c-own"));
     }
 
     /// The reset and the session are written together: a join that fails leaves the device

@@ -148,6 +148,10 @@ async fn restore_account_session(
         .map_err(|e| e.to_string())?
         .ok_or("No account session on this device")?;
     let bundle = std::sync::Arc::new(persisted.bundle);
+    // Covers recorded before the origin column existed are settled while the floors that
+    // tell them apart are still there (ADR-075, "Before PR 2", point 3).
+    #[cfg(feature = "account_sync")]
+    settle_cover_origins(db, &bundle, &persisted.account_id, &persisted.device_id).await;
     // The hub's session token dies 30 minutes after login and this session object
     // outlives it: the client mints its own, from the first call on.
     client.enable_auto_reauth(persisted.email.clone(), std::sync::Arc::clone(&bundle));
@@ -158,6 +162,22 @@ async fn restore_account_session(
         device_id: persisted.device_id,
         email: persisted.email,
     })
+}
+
+/// Settle the origin of the older cover rows of this device. Best-effort: a failure is
+/// logged and the rows stay unresolved, which reads as authored; the next opening tries again.
+#[cfg(feature = "account_sync")]
+async fn settle_cover_origins(
+    db: &DatabaseConnection,
+    bundle: &crate::crypto::account_keys::AccountKeyBundle,
+    account_id: &str,
+    device_id: &str,
+) {
+    if let Err(e) =
+        crate::services::cover_sync::resolve_cover_origins(db, bundle, account_id, device_id).await
+    {
+        tracing::warn!(error = %e, "could not settle the origin of the synced covers");
+    }
 }
 
 /// Open the in-RAM session from disk if empty. Errors if no session is persisted.
@@ -698,7 +718,8 @@ pub(crate) async fn account_lan_serve<N: crate::services::crypto_service::NonceS
     input: crate::services::account_lan_service::LanInput<'_>,
 ) -> AccountLan {
     let gate = &*crate::services::account_lan_service::LAN_GATE;
-    serve_account_lan(db, &ACCOUNT_SESSION, gate, crypto, input).await
+    let covers_dir = covers_dir().map(|dir| dir.as_path());
+    serve_account_lan(db, &ACCOUNT_SESSION, gate, covers_dir, crypto, input).await
 }
 
 /// Answer an account device that asks for the lanes this device authored (ADR-075 D3).
@@ -717,6 +738,7 @@ async fn serve_account_lan<N: crate::services::crypto_service::NonceStore>(
     db: &DatabaseConnection,
     session: &tokio::sync::Mutex<Option<AccountSession>>,
     gate: &crate::services::account_lan_service::RateLimiter,
+    covers_dir: Option<&std::path::Path>,
     crypto: &crate::services::crypto_service::CryptoService<N>,
     input: crate::services::account_lan_service::LanInput<'_>,
 ) -> AccountLan {
@@ -737,16 +759,28 @@ async fn serve_account_lan<N: crate::services::crypto_service::NonceStore>(
 
     #[cfg(feature = "account_sync")]
     {
-        use crate::services::account_lan_service::{LAN_RATE, LanOutcome, LanServer, handle};
+        use crate::services::account_lan_service::{
+            LAN_RATE, LanCovers, LanOutcome, LanServer, NoCovers, handle,
+        };
 
         let engine = crate::services::crsqlite_engine::CrSqliteMergeEngine::new(db.clone());
         let state = crate::services::account_sync_engine::DbSyncStateStore::new(db.clone());
+        // Custom covers are files: without the covers directory (the server binary) there
+        // are none to serve.
+        let db_covers = covers_dir.map(|dir| {
+            crate::services::cover_sync::DbLanCovers::new(db.clone(), dir.to_path_buf())
+        });
+        let covers: &dyn LanCovers = match &db_covers {
+            Some(covers) => covers,
+            None => &NoCovers,
+        };
         let server = LanServer {
             engine: &engine,
             state: &state,
             bundle: &open.bundle,
             account_id: &open.account_id,
             device_id: &open.device_id,
+            covers,
         };
         match handle(&server, crypto, &LAN_RATE, std::time::Instant::now(), input).await {
             LanOutcome::Answer(envelope) => AccountLan::Answer(envelope),
@@ -757,7 +791,7 @@ async fn serve_account_lan<N: crate::services::crypto_service::NonceStore>(
     // No merge engine in this binary: there is nothing to serve.
     #[cfg(not(feature = "account_sync"))]
     {
-        let _ = (db, open, crypto, input);
+        let _ = (db, open, covers_dir, crypto, input);
         AccountLan::Refused(crate::crypto::errors::CryptoError::UnknownSender)
     }
 }
@@ -1040,8 +1074,8 @@ mod sign_out_tests {
     use super::{AccountSession, sign_out};
     use crate::crypto::account_keys::AccountKeyBundle;
     use crate::services::account_session_service::{generate_device_id, load, persist};
-    use crate::services::account_sync_engine::{DbSyncStateStore, PeerCursor, SyncStateStore};
     use crate::services::account_sync_client::AccountSyncClient;
+    use crate::services::account_sync_engine::{DbSyncStateStore, PeerCursor, SyncStateStore};
     use sea_orm::Database;
     use std::sync::Arc;
     use std::time::Duration;
@@ -1129,6 +1163,52 @@ mod sign_out_tests {
         assert_eq!(
             store.peer_cursor("acct-1", "devB").await.unwrap(),
             PeerCursor::default()
+        );
+    }
+
+    /// Opening the account again settles the covers recorded before the origin column
+    /// existed, while the floors that tell them apart are still there.
+    #[cfg(feature = "account_sync")]
+    #[tokio::test]
+    async fn opening_the_session_settles_the_origin_of_older_covers() {
+        use super::restore_account_session;
+        use crate::infrastructure::cover_sync_state;
+        use sea_orm::ConnectionTrait;
+
+        let db = signed_in_db().await;
+        let persisted = load(&db, "lib").await.unwrap().unwrap();
+        db.execute_unprepared(
+            "INSERT INTO cover_sync_state (book_uuid, file_mtime) \
+             VALUES ('c-received', 10), ('c-own', 20)",
+        )
+        .await
+        .unwrap();
+        DbSyncStateStore::new(db.clone())
+            .set_lane_hlc(
+                "acct-1",
+                &persisted.bundle.opaque_id_b64("cover", "c-received"),
+                "devB",
+                7,
+            )
+            .await
+            .unwrap();
+
+        restore_account_session(
+            &db,
+            "lib",
+            AccountSyncClient::with_base_url("http://127.0.0.1:1"),
+        )
+        .await
+        .unwrap();
+
+        let received = cover_sync_state::received_mtimes(&db).await.unwrap();
+        assert_eq!(received.get("c-received"), Some(&10));
+        assert!(!received.contains_key("c-own"));
+        assert!(
+            cover_sync_state::unresolved_origins(&db)
+                .await
+                .unwrap()
+                .is_empty()
         );
     }
 
@@ -1243,12 +1323,19 @@ mod account_lan_serving_tests {
     }
 
     fn lanes_request(f: &Fixture) -> crate::crypto::envelope::EncryptedEnvelope {
+        lanes_request_for(f, &LanesRequest::default())
+    }
+
+    fn lanes_request_for(
+        f: &Fixture,
+        request: &LanesRequest,
+    ) -> crate::crypto::envelope::EncryptedEnvelope {
         CryptoService::new(copy_of(&f.requester), InMemoryNonceStore::new())
             .seal(
                 &f.server.x25519_public_key(),
                 &ClearMessage {
                     message_type: LANES_REQUEST.to_string(),
-                    payload: serde_json::to_value(LanesRequest::default()).unwrap(),
+                    payload: serde_json::to_value(request).unwrap(),
                     timestamp: chrono::Utc::now().timestamp(),
                     message_id: "m-1".to_string(),
                     correlation_id: None,
@@ -1272,6 +1359,7 @@ mod account_lan_serving_tests {
             f.engine.db(),
             &f.lock,
             &open_gate(),
+            None,
             &server_crypto(&f),
             LanInput::Envelope(&envelope),
         )
@@ -1315,6 +1403,7 @@ mod account_lan_serving_tests {
                 f.engine.db(),
                 &f.lock,
                 &open_gate(),
+                None,
                 &server_crypto(&f),
                 LanInput::Envelope(&envelope),
             ),
@@ -1339,6 +1428,7 @@ mod account_lan_serving_tests {
             f.engine.db(),
             &f.lock,
             &open_gate(),
+            None,
             &server_crypto(&f),
             LanInput::Envelope(&envelope),
         )
@@ -1363,6 +1453,7 @@ mod account_lan_serving_tests {
             f.engine.db(),
             &f.lock,
             &gate,
+            None,
             &server,
             LanInput::Envelope(&lanes_request(&f)),
         )
@@ -1375,12 +1466,132 @@ mod account_lan_serving_tests {
             f.engine.db(),
             &f.lock,
             &gate,
+            None,
             &server,
             LanInput::Envelope(&lanes_request(&f)),
         )
         .await;
         assert!(matches!(second, AccountLan::Busy));
         assert!(!gate.allow(GATE_KEY, std::time::Instant::now()));
+        f.engine.finalize().await.unwrap();
+    }
+
+    /// The covers go in two steps, as the ADR says: the list of what the device authored,
+    /// then the bytes of the ones the requester asks for.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_open_session_serves_its_covers_in_two_steps() {
+        use crate::services::account_lan_service::LanesPart;
+        use base64::Engine;
+
+        let f = fixture().await;
+        let dir = std::env::temp_dir().join(format!("bg_lan_serve_covers_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::models::book::ActiveModel {
+            id: Set("b-cover".to_string()),
+            title: Set("T".to_string()),
+            reading_status: Set("to_read".to_string()),
+            owned: Set(true),
+            private: Set(false),
+            created_at: Set("2026-06-30T00:00:00Z".to_string()),
+            updated_at: Set("2026-06-30T00:00:00Z".to_string()),
+            cover_url: Set(Some("b-cover.jpg".to_string())),
+            ..Default::default()
+        }
+        .insert(f.engine.db())
+        .await
+        .unwrap();
+        let mut jpeg = Vec::new();
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            120,
+            180,
+            image::Rgb([9, 9, 9]),
+        ))
+        .write_to(
+            &mut std::io::Cursor::new(&mut jpeg),
+            image::ImageFormat::Jpeg,
+        )
+        .unwrap();
+        std::fs::write(dir.join("b-cover.jpg"), &jpeg).unwrap();
+
+        let requester = CryptoService::new(copy_of(&f.requester), InMemoryNonceStore::new());
+        let server_peer = PeerInfo {
+            verifying_key: f.server.verifying_key(),
+            x25519_public: f.server.x25519_public_key(),
+        };
+        let ask = |part: LanesPart| {
+            let envelope = lanes_request_for(
+                &f,
+                &LanesRequest {
+                    part,
+                    ..Default::default()
+                },
+            );
+            let server = server_crypto(&f);
+            let (db, lock, dir) = (f.engine.db().clone(), &f.lock, dir.clone());
+            let requester = &requester;
+            let server_peer = server_peer.clone();
+            async move {
+                let AccountLan::Answer(sealed) = serve_account_lan(
+                    &db,
+                    lock,
+                    &open_gate(),
+                    Some(dir.as_path()),
+                    &server,
+                    LanInput::Envelope(&envelope),
+                )
+                .await
+                else {
+                    panic!("a device of the account is served");
+                };
+                let (message, _) = requester.open(&sealed, &[server_peer]).unwrap();
+                serde_json::from_value::<LanesResponse>(message.payload).unwrap()
+            }
+        };
+
+        let list = ask(LanesPart::CoverList).await;
+        assert_eq!(list.status, LanesStatus::Ok);
+        assert_eq!(list.cover_list.len(), 1);
+        assert_eq!(list.cover_list[0].book_uuid, "b-cover");
+        let h = list.cover_list[0].h;
+
+        let bytes = ask(LanesPart::Covers {
+            book_uuids: vec!["b-cover".to_string()],
+        })
+        .await;
+        assert_eq!(bytes.status, LanesStatus::Ok);
+        assert_eq!(bytes.lanes.len(), 1);
+        let lane = &bytes.lanes[0];
+        assert_eq!(lane.opaque_id, f.bundle.opaque_id_b64("cover", "b-cover"));
+        let oid: [u8; 32] = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(&lane.opaque_id)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let blob = crate::services::account_sync_client::decode_blob_standard(
+            lane.blob.as_deref().unwrap(),
+        )
+        .unwrap();
+        let plain = f
+            .bundle
+            .open_entity(b"acct-1", &oid, lane.device_id.as_bytes(), &blob)
+            .unwrap();
+        let frame: crate::services::account_sync_engine::LaneBlob =
+            rmp_serde::from_slice(&plain).unwrap();
+        assert_eq!(
+            (frame.t.as_str(), frame.u.as_str(), frame.h),
+            ("cover", "b-cover", h)
+        );
+        assert!(image::load_from_memory(&frame.c).is_ok());
+
+        // A cover that is not this device's own is not served, whatever is asked.
+        let other = ask(LanesPart::Covers {
+            book_uuids: vec!["nobody".to_string()],
+        })
+        .await;
+        assert!(other.lanes.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
         f.engine.finalize().await.unwrap();
     }
 }

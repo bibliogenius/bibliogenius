@@ -18,6 +18,7 @@ use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QuerySe
 
 use crate::infrastructure::cover_sync_state;
 use crate::models::book;
+use crate::services::account_lan_service::{CoverBatch, LanCovers};
 use crate::services::account_sync_engine::{
     COVER_ENTITY_TYPE, CoverSink, CoverSource, OutboundCover, SyncError,
 };
@@ -59,20 +60,92 @@ impl DbCoverSource {
     }
 }
 
+/// One custom cover file of a book of this library, as found on disk.
+struct LocalCover {
+    uuid: String,
+    path: PathBuf,
+    /// The file's mtime in epoch seconds: the cover's freshness clock (its lane HLC).
+    mtime: i64,
+}
+
+/// Every book with a cover value, as `(uuid, cover_url)`. Cheap: the identity and the
+/// cover column only.
+async fn cover_rows(db: &DatabaseConnection) -> Result<Vec<(String, Option<String>)>, SyncError> {
+    book::Entity::find()
+        .select_only()
+        .column(book::Column::Id)
+        .column(book::Column::CoverUrl)
+        .filter(book::Column::CoverUrl.is_not_null())
+        .into_tuple()
+        .all(db)
+        .await
+        .map_err(|e| SyncError::State(format!("scan covers: {e}")))
+}
+
+/// The device-local covers among `rows` (a bare `<uuid>.jpg`, not an http or `/api`
+/// value) whose file exists. Blocking: it stats every file.
+fn local_covers(
+    rows: Vec<(String, Option<String>)>,
+    covers_dir: &std::path::Path,
+) -> Vec<LocalCover> {
+    let mut out = Vec::new();
+    for (uuid, cover_url_val) in rows {
+        let Some(stored) = cover_url_val else {
+            continue;
+        };
+        if !cover_url::is_local_cover(&stored) || !is_safe_uuid(&uuid) {
+            continue;
+        }
+        let path = covers_dir.join(cover_url::local_cover_filename(&uuid));
+        let Ok(meta) = std::fs::metadata(&path) else {
+            // cover_url says local but the file is absent (e.g. not yet
+            // received from the originating device): nothing to push.
+            continue;
+        };
+        // Freshness clock: the file mtime advances when the user replaces
+        // the photo, so the receiver rewrites only on a real change.
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        out.push(LocalCover { uuid, path, mtime });
+    }
+    out
+}
+
+/// Read a cover file and re-encode it to fit a lane blob, or say why not.
+fn encode_cover(cover: &LocalCover) -> Option<Vec<u8>> {
+    let raw = match std::fs::read(&cover.path) {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(book = %cover.uuid, error = %e, "failed to read custom cover");
+            return None;
+        }
+    };
+    match cover_image::resize_to_jpeg_thumbnail_for_sync(&raw) {
+        Ok(Some(bytes)) => Some(bytes),
+        Ok(None) => {
+            tracing::warn!(
+                book = %cover.uuid,
+                "custom cover too large to fit a sync lane after re-encode; peer keeps a placeholder"
+            );
+            None
+        }
+        Err(e) => {
+            tracing::warn!(book = %cover.uuid, error = %e, "failed to re-encode custom cover for sync");
+            None
+        }
+    }
+}
+
 #[async_trait]
 impl CoverSource for DbCoverSource {
     async fn pending_covers(&self) -> Result<Vec<OutboundCover>, SyncError> {
         // Pull just the identity + cover_url of every book with a cover, then keep
-        // the device-local ones (a bare `<uuid>.jpg`, not an http/`/api` value).
-        let rows: Vec<(String, Option<String>)> = book::Entity::find()
-            .select_only()
-            .column(book::Column::Id)
-            .column(book::Column::CoverUrl)
-            .filter(book::Column::CoverUrl.is_not_null())
-            .into_tuple()
-            .all(&self.db)
-            .await
-            .map_err(|e| SyncError::State(format!("scan covers: {e}")))?;
+        // the device-local ones.
+        let rows = cover_rows(&self.db).await?;
 
         // Dedup state: the last mtime we already pushed (or received) per book. A
         // cover whose file mtime is unchanged is skipped BEFORE the costly re-read
@@ -88,55 +161,109 @@ impl CoverSource for DbCoverSource {
         // async runtime (the account-sync build runs a single-connection pool).
         tokio::task::spawn_blocking(move || {
             let mut out = Vec::new();
-            for (uuid, cover_url_val) in rows {
-                let Some(stored) = cover_url_val else { continue };
-                if !cover_url::is_local_cover(&stored) || !is_safe_uuid(&uuid) {
-                    continue;
-                }
-                let path = covers_dir.join(cover_url::local_cover_filename(&uuid));
-                let Ok(meta) = std::fs::metadata(&path) else {
-                    // cover_url says local but the file is absent (e.g. not yet
-                    // received from the originating device): nothing to push.
-                    continue;
-                };
-                // Freshness clock: the file mtime advances when the user replaces
-                // the photo, so the receiver rewrites only on a real change.
-                let hlc = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs() as i64)
-                    .unwrap_or(0);
+            for cover in local_covers(rows, &covers_dir) {
                 // Already synced at this exact mtime: skip the re-read/re-encode.
-                if synced.get(&uuid) == Some(&hlc) {
+                if synced.get(&cover.uuid) == Some(&cover.mtime) {
                     continue;
                 }
-                let raw = match std::fs::read(&path) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        tracing::warn!(book = %uuid, error = %e, "failed to read custom cover");
-                        continue;
-                    }
-                };
-                match cover_image::resize_to_jpeg_thumbnail_for_sync(&raw) {
-                    Ok(Some(bytes)) => out.push(OutboundCover {
-                        book_uuid: uuid,
+                if let Some(bytes) = encode_cover(&cover) {
+                    out.push(OutboundCover {
+                        book_uuid: cover.uuid,
                         bytes,
-                        hlc,
-                    }),
-                    Ok(None) => tracing::warn!(
-                        book = %uuid,
-                        "custom cover too large to fit a sync lane after re-encode; peer keeps a placeholder"
-                    ),
-                    Err(e) => {
-                        tracing::warn!(book = %uuid, error = %e, "failed to re-encode custom cover for sync")
-                    }
+                        hlc: cover.mtime,
+                    });
                 }
             }
             out
         })
         .await
         .map_err(|e| SyncError::State(format!("cover scan task: {e}")))
+    }
+}
+
+/// The covers this device serves to the other devices of its account over the local
+/// network (ADR-075, "Before PR 2", point 3): the ones it authored, never a cover it
+/// received (serving those echoes them back to their author, who would rewrite the
+/// file with a thumbnail compressed twice).
+pub struct DbLanCovers {
+    db: DatabaseConnection,
+    covers_dir: PathBuf,
+}
+
+impl DbLanCovers {
+    pub fn new(db: DatabaseConnection, covers_dir: PathBuf) -> Self {
+        Self { db, covers_dir }
+    }
+
+    /// The local covers `serves` lets through. Rows with no recorded origin read as
+    /// authored here: [`resolve_cover_origins`] settles them when the account opens.
+    async fn authored_files(&self) -> Result<Vec<LocalCover>, SyncError> {
+        let rows = cover_rows(&self.db).await?;
+        let received = cover_sync_state::received_mtimes(&self.db)
+            .await
+            .map_err(|e| SyncError::State(format!("load received covers: {e}")))?;
+        let covers_dir = self.covers_dir.clone();
+        let files = tokio::task::spawn_blocking(move || local_covers(rows, &covers_dir))
+            .await
+            .map_err(|e| SyncError::State(format!("cover scan task: {e}")))?;
+        Ok(files
+            .into_iter()
+            .filter(|c| cover_sync_state::serves(&received, &c.uuid, c.mtime))
+            .collect())
+    }
+}
+
+#[async_trait]
+impl LanCovers for DbLanCovers {
+    async fn authored(&self) -> Result<Vec<(String, i64)>, SyncError> {
+        let mut list: Vec<(String, i64)> = self
+            .authored_files()
+            .await?
+            .into_iter()
+            .map(|c| (c.uuid, c.mtime))
+            .collect();
+        list.sort();
+        Ok(list)
+    }
+
+    async fn read(&self, book_uuids: &[String], max_bytes: usize) -> Result<CoverBatch, SyncError> {
+        let mut by_uuid: std::collections::HashMap<String, LocalCover> = self
+            .authored_files()
+            .await?
+            .into_iter()
+            .map(|c| (c.uuid.clone(), c))
+            .collect();
+        let wanted = book_uuids.to_vec();
+        // Re-encoding is CPU-bound and reads files: off the async runtime.
+        tokio::task::spawn_blocking(move || {
+            let mut covers = Vec::new();
+            let mut deferred = Vec::new();
+            let mut total = 0usize;
+            for (i, uuid) in wanted.iter().enumerate() {
+                // The page is closed once it reaches the cap; the cover that crosses it
+                // stays, so one large cover still goes through alone.
+                if total >= max_bytes {
+                    deferred.extend(wanted[i..].iter().cloned());
+                    break;
+                }
+                // A cover this device does not serve (not its own, not on disk) is
+                // dropped, not deferred: asking again would get the same answer.
+                let Some(cover) = by_uuid.remove(uuid) else {
+                    continue;
+                };
+                if let Some(bytes) = encode_cover(&cover) {
+                    total += bytes.len();
+                    covers.push(OutboundCover {
+                        book_uuid: cover.uuid,
+                        bytes,
+                        hlc: cover.mtime,
+                    });
+                }
+            }
+            CoverBatch { covers, deferred }
+        })
+        .await
+        .map_err(|e| SyncError::State(format!("cover read task: {e}")))
     }
 }
 
@@ -476,5 +603,148 @@ mod tests {
                 .unwrap(),
             0
         );
+    }
+
+    /// A book with a cover value, and its file when `file` is true.
+    async fn add_book(
+        db: &DatabaseConnection,
+        dir: &std::path::Path,
+        uuid: &str,
+        cover_url: &str,
+        file: bool,
+    ) -> i64 {
+        use sea_orm::{ActiveModelTrait, ActiveValue::Set};
+        book::ActiveModel {
+            id: Set(uuid.to_string()),
+            title: Set("T".to_string()),
+            reading_status: Set("to_read".to_string()),
+            owned: Set(true),
+            private: Set(false),
+            created_at: Set("2026-06-30T00:00:00Z".to_string()),
+            updated_at: Set("2026-06-30T00:00:00Z".to_string()),
+            cover_url: Set(Some(cover_url.to_string())),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        if !file {
+            return 0;
+        }
+        let mut jpeg = Vec::new();
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            120,
+            180,
+            image::Rgb([10, 20, 30]),
+        ))
+        .write_to(
+            &mut std::io::Cursor::new(&mut jpeg),
+            image::ImageFormat::Jpeg,
+        )
+        .unwrap();
+        let path = dir.join(format!("{uuid}.jpg"));
+        std::fs::write(&path, &jpeg).unwrap();
+        std::fs::metadata(&path)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+    }
+
+    /// Own, received, replaced since it was received, remote, and missing from disk.
+    async fn lan_library(name: &str) -> (DatabaseConnection, PathBuf, [i64; 3]) {
+        let db = db().await;
+        let dir = std::env::temp_dir().join(format!("bg_lan_covers_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let own = add_book(&db, &dir, "b-own", "b-own.jpg", true).await;
+        let received = add_book(&db, &dir, "b-received", "b-received.jpg", true).await;
+        let replaced = add_book(&db, &dir, "b-replaced", "b-replaced.jpg", true).await;
+        add_book(&db, &dir, "b-remote", "https://example.org/c.jpg", false).await;
+        add_book(&db, &dir, "b-missing", "b-missing.jpg", false).await;
+        cover_sync_state::mark_received(&db, "b-received", received)
+            .await
+            .unwrap();
+        // The file was touched after it was received: the user replaced the photo.
+        cover_sync_state::mark_received(&db, "b-replaced", replaced - 100)
+            .await
+            .unwrap();
+        (db, dir, [own, received, replaced])
+    }
+
+    #[tokio::test]
+    async fn a_device_lists_the_covers_it_authored_and_not_the_ones_it_received() {
+        let (db, dir, [own, _, replaced]) = lan_library("list").await;
+        let covers = DbLanCovers::new(db, dir.clone());
+
+        let listed = covers.authored().await.unwrap();
+
+        assert_eq!(
+            listed,
+            vec![
+                ("b-own".to_string(), own),
+                ("b-replaced".to_string(), replaced)
+            ],
+            "a received cover, a remote one and a missing file are not offered"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_served_cover_is_the_sync_thumbnail_with_its_file_time() {
+        let (db, dir, [own, ..]) = lan_library("read").await;
+        let covers = DbLanCovers::new(db, dir.clone());
+
+        let batch = covers
+            .read(&["b-own".to_string()], usize::MAX)
+            .await
+            .unwrap();
+
+        assert_eq!(batch.covers.len(), 1);
+        assert!(batch.deferred.is_empty());
+        let cover = &batch.covers[0];
+        assert_eq!((cover.book_uuid.as_str(), cover.hlc), ("b-own", own));
+        assert!(cover.bytes.len() <= cover_image::COVER_SYNC_CAP_BYTES);
+        assert!(image::load_from_memory(&cover.bytes).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn only_authored_covers_are_read_and_a_full_page_defers_the_rest() {
+        let (db, dir, _) = lan_library("page").await;
+        let covers = DbLanCovers::new(db, dir.clone());
+        let ask = |uuids: &[&str]| uuids.iter().map(|u| u.to_string()).collect::<Vec<_>>();
+
+        // A received cover and an unknown one are dropped, not deferred: asking again
+        // would get the same answer.
+        let batch = covers
+            .read(
+                &ask(&["b-received", "nobody", "b-own", "b-own"]),
+                usize::MAX,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            batch
+                .covers
+                .iter()
+                .map(|c| c.book_uuid.as_str())
+                .collect::<Vec<_>>(),
+            ["b-own"],
+            "once, however many times it is asked"
+        );
+        assert!(batch.deferred.is_empty());
+
+        // A page of one byte takes the first cover that is served and defers what follows.
+        let batch = covers
+            .read(&ask(&["b-received", "b-own", "b-replaced"]), 1)
+            .await
+            .unwrap();
+        assert_eq!(batch.covers.len(), 1);
+        assert_eq!(batch.covers[0].book_uuid, "b-own");
+        assert_eq!(batch.deferred, ask(&["b-replaced"]));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

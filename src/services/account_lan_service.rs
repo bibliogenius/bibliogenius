@@ -22,6 +22,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::crypto::account_keys::AccountKeyBundle;
@@ -30,8 +31,8 @@ use crate::crypto::envelope::{ClearMessage, EncryptedEnvelope};
 use crate::crypto::errors::CryptoError;
 use crate::services::account_sync_client::encode_blob_standard;
 use crate::services::account_sync_engine::{
-    CHANGE_PAGE_LANES, ChangeCursor, MergeEngine, SyncError, SyncStateStore, local_registry_copy,
-    seal_lane,
+    CHANGE_PAGE_LANES, COVER_ENTITY_TYPE, ChangeCursor, MergeEngine, OutboundCover, SyncError,
+    SyncStateStore, local_registry_copy, seal_lane,
 };
 use crate::services::crypto_service::{CryptoService, NonceStore, PeerInfo};
 
@@ -50,14 +51,22 @@ pub const MAX_REQUEST_LANES: usize = CHANGE_PAGE_LANES;
 /// its changesets on the wire (measured: 3 MiB of changesets, 21 MB of JSON). 512 KiB
 /// keeps a full page near 4 MB.
 pub const MAX_REQUEST_BYTES: usize = 512 * 1024;
+/// Covers one request may ask the bytes of. A synced cover is at most 31 KiB, so this many
+/// fit a page of [`MAX_REQUEST_BYTES`]; asking for more is a request that is not one.
+pub const MAX_COVERS_PER_REQUEST: usize = 16;
+/// Entries of the cover list one answer carries. Far above the custom covers of a real
+/// library; a list cut here says so ([`LanesResponse::cover_list_truncated`]) instead of
+/// passing for complete.
+pub const MAX_COVER_LIST: usize = 20_000;
 /// Longest table name a cursor may carry. The names of the replicated tables are short.
 const MAX_CURSOR_TABLE_BYTES: usize = 128;
 /// Longest packed primary key a cursor may carry. A uuid packs to about forty bytes.
 const MAX_CURSOR_KEY_BYTES: usize = 1024;
 
 /// Requests one authorized device may send in [`RATE_WINDOW`]. A first copy of a library
-/// of 5,000 books takes a few dozen pages, so this does not slow an honest requester.
-pub const RATE_MAX_REQUESTS: usize = 120;
+/// of 5,000 books takes a few dozen pages of rows and one request per sixteen covers,
+/// so this does not slow an honest requester.
+pub const RATE_MAX_REQUESTS: usize = 240;
 pub const RATE_WINDOW: Duration = Duration::from_secs(60);
 
 // ---------------------------------------------------------------------------
@@ -72,8 +81,12 @@ pub struct LanesRequest {
     /// higher one, its registry rides the answer (D3).
     #[serde(default)]
     pub registry_seq: u64,
-    /// Where to continue: the complete version stored for this peer, or the position
-    /// inside a version the requester keeps in memory for one exchange.
+    /// What the requester wants: rows (the default), the list of covers, or the bytes of
+    /// some of them.
+    #[serde(default)]
+    pub part: LanesPart,
+    /// Where to continue the rows: the complete version stored for this peer, or the
+    /// position inside a version the requester keeps in memory for one exchange.
     #[serde(default)]
     pub cursor: ChangeCursor,
     /// Lanes wanted in this page. Capped at [`MAX_REQUEST_LANES`]; 0 asks for the cap.
@@ -83,6 +96,64 @@ pub struct LanesRequest {
     /// the cap.
     #[serde(default)]
     pub max_bytes: u32,
+}
+
+/// Which part of what a device authored a request is about.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LanesPart {
+    /// A page of the rows, from `cursor`.
+    #[default]
+    Rows,
+    /// The covers this device authored, as [`CoverEntry`] values. No cursor: the list is
+    /// short and a cursor on a file's time would skip a cover that was renamed after
+    /// the fact (ADR-075, "Before PR 2", point 3).
+    CoverList,
+    /// The bytes of these covers, at most [`MAX_COVERS_PER_REQUEST`] of them. The
+    /// requester asks for those whose time is above its floor.
+    Covers { book_uuids: Vec<String> },
+}
+
+/// A cover this device authored: the book and the file's time, which is the cover lane's
+/// HLC. The requester compares it with its floor and asks only for what is above it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoverEntry {
+    pub book_uuid: String,
+    pub h: i64,
+}
+
+/// What a device can serve of its covers. SQLite and the covers directory in production.
+#[async_trait]
+pub trait LanCovers: Send + Sync {
+    /// The covers this device authored as `(book_uuid, file mtime)`, by book.
+    async fn authored(&self) -> Result<Vec<(String, i64)>, SyncError>;
+    /// The bytes of the wanted covers among those it authored, in the order asked, until
+    /// `max_bytes` are reached: the rest comes back in [`CoverBatch::deferred`]. A cover
+    /// it does not serve is dropped, not deferred.
+    async fn read(&self, book_uuids: &[String], max_bytes: usize) -> Result<CoverBatch, SyncError>;
+}
+
+/// The answer of [`LanCovers::read`].
+pub struct CoverBatch {
+    pub covers: Vec<OutboundCover>,
+    /// Wanted covers not looked at because the page was full: asked again, they are served.
+    pub deferred: Vec<String>,
+}
+
+/// A device with no covers directory (the server binary) serves none.
+pub struct NoCovers;
+
+#[async_trait]
+impl LanCovers for NoCovers {
+    async fn authored(&self) -> Result<Vec<(String, i64)>, SyncError> {
+        Ok(Vec::new())
+    }
+    async fn read(&self, _: &[String], _: usize) -> Result<CoverBatch, SyncError> {
+        Ok(CoverBatch {
+            covers: Vec::new(),
+            deferred: Vec::new(),
+        })
+    }
 }
 
 /// One sealed lane, as the hub would serve it minus its `change_seq`, which a device
@@ -115,6 +186,7 @@ pub struct LanesResponse {
     pub status: LanesStatus,
     /// The serving device's `db_version`, read before the page was built. Once the last
     /// page is applied it is the complete version the requester keeps for this peer.
+    /// Only an answer to [`LanesPart::Rows`] carries it; the others leave it at 0.
     #[serde(default)]
     pub db_version: i64,
     /// The requester's cursor was above `db_version` (a restored device, D2): the page
@@ -130,10 +202,19 @@ pub struct LanesResponse {
     /// recent than the requester's.
     #[serde(default)]
     pub registry: Option<String>,
+    /// For [`LanesPart::CoverList`]: the covers this device authored.
+    #[serde(default)]
+    pub cover_list: Vec<CoverEntry>,
+    /// The list was cut at [`MAX_COVER_LIST`]: it is not the whole list.
+    #[serde(default)]
+    pub cover_list_truncated: bool,
+    /// For [`LanesPart::Covers`]: wanted covers the page had no room for. Ask again.
+    #[serde(default)]
+    pub deferred_covers: Vec<String>,
 }
 
 impl LanesResponse {
-    fn refused(status: LanesStatus) -> Self {
+    fn empty(status: LanesStatus) -> Self {
         Self {
             status,
             db_version: 0,
@@ -141,6 +222,9 @@ impl LanesResponse {
             lanes: Vec::new(),
             next: None,
             registry: None,
+            cover_list: Vec::new(),
+            cover_list_truncated: false,
+            deferred_covers: Vec::new(),
         }
     }
 }
@@ -250,6 +334,7 @@ pub struct LanServer<'a> {
     pub bundle: &'a AccountKeyBundle,
     pub account_id: &'a str,
     pub device_id: &'a str,
+    pub covers: &'a dyn LanCovers,
 }
 
 /// A cursor is what the requester kept from an earlier answer, or nothing. Anything else
@@ -285,14 +370,89 @@ impl LanServer<'_> {
         registry_blob: &[u8],
         request: &LanesRequest,
     ) -> LanesResponse {
+        let mut response = match &request.part {
+            LanesPart::Rows => self.serve_rows(request).await,
+            LanesPart::CoverList => self.serve_cover_list().await,
+            LanesPart::Covers { book_uuids } => self.serve_covers(book_uuids).await,
+        };
+        if response.status == LanesStatus::Ok && registry.registry_seq > request.registry_seq {
+            response.registry = Some(encode_blob_standard(registry_blob));
+        }
+        response
+    }
+
+    /// The list of the covers this device authored.
+    async fn serve_cover_list(&self) -> LanesResponse {
+        let authored = match self.covers.authored().await {
+            Ok(list) => list,
+            Err(e) => {
+                tracing::warn!(error = %e, "account lanes: could not list the covers");
+                return LanesResponse::empty(LanesStatus::Unavailable);
+            }
+        };
+        let truncated = authored.len() > MAX_COVER_LIST;
+        let mut response = LanesResponse::empty(LanesStatus::Ok);
+        response.cover_list = authored
+            .into_iter()
+            .take(MAX_COVER_LIST)
+            .map(|(book_uuid, h)| CoverEntry { book_uuid, h })
+            .collect();
+        response.cover_list_truncated = truncated;
+        response
+    }
+
+    /// The sealed lanes of the wanted covers, the way the hub carries them: the cover
+    /// entity type, the book's uuid, the file's time as the HLC.
+    async fn serve_covers(&self, book_uuids: &[String]) -> LanesResponse {
+        if book_uuids.len() > MAX_COVERS_PER_REQUEST {
+            return LanesResponse::empty(LanesStatus::BadRequest);
+        }
+        let batch = match self.covers.read(book_uuids, MAX_REQUEST_BYTES).await {
+            Ok(batch) => batch,
+            Err(e) => {
+                tracing::warn!(error = %e, "account lanes: could not read the covers");
+                return LanesResponse::empty(LanesStatus::Unavailable);
+            }
+        };
+        let mut response = LanesResponse::empty(LanesStatus::Ok);
+        for cover in batch.covers {
+            let sealed = seal_lane(
+                self.bundle,
+                self.account_id.as_bytes(),
+                self.device_id.as_bytes(),
+                COVER_ENTITY_TYPE.to_string(),
+                cover.book_uuid,
+                false,
+                cover.bytes,
+                cover.hlc,
+            );
+            match sealed {
+                Ok(lane) => response.lanes.push(WireLane {
+                    opaque_id: lane.opaque_id,
+                    device_id: self.device_id.to_string(),
+                    deleted: lane.deleted,
+                    blob: lane.blob,
+                }),
+                Err(e) => {
+                    tracing::warn!(error = %e, "account lanes: could not seal a cover");
+                    return LanesResponse::empty(LanesStatus::Unavailable);
+                }
+            }
+        }
+        response.deferred_covers = batch.deferred;
+        response
+    }
+
+    /// One page of the rows this device authored.
+    async fn serve_rows(&self, request: &LanesRequest) -> LanesResponse {
         if !cursor_is_sane(&request.cursor) {
-            return LanesResponse::refused(LanesStatus::BadRequest);
+            return LanesResponse::empty(LanesStatus::BadRequest);
         }
         let version = match self.engine.local_version().await {
             Ok(v) => v,
             Err(e) => {
                 tracing::warn!(error = %e.0, "account lanes: no local version, not serving");
-                return LanesResponse::refused(LanesStatus::Unavailable);
+                return LanesResponse::empty(LanesStatus::Unavailable);
             }
         };
         // D2: a cursor above this device's clock means it went back (a restore). The
@@ -320,7 +480,7 @@ impl LanServer<'_> {
             Ok(page) => page,
             Err(e) => {
                 tracing::warn!(error = %e.0, "account lanes: could not read a page");
-                return LanesResponse::refused(LanesStatus::Unavailable);
+                return LanesResponse::empty(LanesStatus::Unavailable);
             }
         };
         let mut lanes = Vec::with_capacity(page.changes.len());
@@ -344,7 +504,7 @@ impl LanServer<'_> {
                 }),
                 Err(e) => {
                     tracing::warn!(error = %e, "account lanes: could not seal a lane");
-                    return LanesResponse::refused(LanesStatus::Unavailable);
+                    return LanesResponse::empty(LanesStatus::Unavailable);
                 }
             }
         }
@@ -354,8 +514,7 @@ impl LanServer<'_> {
             restarted,
             lanes,
             next: page.next,
-            registry: (registry.registry_seq > request.registry_seq)
-                .then(|| encode_blob_standard(registry_blob)),
+            ..LanesResponse::empty(LanesStatus::Ok)
         }
     }
 }
@@ -424,11 +583,11 @@ pub async fn handle<N: NonceStore>(
     }
 
     let response = if !limiter.allow(sender.verifying_key.to_bytes(), now) {
-        LanesResponse::refused(LanesStatus::RateLimited)
+        LanesResponse::empty(LanesStatus::RateLimited)
     } else {
         match serde_json::from_value::<LanesRequest>(message.payload) {
             Ok(request) => server.serve(&registry, &blob, &request).await,
-            Err(_) => LanesResponse::refused(LanesStatus::BadRequest),
+            Err(_) => LanesResponse::empty(LanesStatus::BadRequest),
         }
     };
 
@@ -468,6 +627,7 @@ mod tests {
     use base64::Engine;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use sea_orm::{ConnectOptions, ConnectionTrait, Database, Statement};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     const ACCOUNT: &str = "acct-1";
 
@@ -623,12 +783,21 @@ mod tests {
         }
 
         fn lan<'a>(&'a self, engine: &'a FakeEngine) -> LanServer<'a> {
+            self.lan_with(engine, &NoCovers)
+        }
+
+        fn lan_with<'a>(
+            &'a self,
+            engine: &'a FakeEngine,
+            covers: &'a dyn LanCovers,
+        ) -> LanServer<'a> {
             LanServer {
                 engine,
                 state: &self.state,
                 bundle: &self.bundle,
                 account_id: ACCOUNT,
                 device_id: "dev-server",
+                covers,
             }
         }
 
@@ -1315,5 +1484,236 @@ mod tests {
             on_the_wire < 5_000_000,
             "a page at the cap weighs {on_the_wire} bytes on the wire"
         );
+    }
+
+    // -- the covers ---------------------------------------------------------
+
+    /// A device with a few covers, recording what it was asked.
+    struct FakeCovers {
+        authored: Vec<(String, i64)>,
+        batch: Vec<OutboundCover>,
+        deferred: Vec<String>,
+        reads: AtomicUsize,
+        max_bytes: Mutex<Vec<usize>>,
+    }
+
+    impl FakeCovers {
+        fn new(authored: Vec<(String, i64)>) -> Self {
+            Self {
+                authored,
+                batch: Vec::new(),
+                deferred: Vec::new(),
+                reads: AtomicUsize::new(0),
+                max_bytes: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl LanCovers for FakeCovers {
+        async fn authored(&self) -> Result<Vec<(String, i64)>, SyncError> {
+            Ok(self.authored.clone())
+        }
+        async fn read(&self, _: &[String], max_bytes: usize) -> Result<CoverBatch, SyncError> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.max_bytes.lock().unwrap().push(max_bytes);
+            Ok(CoverBatch {
+                covers: self.batch.clone(),
+                deferred: self.deferred.clone(),
+            })
+        }
+    }
+
+    fn part(part: LanesPart) -> LanesRequest {
+        LanesRequest {
+            part,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_request_names_its_part_and_rows_are_the_default() {
+        let read = |v: serde_json::Value| serde_json::from_value::<LanesRequest>(v).unwrap().part;
+        assert_eq!(
+            read(serde_json::json!({ "registry_seq": 1 })),
+            LanesPart::Rows
+        );
+        assert_eq!(
+            read(serde_json::json!({ "part": "cover_list" })),
+            LanesPart::CoverList
+        );
+        assert_eq!(
+            read(serde_json::json!({ "part": { "covers": { "book_uuids": ["a", "b"] } } })),
+            LanesPart::Covers {
+                book_uuids: vec!["a".to_string(), "b".to_string()]
+            }
+        );
+        // And back: what a requester writes is what this side reads.
+        let wanted = LanesPart::Covers {
+            book_uuids: vec!["a".to_string()],
+        };
+        let wire = serde_json::to_value(part(wanted.clone())).unwrap();
+        assert_eq!(read(wire), wanted);
+    }
+
+    #[tokio::test]
+    async fn the_cover_list_is_what_the_device_authored_and_touches_no_row() {
+        let w = World::new().await;
+        let engine = FakeEngine::new(7, vec![change("b1", 5)]);
+        let covers = FakeCovers::new(vec![("b1".to_string(), 100), ("b2".to_string(), 200)]);
+        let lan = w.lan_with(&engine, &covers);
+        let (registry, blob) = lan.registry().await.unwrap().unwrap();
+
+        let answer = lan
+            .serve(
+                &registry,
+                &blob,
+                &LanesRequest {
+                    registry_seq: 1,
+                    ..part(LanesPart::CoverList)
+                },
+            )
+            .await;
+
+        assert_eq!(answer.status, LanesStatus::Ok);
+        assert_eq!(
+            answer.cover_list,
+            vec![
+                CoverEntry {
+                    book_uuid: "b1".to_string(),
+                    h: 100
+                },
+                CoverEntry {
+                    book_uuid: "b2".to_string(),
+                    h: 200
+                },
+            ]
+        );
+        assert!(!answer.cover_list_truncated);
+        assert!(answer.lanes.is_empty());
+        assert!(engine.asked().is_empty(), "no row page was built");
+        assert!(
+            answer.registry.is_some(),
+            "an older registry rides any answer"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_list_cut_at_the_cap_says_so() {
+        let w = World::new().await;
+        let engine = FakeEngine::new(1, vec![]);
+        let all = (0..=MAX_COVER_LIST)
+            .map(|i| (format!("b{i:06}"), i as i64))
+            .collect();
+        let covers = FakeCovers::new(all);
+        let lan = w.lan_with(&engine, &covers);
+        let (registry, blob) = lan.registry().await.unwrap().unwrap();
+
+        let cut = lan
+            .serve(&registry, &blob, &part(LanesPart::CoverList))
+            .await;
+        assert_eq!(cut.cover_list.len(), MAX_COVER_LIST);
+        assert!(cut.cover_list_truncated);
+
+        let whole = FakeCovers::new(vec![("b1".to_string(), 1)]);
+        let lan = w.lan_with(&engine, &whole);
+        let answer = lan
+            .serve(&registry, &blob, &part(LanesPart::CoverList))
+            .await;
+        assert!(!answer.cover_list_truncated);
+    }
+
+    #[tokio::test]
+    async fn a_cover_lane_is_sealed_like_the_hubs_and_the_account_opens_it() {
+        let w = World::new().await;
+        let engine = FakeEngine::new(1, vec![]);
+        let mut covers = FakeCovers::new(vec![]);
+        covers.batch = vec![OutboundCover {
+            book_uuid: "b1".to_string(),
+            bytes: b"JPEG".to_vec(),
+            hlc: 1234,
+        }];
+        covers.deferred = vec!["b9".to_string()];
+        let lan = w.lan_with(&engine, &covers);
+        let (registry, blob) = lan.registry().await.unwrap().unwrap();
+
+        let answer = lan
+            .serve(
+                &registry,
+                &blob,
+                &part(LanesPart::Covers {
+                    book_uuids: vec!["b1".to_string(), "b9".to_string()],
+                }),
+            )
+            .await;
+
+        assert_eq!(answer.status, LanesStatus::Ok);
+        assert_eq!(answer.lanes.len(), 1);
+        let lane = &answer.lanes[0];
+        assert_eq!(lane.device_id, "dev-server");
+        assert_eq!(lane.opaque_id, w.bundle.opaque_id_b64("cover", "b1"));
+        let frame = open_lane(&w, lane);
+        assert_eq!(
+            (frame.t.as_str(), frame.u.as_str(), frame.h, frame.d),
+            ("cover", "b1", 1234, false)
+        );
+        assert_eq!(frame.c, b"JPEG");
+        assert_eq!(answer.deferred_covers, vec!["b9".to_string()]);
+        assert_eq!(
+            covers.max_bytes.lock().unwrap().as_slice(),
+            [MAX_REQUEST_BYTES]
+        );
+        assert!(engine.asked().is_empty());
+    }
+
+    #[tokio::test]
+    async fn asking_for_more_covers_than_a_page_holds_reads_nothing() {
+        let w = World::new().await;
+        let engine = FakeEngine::new(1, vec![]);
+        let covers = FakeCovers::new(vec![]);
+        let lan = w.lan_with(&engine, &covers);
+        let (registry, blob) = lan.registry().await.unwrap().unwrap();
+
+        let ask = |n: usize| {
+            part(LanesPart::Covers {
+                book_uuids: (0..n).map(|i| format!("b{i}")).collect(),
+            })
+        };
+        let too_many = lan
+            .serve(&registry, &blob, &ask(MAX_COVERS_PER_REQUEST + 1))
+            .await;
+        assert_eq!(too_many.status, LanesStatus::BadRequest);
+        assert_eq!(covers.reads.load(Ordering::SeqCst), 0);
+
+        let enough = lan
+            .serve(&registry, &blob, &ask(MAX_COVERS_PER_REQUEST))
+            .await;
+        assert_eq!(enough.status, LanesStatus::Ok);
+        assert_eq!(covers.reads.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_device_without_covers_serves_an_empty_list() {
+        let w = World::new().await;
+        let engine = FakeEngine::new(1, vec![]);
+        let lan = w.lan(&engine);
+        let (registry, blob) = lan.registry().await.unwrap().unwrap();
+
+        let list = lan
+            .serve(&registry, &blob, &part(LanesPart::CoverList))
+            .await;
+        assert_eq!(list.status, LanesStatus::Ok);
+        assert!(list.cover_list.is_empty());
+        let bytes = lan
+            .serve(
+                &registry,
+                &blob,
+                &part(LanesPart::Covers {
+                    book_uuids: vec!["b1".to_string()],
+                }),
+            )
+            .await;
+        assert_eq!(bytes.status, LanesStatus::Ok);
+        assert!(bytes.lanes.is_empty());
     }
 }
