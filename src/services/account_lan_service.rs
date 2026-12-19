@@ -11,8 +11,11 @@
 //! it. The sender is not a row of `peers`: it is an entry of the account's signed device
 //! registry, read from the local copy (`registry_blob`), never from the hub. A device
 //! the registry does not list, or no longer lists, gets the answer of any unknown
-//! sender. The serving side only reads: nothing a peer sends makes it write anything
-//! (D4).
+//! sender. The serving side only reads, with one exception: a [`PULL_REQUEST`] makes it
+//! run, once, the pull its person could start by hand, from the sender the registry names
+//! (ADR-075, D5). The request carries nothing, it is rate limited per sender, and the pull
+//! it sets off asks nobody to pull in turn. Nothing else a peer sends makes it write
+//! anything (D4).
 //!
 //! This module holds what can be tested without a network: the wire types, who may ask,
 //! the ceilings on what a peer may ask for, the rate limit and the page itself. Taking
@@ -40,6 +43,24 @@ use crate::services::crypto_service::{CryptoService, NonceStore, PeerInfo};
 pub const LANES_REQUEST: &str = "account_lanes_request";
 /// `message_type` of the sealed answer to [`LANES_REQUEST`].
 pub const LANES_RESPONSE: &str = "account_lanes_response";
+
+/// `message_type` of the request to pull from the sender. It carries nothing: the
+/// answer to it is the pull the receiver makes on its own account, from the sender it
+/// found in its own registry and its own view of the network.
+pub const PULL_REQUEST: &str = "account_pull_request";
+/// `message_type` of the sealed answer to [`PULL_REQUEST`], sent once the pull is over.
+pub const PULL_RESPONSE: &str = "account_pull_response";
+
+/// Requests to pull one authorized device may send in [`PULL_RATE_WINDOW`]. A pull is the
+/// costly part of the exchange, and a person taps a button: a handful a minute is plenty.
+pub const PULL_RATE_MAX_REQUESTS: usize = 5;
+pub const PULL_RATE_WINDOW: Duration = Duration::from_secs(60);
+
+/// Whether a message type is one the devices of an account send each other over the local
+/// network: the registry decides who may send it, not the `peers` table.
+pub fn is_account_lan_message(message_type: &str) -> bool {
+    message_type == LANES_REQUEST || message_type == PULL_REQUEST
+}
 
 /// Most lanes one answer carries, whatever the requester asks for.
 pub const MAX_REQUEST_LANES: usize = CHANGE_PAGE_LANES;
@@ -229,6 +250,47 @@ impl LanesResponse {
     }
 }
 
+/// How a [`PULL_REQUEST`] ended on the device that received it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PullStatus {
+    /// The device pulled from the sender and the exchange completed.
+    Done,
+    /// The sender asked too often: it asks again later.
+    RateLimited,
+    /// The device could not pull now. [`PullResponse::reason`] says why.
+    Unavailable,
+}
+
+/// The answer to a [`PULL_REQUEST`]. The sender trusts `Done` as the confirmation that the
+/// other device is up to date with what it holds: nothing else vouches for it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PullResponse {
+    pub status: PullStatus,
+    /// Why the device could not pull (`peer_not_seen`, `restart_required`, `failed`...).
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// What a device does when an account device asks it to pull. The pull is one direction
+/// of the exchange the person would start by hand, and it never asks anyone to pull in
+/// turn: two devices cannot set each other off for ever.
+#[async_trait]
+pub trait PullBack: Send + Sync {
+    /// Pull from the device `peer_device_id`. `Err` carries the reason it could not.
+    async fn pull_from(&self, peer_device_id: &str) -> Result<(), String>;
+}
+
+/// A device that cannot pull (the server binary has no network view): it says so.
+pub struct NoPullBack;
+
+#[async_trait]
+impl PullBack for NoPullBack {
+    async fn pull_from(&self, _: &str) -> Result<(), String> {
+        Err("unavailable".to_string())
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Who may ask
 // ---------------------------------------------------------------------------
@@ -269,6 +331,18 @@ pub fn is_account_device(
             && d.ed25519_pk == sender.verifying_key.to_bytes()
             && d.x25519_pk == *sender.x25519_public.as_bytes()
     })
+}
+
+/// The `device_id` of the registry entry whose two keys are the sender's.
+pub fn device_id_of(registry: &DeviceRegistry, sender: &PeerInfo) -> Option<String> {
+    registry
+        .devices
+        .iter()
+        .find(|d| {
+            d.ed25519_pk == sender.verifying_key.to_bytes()
+                && d.x25519_pk == *sender.x25519_public.as_bytes()
+        })
+        .map(|d| d.device_id.clone())
 }
 
 /// A sliding-window limit on the requests of each device. Only a sender already
@@ -320,6 +394,9 @@ pub const GATE_WINDOW: Duration = Duration::from_secs(60);
 pub const GATE_KEY: [u8; 32] = [0; 32];
 
 /// The per-device limit of the running process.
+/// The limit on requests to pull, per sending device: each one makes this device run a pull.
+pub static LAN_PULL_RATE: std::sync::LazyLock<RateLimiter> =
+    std::sync::LazyLock::new(|| RateLimiter::new(PULL_RATE_MAX_REQUESTS, PULL_RATE_WINDOW));
 pub static LAN_RATE: std::sync::LazyLock<RateLimiter> =
     std::sync::LazyLock::new(|| RateLimiter::new(RATE_MAX_REQUESTS, RATE_WINDOW));
 
@@ -339,6 +416,8 @@ pub struct LanServer<'a> {
     pub account_id: &'a str,
     pub device_id: &'a str,
     pub covers: &'a dyn LanCovers,
+    /// What the device does when a peer asks it to pull.
+    pub pull_back: &'a dyn PullBack,
 }
 
 /// A cursor is what the requester kept from an earlier answer, or nothing. Anything else
@@ -581,21 +660,53 @@ pub async fn handle<N: NonceStore>(
             (sender.clone(), message.clone())
         }
     };
-    // Registry devices get this one message type and nothing else of the endpoint.
-    if message.message_type != LANES_REQUEST {
-        return LanOutcome::Refused(CryptoError::UnknownSender);
-    }
-
-    let response = if !limiter.allow(sender.verifying_key.to_bytes(), now) {
-        LanesResponse::empty(LanesStatus::RateLimited)
-    } else {
-        match serde_json::from_value::<LanesRequest>(message.payload) {
-            Ok(request) => server.serve(&registry, &blob, &request).await,
-            Err(_) => LanesResponse::empty(LanesStatus::BadRequest),
+    // Registry devices get these two message types and nothing else of the endpoint.
+    let (reply_type, payload) = match message.message_type.as_str() {
+        LANES_REQUEST => {
+            let response = if !limiter.allow(sender.verifying_key.to_bytes(), now) {
+                LanesResponse::empty(LanesStatus::RateLimited)
+            } else {
+                match serde_json::from_value::<LanesRequest>(message.payload) {
+                    Ok(request) => server.serve(&registry, &blob, &request).await,
+                    Err(_) => LanesResponse::empty(LanesStatus::BadRequest),
+                }
+            };
+            (LANES_RESPONSE, serde_json::to_value(&response))
         }
+        PULL_REQUEST => {
+            // Nothing the message carries is read: who to pull from is the sender found
+            // in the registry, and where it is comes from this device's own view of the
+            // network.
+            let response = if !limiter.allow(sender.verifying_key.to_bytes(), now)
+                || !LAN_PULL_RATE.allow(sender.verifying_key.to_bytes(), now)
+            {
+                PullResponse {
+                    status: PullStatus::RateLimited,
+                    reason: None,
+                }
+            } else {
+                match device_id_of(&registry, &sender) {
+                    Some(peer) => match server.pull_back.pull_from(&peer).await {
+                        Ok(()) => PullResponse {
+                            status: PullStatus::Done,
+                            reason: None,
+                        },
+                        Err(reason) => PullResponse {
+                            status: PullStatus::Unavailable,
+                            reason: Some(reason),
+                        },
+                    },
+                    None => PullResponse {
+                        status: PullStatus::Unavailable,
+                        reason: Some("unknown_device".to_string()),
+                    },
+                }
+            };
+            (PULL_RESPONSE, serde_json::to_value(&response))
+        }
+        _ => return LanOutcome::Refused(CryptoError::UnknownSender),
     };
-
-    let payload = match serde_json::to_value(&response) {
+    let payload = match payload {
         Ok(payload) => payload,
         Err(e) => {
             tracing::warn!(error = %e, "account lanes: could not encode the answer");
@@ -603,7 +714,7 @@ pub async fn handle<N: NonceStore>(
         }
     };
     let answer = ClearMessage {
-        message_type: LANES_RESPONSE.to_string(),
+        message_type: reply_type.to_string(),
         payload,
         timestamp: chrono::Utc::now().timestamp(),
         message_id: uuid::Uuid::new_v4().to_string(),
@@ -802,6 +913,7 @@ mod tests {
                 account_id: ACCOUNT,
                 device_id: "dev-server",
                 covers,
+                pull_back: &NoPullBack,
             }
         }
 
@@ -986,6 +1098,184 @@ mod tests {
         assert!(limiter.allow(a, t0 + Duration::from_secs(10)));
         assert!(!limiter.allow(a, t0 + Duration::from_secs(10)));
         assert!(limiter.allow(a, t0 + Duration::from_secs(11)));
+    }
+
+    #[test]
+    fn only_the_two_account_messages_are_left_to_the_registry() {
+        assert!(is_account_lan_message(LANES_REQUEST));
+        assert!(is_account_lan_message(PULL_REQUEST));
+        // The answers are not requests, and no other message type is the registry's to take.
+        assert!(!is_account_lan_message(LANES_RESPONSE));
+        assert!(!is_account_lan_message(PULL_RESPONSE));
+        assert!(!is_account_lan_message("book_sync_request"));
+    }
+
+    // -- the request to pull ------------------------------------------------
+
+    /// What the device was asked to pull from, and how the pull ends.
+    struct RecordingPull {
+        pulled: Mutex<Vec<String>>,
+        outcome: Result<(), String>,
+    }
+
+    impl RecordingPull {
+        fn new(outcome: Result<(), String>) -> Self {
+            Self {
+                pulled: Mutex::new(Vec::new()),
+                outcome,
+            }
+        }
+        fn pulled(&self) -> Vec<String> {
+            self.pulled.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl PullBack for RecordingPull {
+        async fn pull_from(&self, peer_device_id: &str) -> Result<(), String> {
+            self.pulled.lock().unwrap().push(peer_device_id.to_string());
+            self.outcome.clone()
+        }
+    }
+
+    /// Ask the serving device to pull, as `from` would, and read the answer as `from` would.
+    async fn ask_pull(
+        w: &World,
+        from: &NodeIdentity,
+        pull: &RecordingPull,
+        payload: serde_json::Value,
+    ) -> Option<PullResponse> {
+        let engine = FakeEngine::new(1, vec![]);
+        let lan = LanServer {
+            pull_back: pull,
+            ..w.lan(&engine)
+        };
+        let envelope = w.request(from, PULL_REQUEST, payload);
+        let out = handle(
+            &lan,
+            &w.server_crypto(),
+            &RateLimiter::new(1000, RATE_WINDOW),
+            Instant::now(),
+            LanInput::Envelope(&envelope),
+        )
+        .await;
+        let LanOutcome::Answer(sealed) = out else {
+            return None;
+        };
+        let crypto = CryptoService::new(clone_identity(from), InMemoryNonceStore::new());
+        let (message, _) = crypto.open(&sealed, &[peer_info(&w.server)]).unwrap();
+        assert_eq!(message.message_type, PULL_RESPONSE);
+        Some(serde_json::from_value(message.payload).unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_device_of_the_account_that_asks_is_pulled_from_and_told_when_it_is_done() {
+        let w = World::new().await;
+        let pull = RecordingPull::new(Ok(()));
+
+        let answer = ask_pull(&w, &w.requester, &pull, serde_json::json!({}))
+            .await
+            .expect("an authorized device is answered");
+
+        assert_eq!(answer.status, PullStatus::Done);
+        assert_eq!(pull.pulled(), ["dev-requester"]);
+    }
+
+    #[tokio::test]
+    async fn the_device_pulled_from_is_the_one_the_registry_names_not_one_the_message_names() {
+        let w = World::new().await;
+        let pull = RecordingPull::new(Ok(()));
+
+        // The message says whatever it likes: nothing in it is read.
+        ask_pull(
+            &w,
+            &w.requester,
+            &pull,
+            serde_json::json!({ "device_id": "dev-stranger", "url": "http://10.0.0.1:1" }),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(pull.pulled(), ["dev-requester"]);
+    }
+
+    #[tokio::test]
+    async fn a_stranger_cannot_make_the_device_pull() {
+        let w = World::new().await;
+        let pull = RecordingPull::new(Ok(()));
+
+        let answer = ask_pull(&w, &w.stranger, &pull, serde_json::json!({})).await;
+
+        assert!(answer.is_none(), "refused like any unknown sender");
+        assert!(pull.pulled().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_pull_that_cannot_be_made_is_said_with_its_reason() {
+        let w = World::new().await;
+        let pull = RecordingPull::new(Err("peer_not_seen".to_string()));
+
+        let answer = ask_pull(&w, &w.requester, &pull, serde_json::json!({}))
+            .await
+            .unwrap();
+
+        assert_eq!(answer.status, PullStatus::Unavailable);
+        assert_eq!(answer.reason.as_deref(), Some("peer_not_seen"));
+    }
+
+    #[tokio::test]
+    async fn a_device_asking_again_and_again_is_limited() {
+        let w = World::new().await;
+        let engine = FakeEngine::new(1, vec![]);
+        let pull = RecordingPull::new(Ok(()));
+        let lan = LanServer {
+            pull_back: &pull,
+            ..w.lan(&engine)
+        };
+        let crypto = w.server_crypto();
+        let limiter = RateLimiter::new(1000, RATE_WINDOW);
+        let now = Instant::now();
+
+        let mut statuses = Vec::new();
+        for _ in 0..=PULL_RATE_MAX_REQUESTS {
+            let envelope = w.request(&w.requester, PULL_REQUEST, serde_json::json!({}));
+            let LanOutcome::Answer(sealed) =
+                handle(&lan, &crypto, &limiter, now, LanInput::Envelope(&envelope)).await
+            else {
+                panic!("an authorized device is always answered");
+            };
+            let requester =
+                CryptoService::new(clone_identity(&w.requester), InMemoryNonceStore::new());
+            let (message, _) = requester.open(&sealed, &[peer_info(&w.server)]).unwrap();
+            let answer: PullResponse = serde_json::from_value(message.payload).unwrap();
+            statuses.push(answer.status);
+        }
+
+        assert_eq!(statuses.pop(), Some(PullStatus::RateLimited));
+        assert!(statuses.iter().all(|s| *s == PullStatus::Done));
+        assert_eq!(pull.pulled().len(), PULL_RATE_MAX_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn a_device_that_cannot_pull_says_so() {
+        let w = World::new().await;
+        let engine = FakeEngine::new(1, vec![]);
+        let envelope = w.request(&w.requester, PULL_REQUEST, serde_json::json!({}));
+        let LanOutcome::Answer(sealed) = handle(
+            &w.lan(&engine),
+            &w.server_crypto(),
+            &RateLimiter::new(1000, RATE_WINDOW),
+            Instant::now(),
+            LanInput::Envelope(&envelope),
+        )
+        .await
+        else {
+            panic!("answered");
+        };
+        let requester = CryptoService::new(clone_identity(&w.requester), InMemoryNonceStore::new());
+        let (message, _) = requester.open(&sealed, &[peer_info(&w.server)]).unwrap();
+        let answer: PullResponse = serde_json::from_value(message.payload).unwrap();
+        assert_eq!(answer.status, PullStatus::Unavailable);
     }
 
     // -- the page -----------------------------------------------------------

@@ -31,6 +31,12 @@ pub const MAX_ANSWER_BYTES: usize = 8 * 1024 * 1024;
 /// back. The peer holds its session lock for that time.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long a device waits for a peer to pull from it and say so (the second half of a
+/// tap). The peer runs a whole exchange before it answers, a first copy of a large library
+/// included; past this it is told the peer did not confirm, and the peer's own screen
+/// offers the pull.
+pub const PULL_TIMEOUT: Duration = Duration::from_secs(180);
+
 /// The E2EE endpoint every device of the app serves.
 const ENDPOINT: &str = "/api/e2ee/message";
 
@@ -118,6 +124,12 @@ impl HttpDeliver {
     /// For the peer at `base_url` (see [`base_url`]).
     pub fn new(base_url: &str) -> Result<Self, SyncError> {
         Self::with_limits(base_url, REQUEST_TIMEOUT, MAX_ANSWER_BYTES)
+    }
+
+    /// For the request that asks the peer to pull from this device: it answers when its
+    /// own exchange is over.
+    pub fn for_pull(base_url: &str) -> Result<Self, SyncError> {
+        Self::with_limits(base_url, PULL_TIMEOUT, MAX_ANSWER_BYTES)
     }
 
     fn with_limits(

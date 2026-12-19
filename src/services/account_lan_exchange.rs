@@ -28,7 +28,8 @@ use crate::crypto::device_registry::DeviceRegistry;
 use crate::crypto::envelope::{ClearMessage, EncryptedEnvelope};
 use crate::services::account_lan_service::{
     LANES_REQUEST, LANES_RESPONSE, LanCovers, LanesPart, LanesRequest, LanesResponse, LanesStatus,
-    MAX_COVERS_PER_REQUEST, WireLane, peer_info_of,
+    MAX_COVERS_PER_REQUEST, PULL_REQUEST, PULL_RESPONSE, PullResponse, PullStatus, WireLane,
+    peer_info_of,
 };
 use crate::services::account_sync_client::{LanePull, decode_blob_standard};
 use crate::services::account_sync_engine::{
@@ -133,6 +134,66 @@ impl<N: NonceStore> LanTransport for SealedTransport<'_, N> {
             }
         }
     }
+}
+
+/// What the peer answered when this device asked it to pull (the second half of a tap).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PeerPull {
+    /// The peer pulled from this device and its exchange completed: both are up to date.
+    Done,
+    /// The peer holds its session for an exchange of its own: it pulls when its person asks.
+    Busy,
+    /// This device asked too often.
+    RateLimited,
+    /// The peer could not pull now, for this reason.
+    Unavailable(String),
+}
+
+/// Ask the peer to pull from this device, and wait for it to say it has (ADR-075, D5).
+///
+/// The message carries nothing, and the pull it sets off asks nobody to pull in turn.
+/// The answer is read only under the peer's keys, so `Done` is the peer's own word. The
+/// session lock must NOT be held while this waits: the peer pulls from this device, and a
+/// device that holds its lock answers `Busy`.
+pub async fn ask_to_pull<N: NonceStore>(
+    crypto: &CryptoService<N>,
+    peer: &PeerInfo,
+    deliver: &dyn Deliver,
+) -> Result<PeerPull, SyncError> {
+    let message = ClearMessage {
+        message_type: PULL_REQUEST.to_string(),
+        payload: serde_json::json!({}),
+        timestamp: chrono::Utc::now().timestamp(),
+        message_id: uuid::Uuid::new_v4().to_string(),
+        correlation_id: None,
+        reply_to_mailbox: None,
+        reply_to_write_token: None,
+    };
+    let envelope = crypto
+        .seal(&peer.x25519_public, &message)
+        .map_err(|e| SyncError::Crypto(e.to_string()))?;
+    let answer = match deliver.deliver(&envelope).await? {
+        Delivered::Busy => return Ok(PeerPull::Busy),
+        Delivered::Envelope(answer) => answer,
+    };
+    let (opened, _) = crypto
+        .open(&answer, std::slice::from_ref(peer))
+        .map_err(|e| SyncError::Crypto(format!("the peer's answer: {e}")))?;
+    if opened.message_type != PULL_RESPONSE {
+        return Err(SyncError::Transport(format!(
+            "the peer answered with a {} message",
+            opened.message_type
+        )));
+    }
+    let response: PullResponse = serde_json::from_value(opened.payload)
+        .map_err(|e| SyncError::Encoding(format!("pull response: {e}")))?;
+    Ok(match response.status {
+        PullStatus::Done => PeerPull::Done,
+        PullStatus::RateLimited => PeerPull::RateLimited,
+        PullStatus::Unavailable => {
+            PeerPull::Unavailable(response.reason.unwrap_or_else(|| "unavailable".to_string()))
+        }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -572,7 +633,7 @@ mod tests {
     use crate::crypto::device_registry::DeviceEntry;
     use crate::crypto::identity::NodeIdentity;
     use crate::services::account_lan_service::{
-        CoverBatch, CoverEntry, LanInput, LanOutcome, LanServer, NoCovers, RATE_WINDOW,
+        CoverBatch, CoverEntry, LanInput, LanOutcome, LanServer, NoCovers, NoPullBack, RATE_WINDOW,
         RateLimiter, WireLane, handle,
     };
     use crate::services::account_sync_client::encode_blob_standard;
@@ -951,6 +1012,7 @@ mod tests {
                     account_id: ACCOUNT,
                     device_id: SERVER,
                     covers,
+                    pull_back: &NoPullBack,
                 },
                 crypto: CryptoService::new(copy_of(&self.server_id), InMemoryNonceStore::new()),
                 limiter: RateLimiter::new(1000, RATE_WINDOW),
@@ -1298,6 +1360,141 @@ mod tests {
         let transport = SealedTransport::new(&requester, w.server_peer(), &impostor);
         assert!(matches!(
             transport.ask(&LanesRequest::default()).await,
+            Err(SyncError::Crypto(_))
+        ));
+    }
+
+    // -- asking the peer to pull --------------------------------------------
+
+    /// What the peer was asked to pull from, and how its pull ends.
+    struct PullRecorder {
+        pulled: Mutex<Vec<String>>,
+        outcome: Result<(), String>,
+    }
+
+    #[async_trait]
+    impl crate::services::account_lan_service::PullBack for PullRecorder {
+        async fn pull_from(&self, peer_device_id: &str) -> Result<(), String> {
+            self.pulled.lock().unwrap().push(peer_device_id.to_string());
+            self.outcome.clone()
+        }
+    }
+
+    fn recorder(outcome: Result<(), String>) -> PullRecorder {
+        PullRecorder {
+            pulled: Mutex::new(Vec::new()),
+            outcome,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_pulled_confirms_it_and_nothing_else_is_asked_of_it() {
+        let w = World::new().await;
+        let engine = PagingEngine::new(7, vec![], 10);
+        let pull = recorder(Ok(()));
+        let mut server = w.server(&engine, &NoCovers);
+        server.server.pull_back = &pull;
+        let requester = w.requester_crypto();
+
+        let outcome = ask_to_pull(&requester, &w.server_peer(), &server).await;
+
+        assert_eq!(outcome.unwrap(), PeerPull::Done);
+        assert_eq!(*pull.pulled.lock().unwrap(), [REQUESTER]);
+        assert_eq!(
+            server.calls.load(Ordering::SeqCst),
+            1,
+            "one message, no more"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_busy_peer_is_not_waited_for_a_peer_that_cannot_pull_says_why() {
+        let w = World::new().await;
+        let engine = PagingEngine::new(7, vec![], 10);
+        let requester = w.requester_crypto();
+
+        // Busy: the peer holds its session for an exchange of its own. The tap falls back
+        // to one direction at once, it does not ask again.
+        let pull = recorder(Ok(()));
+        let mut server = w.server(&engine, &NoCovers);
+        server.server.pull_back = &pull;
+        server.busy.store(1, Ordering::SeqCst);
+        assert_eq!(
+            ask_to_pull(&requester, &w.server_peer(), &server)
+                .await
+                .unwrap(),
+            PeerPull::Busy
+        );
+        assert!(pull.pulled.lock().unwrap().is_empty());
+
+        let pull = recorder(Err("restart_required".to_string()));
+        let mut server = w.server(&engine, &NoCovers);
+        server.server.pull_back = &pull;
+        assert_eq!(
+            ask_to_pull(&requester, &w.server_peer(), &server)
+                .await
+                .unwrap(),
+            PeerPull::Unavailable("restart_required".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_asked_too_often_is_told_to_wait() {
+        let w = World::new().await;
+        let engine = PagingEngine::new(7, vec![], 10);
+        let pull = recorder(Ok(()));
+        let mut server = w.server(&engine, &NoCovers);
+        server.server.pull_back = &pull;
+        let requester = w.requester_crypto();
+
+        let mut last = PeerPull::Done;
+        for _ in 0..=crate::services::account_lan_service::PULL_RATE_MAX_REQUESTS {
+            last = ask_to_pull(&requester, &w.server_peer(), &server)
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(last, PeerPull::RateLimited);
+    }
+
+    #[tokio::test]
+    async fn the_confirmation_must_come_from_the_peer_asked_and_be_a_pull_answer() {
+        let w = World::new().await;
+        let requester = w.requester_crypto();
+        let to_requester = |sender: &NodeIdentity, message_type: &str| {
+            CryptoService::new(copy_of(sender), InMemoryNonceStore::new())
+                .seal(
+                    &w.requester_id.x25519_public_key(),
+                    &ClearMessage {
+                        message_type: message_type.to_string(),
+                        payload: serde_json::json!({ "status": "done" }),
+                        timestamp: chrono::Utc::now().timestamp(),
+                        message_id: "m".to_string(),
+                        correlation_id: None,
+                        reply_to_mailbox: None,
+                        reply_to_write_token: None,
+                    },
+                )
+                .unwrap()
+        };
+        struct Fixed(Mutex<Option<EncryptedEnvelope>>);
+        #[async_trait]
+        impl Deliver for Fixed {
+            async fn deliver(&self, _: &EncryptedEnvelope) -> Result<Delivered, SyncError> {
+                Ok(Delivered::Envelope(self.0.lock().unwrap().take().unwrap()))
+            }
+        }
+
+        // The answer to another request is no confirmation.
+        let wrong_type = Fixed(Mutex::new(Some(to_requester(&w.server_id, LANES_RESPONSE))));
+        assert!(matches!(
+            ask_to_pull(&requester, &w.server_peer(), &wrong_type).await,
+            Err(SyncError::Transport(_))
+        ));
+        // Neither is one sealed by someone else: a device cannot vouch for another.
+        let impostor = Fixed(Mutex::new(Some(to_requester(&w.third, PULL_RESPONSE))));
+        assert!(matches!(
+            ask_to_pull(&requester, &w.server_peer(), &impostor).await,
             Err(SyncError::Crypto(_))
         ));
     }

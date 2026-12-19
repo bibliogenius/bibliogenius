@@ -717,9 +717,31 @@ pub(crate) async fn account_lan_serve<N: crate::services::crypto_service::NonceS
     crypto: &crate::services::crypto_service::CryptoService<N>,
     input: crate::services::account_lan_service::LanInput<'_>,
 ) -> AccountLan {
+    use crate::services::account_lan_exchange::Deliver;
+    use crate::services::account_lan_http::HttpDeliver;
+
     let gate = &*crate::services::account_lan_service::LAN_GATE;
     let covers_dir = covers_dir().map(|dir| dir.as_path());
-    serve_account_lan(db, &ACCOUNT_SESSION, gate, covers_dir, crypto, input).await
+    // The view of the network is read once a request is in, and used only if that request
+    // asks this device to pull.
+    let on_network = crate::services::mdns::get_local_peers();
+    let deliver_to = |device: &crate::services::account_lan_http::SeenDevice| {
+        Ok(Box::new(HttpDeliver::new(&device.url)?) as Box<dyn Deliver>)
+    };
+    let road = LanRoad {
+        on_network: &on_network,
+        deliver_to: &deliver_to,
+    };
+    serve_account_lan_on(
+        db,
+        &ACCOUNT_SESSION,
+        gate,
+        covers_dir,
+        crypto,
+        input,
+        Some(&road),
+    )
+    .await
 }
 
 /// Answer an account device that asks for the lanes this device authored (ADR-075 D3).
@@ -734,6 +756,7 @@ pub(crate) async fn account_lan_serve<N: crate::services::crypto_service::NonceS
 /// restored from disk for a request, which would let any sender on the network make this
 /// device run Argon2id (64 MiB) before it knew who asked. Then it answers `Refused`, the
 /// reply of an unknown sender.
+#[cfg(all(test, feature = "account_sync"))]
 async fn serve_account_lan<N: crate::services::crypto_service::NonceStore>(
     db: &DatabaseConnection,
     session: &tokio::sync::Mutex<Option<AccountSession>>,
@@ -741,6 +764,31 @@ async fn serve_account_lan<N: crate::services::crypto_service::NonceStore>(
     covers_dir: Option<&std::path::Path>,
     crypto: &crate::services::crypto_service::CryptoService<N>,
     input: crate::services::account_lan_service::LanInput<'_>,
+) -> AccountLan {
+    serve_account_lan_on(db, session, gate, covers_dir, crypto, input, None).await
+}
+
+/// What a device needs to pull from a peer when one asks it to: its view of the network and
+/// how to carry a request to a device seen on it.
+///
+/// `DeliverTo` is invariant in its lifetime (the closure's return type), so the road keeps
+/// the lifetime of the carrying apart from the one of the borrow.
+#[cfg_attr(not(feature = "account_sync"), allow(dead_code))]
+pub(crate) struct LanRoad<'a, 'd> {
+    on_network: &'a [crate::services::mdns::DiscoveredPeer],
+    deliver_to: &'a DeliverTo<'d>,
+}
+
+/// [`serve_account_lan`], with the road to pull back when a peer asks for it. Without one
+/// (`None`) the device answers that it cannot pull.
+async fn serve_account_lan_on<N: crate::services::crypto_service::NonceStore>(
+    db: &DatabaseConnection,
+    session: &tokio::sync::Mutex<Option<AccountSession>>,
+    gate: &crate::services::account_lan_service::RateLimiter,
+    covers_dir: Option<&std::path::Path>,
+    crypto: &crate::services::crypto_service::CryptoService<N>,
+    input: crate::services::account_lan_service::LanInput<'_>,
+    road: Option<&LanRoad<'_, '_>>,
 ) -> AccountLan {
     // Before the lock and before the registry: naming the sender costs both, and nobody
     // is authenticated yet.
@@ -760,7 +808,7 @@ async fn serve_account_lan<N: crate::services::crypto_service::NonceStore>(
     #[cfg(feature = "account_sync")]
     {
         use crate::services::account_lan_service::{
-            LAN_RATE, LanCovers, LanOutcome, LanServer, NoCovers, handle,
+            LAN_RATE, LanCovers, LanOutcome, LanServer, NoCovers, NoPullBack, PullBack, handle,
         };
 
         let engine = crate::services::crsqlite_engine::CrSqliteMergeEngine::new(db.clone());
@@ -774,6 +822,18 @@ async fn serve_account_lan<N: crate::services::crypto_service::NonceStore>(
             Some(covers) => covers,
             None => &NoCovers,
         };
+        let pull = road.map(|road| PullFromPeer {
+            db,
+            session: open,
+            on_network: road.on_network,
+            covers_dir,
+            crypto,
+            deliver_to: road.deliver_to,
+        });
+        let pull_back: &dyn PullBack = match &pull {
+            Some(pull) => pull,
+            None => &NoPullBack,
+        };
         let server = LanServer {
             engine: &engine,
             state: &state,
@@ -781,6 +841,7 @@ async fn serve_account_lan<N: crate::services::crypto_service::NonceStore>(
             account_id: &open.account_id,
             device_id: &open.device_id,
             covers,
+            pull_back,
         };
         match handle(&server, crypto, &LAN_RATE, std::time::Instant::now(), input).await {
             LanOutcome::Answer(envelope) => AccountLan::Answer(envelope),
@@ -791,7 +852,7 @@ async fn serve_account_lan<N: crate::services::crypto_service::NonceStore>(
     // No merge engine in this binary: there is nothing to serve.
     #[cfg(not(feature = "account_sync"))]
     {
-        let _ = (db, open, covers_dir, crypto, input);
+        let _ = (db, open, covers_dir, crypto, input, road);
         AccountLan::Refused(crate::crypto::errors::CryptoError::UnknownSender)
     }
 }
@@ -889,6 +950,55 @@ pub async fn account_lan_sync_ffi(peer_device_id: String) -> Result<String, Stri
     }
 }
 
+/// A tap on "Sync with the device next to me": pull from the device, then ask it to pull
+/// from this one, and say whether it did (ADR-075, D5).
+///
+/// JSON as [`account_lan_sync_ffi`] for this device's own pull, plus `"peer"` and
+/// `"all_up_to_date"` once it completed: `"peer":{"pulled":true}` when the other device
+/// confirmed its own pull, so `"all_up_to_date":true`; `"peer":{"pulled":false,"reason"}`
+/// when it answered busy (`busy`), could not (`peer_not_seen`, `restart_required`, ...), was
+/// asked too often (`rate_limited`) or did not answer (`no_answer`). Then only this device
+/// is up to date, and the other one's screen offers the pull in its turn.
+pub async fn account_lan_sync_both_ffi(peer_device_id: String) -> Result<String, String> {
+    #[cfg(feature = "account_sync")]
+    {
+        use crate::services::account_lan_exchange::Deliver;
+        use crate::services::account_lan_http::HttpDeliver;
+
+        let db = db().ok_or("Database not initialized")?;
+        let covers_dir = covers_dir().map(|dir| dir.as_path());
+        let crypto = lan_crypto(db)?;
+        {
+            // Open the session if it is not (restored from disk), then let go of it.
+            let mut guard = ACCOUNT_SESSION.lock().await;
+            ensure_account_session(&mut guard)
+                .await
+                .map_err(log_sync_failure)?;
+        }
+        lan_sync_both(
+            db,
+            &ACCOUNT_SESSION,
+            &crate::services::mdns::get_local_peers(),
+            covers_dir,
+            &crypto,
+            &|device| Ok(Box::new(HttpDeliver::new(&device.url)?) as Box<dyn Deliver>),
+            &|device| Ok(Box::new(HttpDeliver::for_pull(&device.url)?) as Box<dyn Deliver>),
+            &peer_device_id,
+        )
+        .await
+    }
+
+    #[cfg(not(feature = "account_sync"))]
+    {
+        let _ = peer_device_id;
+        Ok(serde_json::json!({
+            "synced": false,
+            "reason": "data_engine_unavailable",
+        })
+        .to_string())
+    }
+}
+
 /// This device's keys with the replay store of the database, for the envelopes of an exchange.
 #[cfg(feature = "account_sync")]
 fn lan_crypto(
@@ -912,7 +1022,6 @@ fn lan_crypto(
 
 /// How [`lan_sync`] gets the carrying to a device: HTTP in the app, the serving side in the
 /// same process in the tests.
-#[cfg(feature = "account_sync")]
 type DeliverTo<'a> = dyn Fn(
         &crate::services::account_lan_http::SeenDevice,
     ) -> Result<
@@ -921,11 +1030,65 @@ type DeliverTo<'a> = dyn Fn(
     > + Sync
     + 'a;
 
+/// What one pull from a peer came to.
+#[cfg(feature = "account_sync")]
+enum LanSync {
+    /// The exchange completed: the JSON object the app reads (`"synced":true` and the counts).
+    Synced(serde_json::Value),
+    /// A state the UI explains, not a failure (`restart_required`, `peer_not_seen`).
+    NotSynced(&'static str),
+}
+
+#[cfg(feature = "account_sync")]
+impl LanSync {
+    fn into_json(self) -> String {
+        match self {
+            LanSync::Synced(report) => report.to_string(),
+            LanSync::NotSynced(reason) => {
+                serde_json::json!({ "synced": false, "reason": reason }).to_string()
+            }
+        }
+    }
+}
+
+/// The device `peer_device_id` as the registry and the network agree on it, with its keys:
+/// `None` when the network does not show it now.
+#[cfg(feature = "account_sync")]
+async fn lan_peer(
+    db: &DatabaseConnection,
+    session: &AccountSession,
+    on_network: &[crate::services::mdns::DiscoveredPeer],
+    peer_device_id: &str,
+) -> Result<
+    Option<(
+        crate::services::account_lan_http::SeenDevice,
+        crate::services::crypto_service::PeerInfo,
+    )>,
+    String,
+> {
+    let registry = lan_registry(db, session)
+        .await?
+        .ok_or_else(|| log_sync_failure("no device registry: nobody is authorized"))?;
+    let seen =
+        crate::services::account_lan_http::devices_seen(&registry, &session.device_id, on_network);
+    let Some(device) = seen.into_iter().find(|d| d.device_id == peer_device_id) else {
+        return Ok(None);
+    };
+    let peer = registry
+        .device(peer_device_id)
+        .and_then(crate::services::account_lan_service::peer_info_of)
+        .ok_or_else(|| log_sync_failure("the peer's key is not valid"))?;
+    Ok(Some((device, peer)))
+}
+
 /// The exchange with `peer_device_id`, on a session the caller holds. `deliver_to` carries
 /// the requests to a device the registry and the network agree on: HTTP in the app, the
 /// serving side in the same process in the tests.
+///
+/// This is one direction of the exchange and it never asks the peer for anything in turn:
+/// the pull a peer's request sets off comes through here too.
 #[cfg(feature = "account_sync")]
-async fn lan_sync<'a, N: crate::services::crypto_service::NonceStore>(
+async fn lan_sync_report<'a, N: crate::services::crypto_service::NonceStore>(
     db: &DatabaseConnection,
     session: &AccountSession,
     on_network: &[crate::services::mdns::DiscoveredPeer],
@@ -933,9 +1096,9 @@ async fn lan_sync<'a, N: crate::services::crypto_service::NonceStore>(
     crypto: &crate::services::crypto_service::CryptoService<N>,
     deliver_to: &DeliverTo<'a>,
     peer_device_id: &str,
-) -> Result<String, String> {
+) -> Result<LanSync, String> {
     use crate::services::account_lan_exchange::{LanExchange, RetryPolicy, SealedTransport};
-    use crate::services::account_lan_service::{LanCovers, NoCovers, peer_info_of};
+    use crate::services::account_lan_service::{LanCovers, NoCovers};
     use crate::services::account_sync_engine::{CoverSink, NoopCovers};
 
     // The tables are not CRRs until the restart that follows enrollment: say so, as the hub
@@ -944,24 +1107,13 @@ async fn lan_sync<'a, N: crate::services::crypto_service::NonceStore>(
         .await
         .map_err(|e| e.to_string())?
     {
-        return Ok(
-            serde_json::json!({ "synced": false, "reason": "restart_required" }).to_string(),
-        );
+        return Ok(LanSync::NotSynced("restart_required"));
     }
 
-    let registry = lan_registry(db, session)
-        .await?
-        .ok_or_else(|| log_sync_failure("no device registry: nobody is authorized"))?;
-    let seen =
-        crate::services::account_lan_http::devices_seen(&registry, &session.device_id, on_network);
-    let Some(device) = seen.iter().find(|d| d.device_id == peer_device_id) else {
-        return Ok(serde_json::json!({ "synced": false, "reason": "peer_not_seen" }).to_string());
+    let Some((device, peer)) = lan_peer(db, session, on_network, peer_device_id).await? else {
+        return Ok(LanSync::NotSynced("peer_not_seen"));
     };
-    let peer = registry
-        .device(peer_device_id)
-        .and_then(peer_info_of)
-        .ok_or_else(|| log_sync_failure("the peer's key is not valid"))?;
-    let deliver = deliver_to(device).map_err(log_sync_failure)?;
+    let deliver = deliver_to(&device).map_err(log_sync_failure)?;
     let transport = SealedTransport::new(crypto, peer, deliver.as_ref());
 
     let engine = crate::services::crsqlite_engine::CrSqliteMergeEngine::new(db.clone());
@@ -1010,15 +1162,147 @@ async fn lan_sync<'a, N: crate::services::crypto_service::NonceStore>(
     {
         tracing::warn!(error = ?e, "favorites merge after sync failed; next favorites access retries");
     }
-    Ok(serde_json::json!({
+    Ok(LanSync::Synced(serde_json::json!({
         "synced": true,
         "applied": applied,
         "covers": stats.covers_applied,
         "failed": stats.failed,
         "registry_adopted": stats.registry_adopted,
         "restarted": stats.restarted,
-    })
-    .to_string())
+    })))
+}
+
+/// [`lan_sync_report`] as the JSON the app reads.
+#[cfg(feature = "account_sync")]
+async fn lan_sync<'a, N: crate::services::crypto_service::NonceStore>(
+    db: &DatabaseConnection,
+    session: &AccountSession,
+    on_network: &[crate::services::mdns::DiscoveredPeer],
+    covers_dir: Option<&std::path::Path>,
+    crypto: &crate::services::crypto_service::CryptoService<N>,
+    deliver_to: &DeliverTo<'a>,
+    peer_device_id: &str,
+) -> Result<String, String> {
+    lan_sync_report(
+        db,
+        session,
+        on_network,
+        covers_dir,
+        crypto,
+        deliver_to,
+        peer_device_id,
+    )
+    .await
+    .map(LanSync::into_json)
+}
+
+/// What a device does when a peer asks it to pull: the one-direction exchange it would run
+/// if its person had tapped, on the session the serving side already holds.
+#[cfg(feature = "account_sync")]
+struct PullFromPeer<'a, 'd, N: crate::services::crypto_service::NonceStore> {
+    db: &'a DatabaseConnection,
+    session: &'a AccountSession,
+    on_network: &'a [crate::services::mdns::DiscoveredPeer],
+    covers_dir: Option<&'a std::path::Path>,
+    crypto: &'a crate::services::crypto_service::CryptoService<N>,
+    deliver_to: &'a DeliverTo<'d>,
+}
+
+#[cfg(feature = "account_sync")]
+#[async_trait::async_trait]
+impl<N: crate::services::crypto_service::NonceStore> crate::services::account_lan_service::PullBack
+    for PullFromPeer<'_, '_, N>
+{
+    async fn pull_from(&self, peer_device_id: &str) -> Result<(), String> {
+        match lan_sync_report(
+            self.db,
+            self.session,
+            self.on_network,
+            self.covers_dir,
+            self.crypto,
+            self.deliver_to,
+            peer_device_id,
+        )
+        .await
+        {
+            Ok(LanSync::Synced(_)) => Ok(()),
+            Ok(LanSync::NotSynced(reason)) => Err(reason.to_string()),
+            Err(_) => Err("failed".to_string()),
+        }
+    }
+}
+
+/// A tap: pull from the peer, then ask it to pull from this device (ADR-075, D5).
+///
+/// The session lock is held for the pull and let go BEFORE the peer is asked: the peer
+/// pulls from this device, and a device that holds its lock answers it `Busy`. The request
+/// to the peer is made only once this device's own pull completed, and only for the peer's
+/// confirmation does the app say both are up to date.
+#[cfg(feature = "account_sync")]
+#[allow(clippy::too_many_arguments)]
+async fn lan_sync_both<'a, N: crate::services::crypto_service::NonceStore>(
+    db: &DatabaseConnection,
+    lock: &tokio::sync::Mutex<Option<AccountSession>>,
+    on_network: &[crate::services::mdns::DiscoveredPeer],
+    covers_dir: Option<&std::path::Path>,
+    crypto: &crate::services::crypto_service::CryptoService<N>,
+    pull_via: &DeliverTo<'a>,
+    ask_via: &DeliverTo<'a>,
+    peer_device_id: &str,
+) -> Result<String, String> {
+    use crate::services::account_lan_exchange::{PeerPull, ask_to_pull};
+
+    let (report, asked) = {
+        let guard = lock.lock().await;
+        let session = guard
+            .as_ref()
+            .ok_or_else(|| log_sync_failure("no open account session"))?;
+        let report = lan_sync_report(
+            db,
+            session,
+            on_network,
+            covers_dir,
+            crypto,
+            pull_via,
+            peer_device_id,
+        )
+        .await?;
+        // What the second half needs, read while the session is in hand.
+        let asked = match report {
+            LanSync::Synced(_) => lan_peer(db, session, on_network, peer_device_id).await?,
+            LanSync::NotSynced(_) => None,
+        };
+        (report, asked)
+    };
+    let (mut out, device, peer) = match (report, asked) {
+        (LanSync::Synced(out), Some((device, peer))) => (out, device, peer),
+        // The pull went through but the peer left the network since: nobody to ask.
+        (LanSync::Synced(mut out), None) => {
+            out["peer"] = serde_json::json!({ "pulled": false, "reason": "peer_not_seen" });
+            out["all_up_to_date"] = serde_json::json!(false);
+            return Ok(out.to_string());
+        }
+        // This device's own pull did not happen (restart needed, peer not seen): say so.
+        (other, _) => return Ok(other.into_json()),
+    };
+    let outcome = match ask_via(&device) {
+        Ok(deliver) => ask_to_pull(crypto, &peer, deliver.as_ref()).await,
+        Err(e) => Err(e),
+    };
+    let reason = match outcome {
+        Ok(PeerPull::Done) => None,
+        Ok(PeerPull::Busy) => Some("busy".to_string()),
+        Ok(PeerPull::RateLimited) => Some("rate_limited".to_string()),
+        Ok(PeerPull::Unavailable(reason)) => Some(reason),
+        Err(e) => {
+            tracing::warn!(error = %e, "account_lan_sync: the peer did not confirm its pull");
+            Some("no_answer".to_string())
+        }
+    };
+    let pulled = reason.is_none();
+    out["peer"] = serde_json::json!({ "pulled": pulled, "reason": reason });
+    out["all_up_to_date"] = serde_json::json!(pulled);
+    Ok(out.to_string())
 }
 
 /// Score a candidate passphrase locally for the signup strength meter. No network, no DB,
@@ -1456,7 +1740,7 @@ mod sign_out_tests {
 /// progress holds it (ADR-075, D3 and D5).
 #[cfg(all(test, feature = "account_sync"))]
 mod account_lan_serving_tests {
-    use super::{AccountLan, AccountSession, serve_account_lan};
+    use super::{AccountLan, AccountSession, LanRoad, serve_account_lan, serve_account_lan_on};
     use crate::crypto::account_keys::AccountKeyBundle;
     use crate::crypto::device_registry::{DeviceEntry, DeviceRegistry};
     use crate::crypto::envelope::ClearMessage;
@@ -2024,6 +2308,226 @@ mod account_lan_serving_tests {
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].device_id, "dev-server");
         drop(guard);
+        me.engine.finalize().await.unwrap();
+        server.engine.finalize().await.unwrap();
+    }
+
+    // -- the tap: pull, then ask the peer to pull ---------------------------
+
+    use super::lan_sync_both;
+
+    /// A device of the fixtures reached in the same process, serving as the real endpoint
+    /// does, with the road it would pull back on.
+    struct ToDevice<'a> {
+        device: &'a Fixture,
+        identity: &'a NodeIdentity,
+        road: Option<&'a LanRoad<'a, 'a>>,
+    }
+
+    #[async_trait]
+    impl Deliver for ToDevice<'_> {
+        async fn deliver(
+            &self,
+            envelope: &crate::crypto::envelope::EncryptedEnvelope,
+        ) -> Result<Delivered, SyncError> {
+            let crypto = CryptoService::new(copy_of(self.identity), InMemoryNonceStore::new());
+            match serve_account_lan_on(
+                self.device.engine.db(),
+                &self.device.lock,
+                &open_gate(),
+                None,
+                &crypto,
+                LanInput::Envelope(envelope),
+                self.road,
+            )
+            .await
+            {
+                AccountLan::Answer(answer) => Ok(Delivered::Envelope(*answer)),
+                AccountLan::Busy => Ok(Delivered::Busy),
+                AccountLan::Refused(e) => Err(SyncError::Transport(e.to_string())),
+            }
+        }
+    }
+
+    /// How a stub peer answers.
+    type Reply = fn() -> Result<Delivered, SyncError>;
+
+    /// A peer that answers the request to pull the way the test says, and counts the asks.
+    struct Stub<'a> {
+        reply: Reply,
+        asked: &'a AtomicUsize,
+    }
+
+    #[async_trait]
+    impl Deliver for Stub<'_> {
+        async fn deliver(
+            &self,
+            _: &crate::crypto::envelope::EncryptedEnvelope,
+        ) -> Result<Delivered, SyncError> {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            (self.reply)()
+        }
+    }
+
+    async fn add_authors(f: &Fixture, ids: &[&str]) {
+        for id in ids {
+            crate::models::author::ActiveModel {
+                id: Set(id.to_string()),
+                name: Set(format!("Author {id}")),
+                created_at: Set("2026-06-29T00:00:00Z".to_owned()),
+                updated_at: Set("2026-06-29T00:00:00Z".to_owned()),
+            }
+            .insert(f.engine.db())
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tap_leaves_both_devices_with_everything_when_the_peer_confirms() {
+        let server = fixture().await;
+        let me = requester_of(&server).await;
+        add_authors(&me, &["m-0", "m-1"]).await;
+        let crypto = CryptoService::new(copy_of(&me.requester), InMemoryNonceStore::new());
+
+        // The peer pulls from this device on the road it sees: this device, on the network.
+        let to_me = |_: &crate::services::account_lan_http::SeenDevice| {
+            Ok(Box::new(ToDevice {
+                device: &me,
+                identity: &me.requester,
+                road: None,
+            }) as Box<dyn Deliver + '_>)
+        };
+        let seen_by_server = [announced(&me.requester, "192.168.1.21")];
+        let road = LanRoad {
+            on_network: &seen_by_server,
+            deliver_to: &to_me,
+        };
+        let to_server = |_: &crate::services::account_lan_http::SeenDevice| {
+            Ok(Box::new(ToDevice {
+                device: &server,
+                identity: &server.server,
+                road: Some(&road),
+            }) as Box<dyn Deliver + '_>)
+        };
+
+        let out = lan_sync_both(
+            me.engine.db(),
+            &me.lock,
+            &[announced(&server.server, "192.168.1.20")],
+            None,
+            &crypto,
+            &to_server,
+            &to_server,
+            "dev-server",
+        )
+        .await
+        .unwrap();
+
+        let out: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(out["synced"], true);
+        assert_eq!(out["peer"]["pulled"], true, "{out}");
+        assert_eq!(out["all_up_to_date"], true);
+        // Both hold the three authors of the server and the two of this device: the peer
+        // could pull because this device had let go of its session.
+        assert_eq!(authors_of(&me).await, 5);
+        assert_eq!(authors_of(&server).await, 5);
+        me.engine.finalize().await.unwrap();
+        server.engine.finalize().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tap_whose_peer_does_not_confirm_says_only_this_device_is_up_to_date() {
+        let server = fixture().await;
+        let me = requester_of(&server).await;
+        let crypto = CryptoService::new(copy_of(&me.requester), InMemoryNonceStore::new());
+        let asked = AtomicUsize::new(0);
+        let pulled = AtomicUsize::new(0);
+        let to_server = |_: &crate::services::account_lan_http::SeenDevice| {
+            Ok(Box::new(ToServer {
+                server: &server,
+                asked: &pulled,
+            }) as Box<dyn Deliver + '_>)
+        };
+        let on_network = [announced(&server.server, "192.168.1.20")];
+
+        // Busy, then no answer at all: the other device's screen offers the pull.
+        let replies: [(Reply, &str); 2] = [
+            (|| Ok(Delivered::Busy), "busy"),
+            (
+                || Err(SyncError::Transport("timed out".to_string())),
+                "no_answer",
+            ),
+        ];
+        for (reply, reason) in replies {
+            let asked = &asked;
+            let ask = move |_: &crate::services::account_lan_http::SeenDevice| {
+                Ok(Box::new(Stub { reply, asked }) as Box<dyn Deliver + '_>)
+            };
+            let out = lan_sync_both(
+                me.engine.db(),
+                &me.lock,
+                &on_network,
+                None,
+                &crypto,
+                &to_server,
+                &ask,
+                "dev-server",
+            )
+            .await
+            .unwrap();
+
+            let out: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(out["synced"], true, "this device's own pull went through");
+            assert_eq!(out["peer"]["pulled"], false);
+            assert_eq!(out["peer"]["reason"], reason);
+            assert_eq!(out["all_up_to_date"], false);
+        }
+        assert_eq!(authors_of(&me).await, 3);
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+        me.engine.finalize().await.unwrap();
+        server.engine.finalize().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_peer_that_cannot_pull_is_not_asked_twice_and_a_peer_not_seen_is_not_asked() {
+        let server = fixture().await;
+        let me = requester_of(&server).await;
+        let crypto = CryptoService::new(copy_of(&me.requester), InMemoryNonceStore::new());
+        let asked = AtomicUsize::new(0);
+        let pulled = AtomicUsize::new(0);
+        let to_server = |_: &crate::services::account_lan_http::SeenDevice| {
+            Ok(Box::new(ToServer {
+                server: &server,
+                asked: &pulled,
+            }) as Box<dyn Deliver + '_>)
+        };
+        let ask = |_: &crate::services::account_lan_http::SeenDevice| {
+            Ok(Box::new(Stub {
+                reply: || Ok(Delivered::Busy),
+                asked: &asked,
+            }) as Box<dyn Deliver + '_>)
+        };
+
+        // Not on the network: this device's own pull did not happen, so nobody is asked.
+        let out = lan_sync_both(
+            me.engine.db(),
+            &me.lock,
+            &[],
+            None,
+            &crypto,
+            &to_server,
+            &ask,
+            "dev-server",
+        )
+        .await
+        .unwrap();
+
+        let out: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(out["synced"], false);
+        assert_eq!(out["reason"], "peer_not_seen");
+        assert!(out.get("peer").is_none());
+        assert_eq!(asked.load(Ordering::SeqCst), 0);
         me.engine.finalize().await.unwrap();
         server.engine.finalize().await.unwrap();
     }

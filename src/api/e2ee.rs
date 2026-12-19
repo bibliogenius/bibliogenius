@@ -95,7 +95,7 @@ pub async fn receive_encrypted_message(
 
     // A paired library may be a device of our account too. For this one message type the
     // registry decides who may ask, not the `peers` row (ADR-075, D3).
-    if clear_message.message_type == crate::services::account_lan_service::LANES_REQUEST {
+    if crate::services::account_lan_service::is_account_lan_message(&clear_message.message_type) {
         let answer = crate::api::frb::account_lan_serve(
             db,
             &crypto_service,
