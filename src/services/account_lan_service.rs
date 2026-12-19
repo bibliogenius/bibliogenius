@@ -1,0 +1,1319 @@
+//! The serving side of the account exchange over the local network (ADR-075, D3 to D5).
+//!
+//! A device of an account asks another device of the same account for the lanes it
+//! authored, without the hub. The request is an E2EE envelope (ADR-003) of type
+//! [`LANES_REQUEST`]; the answer is a sealed [`LANES_RESPONSE`] carrying the very lanes
+//! the hub would hand out (same opaque id, same blob, same AAD), so the requester feeds
+//! them to the pipeline it already has: H3 against the registry, the H5 floor, the retry
+//! queue.
+//!
+//! What sets this type apart from every other message of the endpoint is who may send
+//! it. The sender is not a row of `peers`: it is an entry of the account's signed device
+//! registry, read from the local copy (`registry_blob`), never from the hub. A device
+//! the registry does not list, or no longer lists, gets the answer of any unknown
+//! sender. The serving side only reads: nothing a peer sends makes it write anything
+//! (D4).
+//!
+//! This module holds what can be tested without a network: the wire types, who may ask,
+//! the ceilings on what a peer may ask for, the rate limit and the page itself. Taking
+//! the session lock and the HTTP status codes belong to the callers.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+use crate::crypto::account_keys::AccountKeyBundle;
+use crate::crypto::device_registry::DeviceRegistry;
+use crate::crypto::envelope::{ClearMessage, EncryptedEnvelope};
+use crate::crypto::errors::CryptoError;
+use crate::services::account_sync_client::encode_blob_standard;
+use crate::services::account_sync_engine::{
+    CHANGE_PAGE_LANES, ChangeCursor, MergeEngine, SyncError, SyncStateStore, local_registry_copy,
+    seal_lane,
+};
+use crate::services::crypto_service::{CryptoService, NonceStore, PeerInfo};
+
+/// `message_type` of a request for the lanes a device authored.
+pub const LANES_REQUEST: &str = "account_lanes_request";
+/// `message_type` of the sealed answer to [`LANES_REQUEST`].
+pub const LANES_RESPONSE: &str = "account_lanes_response";
+
+/// Most lanes one answer carries, whatever the requester asks for.
+pub const MAX_REQUEST_LANES: usize = CHANGE_PAGE_LANES;
+/// Most changeset bytes one answer carries before sealing, whatever the requester asks
+/// for. The lane that crosses the line is still included.
+///
+/// The figure is small on purpose: a sealed lane does not compress, and the envelope
+/// carries its ciphertext as a JSON array of numbers, so a page weighs about seven times
+/// its changesets on the wire (measured: 3 MiB of changesets, 21 MB of JSON). 512 KiB
+/// keeps a full page near 4 MB.
+pub const MAX_REQUEST_BYTES: usize = 512 * 1024;
+/// Longest table name a cursor may carry. The names of the replicated tables are short.
+const MAX_CURSOR_TABLE_BYTES: usize = 128;
+/// Longest packed primary key a cursor may carry. A uuid packs to about forty bytes.
+const MAX_CURSOR_KEY_BYTES: usize = 1024;
+
+/// Requests one authorized device may send in [`RATE_WINDOW`]. A first copy of a library
+/// of 5,000 books takes a few dozen pages, so this does not slow an honest requester.
+pub const RATE_MAX_REQUESTS: usize = 120;
+pub const RATE_WINDOW: Duration = Duration::from_secs(60);
+
+// ---------------------------------------------------------------------------
+// Wire types
+// ---------------------------------------------------------------------------
+
+/// What a device asks of another one. Every field has a default: a newer build may add
+/// some and an older one must still read the rest.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LanesRequest {
+    /// The `registry_seq` the requester adopted last. When the serving device holds a
+    /// higher one, its registry rides the answer (D3).
+    #[serde(default)]
+    pub registry_seq: u64,
+    /// Where to continue: the complete version stored for this peer, or the position
+    /// inside a version the requester keeps in memory for one exchange.
+    #[serde(default)]
+    pub cursor: ChangeCursor,
+    /// Lanes wanted in this page. Capped at [`MAX_REQUEST_LANES`]; 0 asks for the cap.
+    #[serde(default)]
+    pub max_lanes: u32,
+    /// Changeset bytes wanted in this page. Capped at [`MAX_REQUEST_BYTES`]; 0 asks for
+    /// the cap.
+    #[serde(default)]
+    pub max_bytes: u32,
+}
+
+/// One sealed lane, as the hub would serve it minus its `change_seq`, which a device
+/// reached directly does not have.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WireLane {
+    pub opaque_id: String,
+    /// The device that sealed it: the AAD it was sealed under.
+    pub device_id: String,
+    pub deleted: bool,
+    /// Standard base64 ciphertext.
+    pub blob: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LanesStatus {
+    Ok,
+    /// The request could not be read: a cursor that is not one.
+    BadRequest,
+    /// The requester sent too many requests; it asks again later.
+    RateLimited,
+    /// The serving device cannot serve now (its merge engine is not ready, or a lane
+    /// could not be sealed). Nothing is wrong with the request.
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LanesResponse {
+    pub status: LanesStatus,
+    /// The serving device's `db_version`, read before the page was built. Once the last
+    /// page is applied it is the complete version the requester keeps for this peer.
+    #[serde(default)]
+    pub db_version: i64,
+    /// The requester's cursor was above `db_version` (a restored device, D2): the page
+    /// starts from the beginning and any position the requester kept is void.
+    #[serde(default)]
+    pub restarted: bool,
+    #[serde(default)]
+    pub lanes: Vec<WireLane>,
+    /// Where the next page starts, `None` when this was the last one.
+    #[serde(default)]
+    pub next: Option<ChangeCursor>,
+    /// The serving device's signed registry (standard base64), only when it is more
+    /// recent than the requester's.
+    #[serde(default)]
+    pub registry: Option<String>,
+}
+
+impl LanesResponse {
+    fn refused(status: LanesStatus) -> Self {
+        Self {
+            status,
+            db_version: 0,
+            restarted: false,
+            lanes: Vec::new(),
+            next: None,
+            registry: None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Who may ask
+// ---------------------------------------------------------------------------
+
+/// The other devices of the account as the keys an envelope is matched against. This
+/// device is left out, and so is every older enrollment of it (the same keys and name
+/// under another `device_id`): nobody asks itself.
+pub fn senders_of(registry: &DeviceRegistry, own_device_id: &str) -> Vec<PeerInfo> {
+    let own = registry.device_group_ids(own_device_id);
+    registry
+        .devices
+        .iter()
+        .filter(|d| !own.contains(&d.device_id))
+        .filter_map(|d| {
+            let verifying_key = ed25519_dalek::VerifyingKey::from_bytes(&d.ed25519_pk).ok()?;
+            Some(PeerInfo {
+                verifying_key,
+                x25519_public: x25519_dalek::PublicKey::from(d.x25519_pk),
+            })
+        })
+        .collect()
+}
+
+/// Whether `sender` is one of the other devices of the account: both its keys are the
+/// two keys of one registry entry.
+pub fn is_account_device(
+    registry: &DeviceRegistry,
+    own_device_id: &str,
+    sender: &PeerInfo,
+) -> bool {
+    let own = registry.device_group_ids(own_device_id);
+    registry.devices.iter().any(|d| {
+        !own.contains(&d.device_id)
+            && d.ed25519_pk == sender.verifying_key.to_bytes()
+            && d.x25519_pk == *sender.x25519_public.as_bytes()
+    })
+}
+
+/// A sliding-window limit on the requests of each device. Only a sender already
+/// authenticated against the registry is counted, so the table cannot grow beyond the
+/// number of devices an account ever listed.
+pub struct RateLimiter {
+    max: usize,
+    window: Duration,
+    hits: Mutex<HashMap<[u8; 32], VecDeque<Instant>>>,
+}
+
+impl RateLimiter {
+    pub fn new(max: usize, window: Duration) -> Self {
+        Self {
+            max,
+            window,
+            hits: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Whether the device `who` (its Ed25519 key) may send one more request at `now`.
+    /// A refused request is not counted: a requester told to wait is not pushed back
+    /// further for asking again.
+    pub fn allow(&self, who: [u8; 32], now: Instant) -> bool {
+        let mut hits = self.hits.lock().unwrap_or_else(|e| e.into_inner());
+        let seen = hits.entry(who).or_default();
+        while seen
+            .front()
+            .is_some_and(|t| now.saturating_duration_since(*t) >= self.window)
+        {
+            seen.pop_front();
+        }
+        if seen.len() >= self.max {
+            return false;
+        }
+        seen.push_back(now);
+        true
+    }
+}
+
+/// Requests the process takes from anyone, in [`GATE_WINDOW`], before it looks at who
+/// asks. Naming the sender takes the session lock and reads and verifies the registry, so
+/// without a cap on this step a flood of envelopes from nobody would keep the lock taken:
+/// the device's own exchange would wait and its real peers would be told "busy". Well
+/// above what an honest first copy needs (one request per page), well below a flood.
+pub const GATE_MAX_REQUESTS: usize = 600;
+pub const GATE_WINDOW: Duration = Duration::from_secs(60);
+/// The key under which [`RateLimiter::allow`] counts every request of the gate.
+pub const GATE_KEY: [u8; 32] = [0; 32];
+
+/// The per-device limit of the running process.
+pub static LAN_RATE: std::sync::LazyLock<RateLimiter> =
+    std::sync::LazyLock::new(|| RateLimiter::new(RATE_MAX_REQUESTS, RATE_WINDOW));
+
+/// The gate of the running process, applied before the sender is known.
+pub static LAN_GATE: std::sync::LazyLock<RateLimiter> =
+    std::sync::LazyLock::new(|| RateLimiter::new(GATE_MAX_REQUESTS, GATE_WINDOW));
+
+// ---------------------------------------------------------------------------
+// The page
+// ---------------------------------------------------------------------------
+
+/// This device, ready to answer: its engine, its state, and the open trousseau.
+pub struct LanServer<'a> {
+    pub engine: &'a dyn MergeEngine,
+    pub state: &'a dyn SyncStateStore,
+    pub bundle: &'a AccountKeyBundle,
+    pub account_id: &'a str,
+    pub device_id: &'a str,
+}
+
+/// A cursor is what the requester kept from an earlier answer, or nothing. Anything else
+/// is refused before it reaches a query: a negative version, a table name or a key
+/// longer than any real one.
+fn cursor_is_sane(cursor: &ChangeCursor) -> bool {
+    cursor.version >= 0
+        && cursor.last.as_ref().is_none_or(|(table, key)| {
+            table.len() <= MAX_CURSOR_TABLE_BYTES && key.len() <= MAX_CURSOR_KEY_BYTES
+        })
+}
+
+impl LanServer<'_> {
+    /// The registry this device authorizes the exchange by, with the blob it was read
+    /// from. `None` when this device is not an authorized device of the account (never
+    /// enrolled, or removed): it serves nobody. Unlike the hub road, an absent registry
+    /// never means "accept every lane" here.
+    pub async fn registry(&self) -> Result<Option<(DeviceRegistry, Vec<u8>)>, SyncError> {
+        let Some((registry, blob)) =
+            local_registry_copy(self.state, self.account_id, self.bundle).await?
+        else {
+            return Ok(None);
+        };
+        Ok(registry
+            .is_authorized(self.device_id)
+            .then_some((registry, blob)))
+    }
+
+    /// Answer one request from a device already recognised in `registry`.
+    pub async fn serve(
+        &self,
+        registry: &DeviceRegistry,
+        registry_blob: &[u8],
+        request: &LanesRequest,
+    ) -> LanesResponse {
+        if !cursor_is_sane(&request.cursor) {
+            return LanesResponse::refused(LanesStatus::BadRequest);
+        }
+        let version = match self.engine.local_version().await {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(error = %e.0, "account lanes: no local version, not serving");
+                return LanesResponse::refused(LanesStatus::Unavailable);
+            }
+        };
+        // D2: a cursor above this device's clock means it went back (a restore). The
+        // requester would get nothing above its cursor and never know, so the page
+        // starts from the beginning and the answer says so.
+        let restarted = request.cursor.version > version;
+        let cursor = if restarted {
+            ChangeCursor::default()
+        } else {
+            request.cursor.clone()
+        };
+        let max_lanes = match request.max_lanes as usize {
+            0 => MAX_REQUEST_LANES,
+            n => n.min(MAX_REQUEST_LANES),
+        };
+        let max_bytes = match request.max_bytes as usize {
+            0 => MAX_REQUEST_BYTES,
+            n => n.min(MAX_REQUEST_BYTES),
+        };
+        let page = match self
+            .engine
+            .changes_page(&cursor, max_lanes, max_bytes)
+            .await
+        {
+            Ok(page) => page,
+            Err(e) => {
+                tracing::warn!(error = %e.0, "account lanes: could not read a page");
+                return LanesResponse::refused(LanesStatus::Unavailable);
+            }
+        };
+        let mut lanes = Vec::with_capacity(page.changes.len());
+        for change in page.changes {
+            let sealed = seal_lane(
+                self.bundle,
+                self.account_id.as_bytes(),
+                self.device_id.as_bytes(),
+                change.entity.entity_type,
+                change.entity.entity_uuid,
+                change.deleted,
+                change.changeset,
+                change.hlc,
+            );
+            match sealed {
+                Ok(lane) => lanes.push(WireLane {
+                    opaque_id: lane.opaque_id,
+                    device_id: self.device_id.to_string(),
+                    deleted: lane.deleted,
+                    blob: lane.blob,
+                }),
+                Err(e) => {
+                    tracing::warn!(error = %e, "account lanes: could not seal a lane");
+                    return LanesResponse::refused(LanesStatus::Unavailable);
+                }
+            }
+        }
+        LanesResponse {
+            status: LanesStatus::Ok,
+            db_version: page.version,
+            restarted,
+            lanes,
+            next: page.next,
+            registry: (registry.registry_seq > request.registry_seq)
+                .then(|| encode_blob_standard(registry_blob)),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The envelope
+// ---------------------------------------------------------------------------
+
+/// What reached the serving side.
+pub enum LanInput<'a> {
+    /// An envelope no paired library recognised: opened against the account's devices.
+    Envelope(&'a EncryptedEnvelope),
+    /// A message the endpoint already opened for a paired library. That library may be
+    /// a device of the account as well; the registry decides, not the `peers` row.
+    Opened {
+        sender: &'a PeerInfo,
+        message: &'a ClearMessage,
+    },
+}
+
+/// What the endpoint does next.
+pub enum LanOutcome {
+    /// The sealed answer, sent with a 200.
+    Answer(Box<EncryptedEnvelope>),
+    /// The sender is not a device of this account, or this device cannot serve it: the
+    /// reply of any unknown sender, with the error the envelope earned.
+    Refused(CryptoError),
+}
+
+/// Open, authorize, rate-limit and answer one request. `now` is the clock of the rate
+/// limit.
+pub async fn handle<N: NonceStore>(
+    server: &LanServer<'_>,
+    crypto: &CryptoService<N>,
+    limiter: &RateLimiter,
+    now: Instant,
+    input: LanInput<'_>,
+) -> LanOutcome {
+    let (registry, blob) = match server.registry().await {
+        Ok(Some(copy)) => copy,
+        Ok(None) => return LanOutcome::Refused(CryptoError::UnknownSender),
+        Err(e) => {
+            tracing::warn!(error = %e, "account lanes: the local registry is not usable");
+            return LanOutcome::Refused(CryptoError::UnknownSender);
+        }
+    };
+
+    let (sender, message) = match input {
+        LanInput::Envelope(envelope) => {
+            let candidates = senders_of(&registry, server.device_id);
+            match crypto.open(envelope, &candidates) {
+                Ok((message, index)) => (candidates[index].clone(), message),
+                Err(e) => return LanOutcome::Refused(e),
+            }
+        }
+        LanInput::Opened { sender, message } => {
+            if !is_account_device(&registry, server.device_id, sender) {
+                return LanOutcome::Refused(CryptoError::UnknownSender);
+            }
+            (sender.clone(), message.clone())
+        }
+    };
+    // Registry devices get this one message type and nothing else of the endpoint.
+    if message.message_type != LANES_REQUEST {
+        return LanOutcome::Refused(CryptoError::UnknownSender);
+    }
+
+    let response = if !limiter.allow(sender.verifying_key.to_bytes(), now) {
+        LanesResponse::refused(LanesStatus::RateLimited)
+    } else {
+        match serde_json::from_value::<LanesRequest>(message.payload) {
+            Ok(request) => server.serve(&registry, &blob, &request).await,
+            Err(_) => LanesResponse::refused(LanesStatus::BadRequest),
+        }
+    };
+
+    let payload = match serde_json::to_value(&response) {
+        Ok(payload) => payload,
+        Err(e) => {
+            tracing::warn!(error = %e, "account lanes: could not encode the answer");
+            return LanOutcome::Refused(CryptoError::Serialization(e.to_string()));
+        }
+    };
+    let answer = ClearMessage {
+        message_type: LANES_RESPONSE.to_string(),
+        payload,
+        timestamp: chrono::Utc::now().timestamp(),
+        message_id: uuid::Uuid::new_v4().to_string(),
+        correlation_id: None,
+        reply_to_mailbox: None,
+        reply_to_write_token: None,
+    };
+    match crypto.seal(&sender.x25519_public, &answer) {
+        Ok(envelope) => LanOutcome::Answer(Box::new(envelope)),
+        Err(e) => LanOutcome::Refused(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::device_registry::DeviceEntry;
+    use crate::crypto::identity::NodeIdentity;
+    use crate::services::account_sync_engine::{
+        ChangePage, DbSyncStateStore, EntityRef, InboundChange, LaneBlob, MergeEngineError,
+        OutboundChange,
+    };
+    use crate::services::crypto_service::InMemoryNonceStore;
+    use async_trait::async_trait;
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use sea_orm::{ConnectOptions, ConnectionTrait, Database, Statement};
+
+    const ACCOUNT: &str = "acct-1";
+
+    /// What the fake engine was asked for, and what it holds.
+    struct FakeEngine {
+        version: i64,
+        changes: Vec<OutboundChange>,
+        next: Option<ChangeCursor>,
+        asked: Mutex<Vec<(ChangeCursor, usize, usize)>>,
+    }
+
+    impl FakeEngine {
+        fn new(version: i64, changes: Vec<OutboundChange>) -> Self {
+            Self {
+                version,
+                changes,
+                next: None,
+                asked: Mutex::new(Vec::new()),
+            }
+        }
+        fn asked(&self) -> Vec<(ChangeCursor, usize, usize)> {
+            self.asked.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl MergeEngine for FakeEngine {
+        async fn local_version(&self) -> Result<i64, MergeEngineError> {
+            Ok(self.version)
+        }
+        async fn changes_since(&self, _: i64) -> Result<Vec<OutboundChange>, MergeEngineError> {
+            Ok(self.changes.clone())
+        }
+        async fn changes_page(
+            &self,
+            after: &ChangeCursor,
+            max_lanes: usize,
+            max_bytes: usize,
+        ) -> Result<ChangePage, MergeEngineError> {
+            self.asked
+                .lock()
+                .unwrap()
+                .push((after.clone(), max_lanes, max_bytes));
+            Ok(ChangePage {
+                changes: self.changes.clone(),
+                next: self.next.clone(),
+                version: self.version,
+            })
+        }
+        async fn apply(
+            &self,
+            _: &InboundChange,
+        ) -> Result<crate::services::account_sync_engine::ApplyOutcome, MergeEngineError> {
+            unreachable!("the serving side never writes")
+        }
+    }
+
+    fn change(uuid: &str, hlc: i64) -> OutboundChange {
+        OutboundChange {
+            entity: EntityRef {
+                entity_type: "book".to_string(),
+                entity_uuid: uuid.to_string(),
+            },
+            deleted: false,
+            changeset: format!("changeset of {uuid}").into_bytes(),
+            hlc,
+        }
+    }
+
+    fn entry(device_id: &str, identity: &NodeIdentity, name: &str) -> DeviceEntry {
+        DeviceEntry {
+            device_id: device_id.to_string(),
+            ed25519_pk: identity.verifying_key().to_bytes(),
+            x25519_pk: identity.x25519_public_key().to_bytes(),
+            name: name.to_string(),
+        }
+    }
+
+    fn peer_info(identity: &NodeIdentity) -> PeerInfo {
+        PeerInfo {
+            verifying_key: identity.verifying_key(),
+            x25519_public: identity.x25519_public_key(),
+        }
+    }
+
+    async fn state_with(
+        bundle: &AccountKeyBundle,
+        devices: Vec<DeviceEntry>,
+        seq: u64,
+    ) -> DbSyncStateStore {
+        let mut opts = ConnectOptions::new("sqlite::memory:");
+        opts.max_connections(1);
+        let db = Database::connect(opts).await.unwrap();
+        db.execute(Statement::from_string(
+            db.get_database_backend(),
+            "CREATE TABLE account_sync_state (account_id TEXT PRIMARY KEY, \
+             pull_cursor INTEGER NOT NULL DEFAULT 0, \
+             push_version INTEGER NOT NULL DEFAULT 0, \
+             registry_seq INTEGER NOT NULL DEFAULT 0, last_synced_at TEXT, \
+             full_repush_done INTEGER NOT NULL DEFAULT 0, \
+             replicated_set_fingerprint INTEGER NOT NULL DEFAULT 0, \
+             registry_blob BLOB)"
+                .to_owned(),
+        ))
+        .await
+        .unwrap();
+        let state = DbSyncStateStore::new(db);
+        if seq > 0 {
+            let registry = DeviceRegistry {
+                account_id: ACCOUNT.to_string(),
+                registry_seq: seq,
+                devices,
+            };
+            let blob = registry.sign(&bundle.signing_key()).unwrap();
+            state
+                .store_registry(ACCOUNT, seq as i64, &blob)
+                .await
+                .unwrap();
+        }
+        state
+    }
+
+    /// Two devices of one account and a stranger, each with its own identity.
+    struct World {
+        bundle: AccountKeyBundle,
+        server: NodeIdentity,
+        requester: NodeIdentity,
+        stranger: NodeIdentity,
+        state: DbSyncStateStore,
+    }
+
+    impl World {
+        async fn new() -> Self {
+            let bundle = AccountKeyBundle::generate();
+            let server = NodeIdentity::generate();
+            let requester = NodeIdentity::generate();
+            let state = state_with(
+                &bundle,
+                vec![
+                    entry("dev-server", &server, "Server"),
+                    entry("dev-requester", &requester, "Requester"),
+                ],
+                3,
+            )
+            .await;
+            Self {
+                bundle,
+                server,
+                requester,
+                stranger: NodeIdentity::generate(),
+                state,
+            }
+        }
+
+        fn lan<'a>(&'a self, engine: &'a FakeEngine) -> LanServer<'a> {
+            LanServer {
+                engine,
+                state: &self.state,
+                bundle: &self.bundle,
+                account_id: ACCOUNT,
+                device_id: "dev-server",
+            }
+        }
+
+        /// A sealed request from `from`, addressed to the serving device.
+        fn request(
+            &self,
+            from: &NodeIdentity,
+            message_type: &str,
+            payload: serde_json::Value,
+        ) -> EncryptedEnvelope {
+            let crypto = CryptoService::new(clone_identity(from), InMemoryNonceStore::new());
+            crypto
+                .seal(
+                    &self.server.x25519_public_key(),
+                    &ClearMessage {
+                        message_type: message_type.to_string(),
+                        payload,
+                        timestamp: chrono::Utc::now().timestamp(),
+                        message_id: uuid::Uuid::new_v4().to_string(),
+                        correlation_id: None,
+                        reply_to_mailbox: None,
+                        reply_to_write_token: None,
+                    },
+                )
+                .unwrap()
+        }
+
+        fn server_crypto(&self) -> CryptoService<InMemoryNonceStore> {
+            CryptoService::new(clone_identity(&self.server), InMemoryNonceStore::new())
+        }
+
+        /// Open the sealed answer the way the requester would.
+        fn open_answer(&self, envelope: &EncryptedEnvelope) -> LanesResponse {
+            let crypto =
+                CryptoService::new(clone_identity(&self.requester), InMemoryNonceStore::new());
+            let (message, _) = crypto.open(envelope, &[peer_info(&self.server)]).unwrap();
+            assert_eq!(message.message_type, LANES_RESPONSE);
+            serde_json::from_value(message.payload).unwrap()
+        }
+    }
+
+    fn clone_identity(identity: &NodeIdentity) -> NodeIdentity {
+        let (signing, x25519) = identity.export_secret_bytes();
+        NodeIdentity::from_bytes(&signing, &x25519)
+    }
+
+    fn lanes_payload(request: &LanesRequest) -> serde_json::Value {
+        serde_json::to_value(request).unwrap()
+    }
+
+    fn open_lane(world: &World, lane: &WireLane) -> LaneBlob {
+        let oid: [u8; 32] = URL_SAFE_NO_PAD
+            .decode(&lane.opaque_id)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let blob = crate::services::account_sync_client::decode_blob_standard(
+            lane.blob.as_deref().unwrap(),
+        )
+        .unwrap();
+        let plain = world
+            .bundle
+            .open_entity(ACCOUNT.as_bytes(), &oid, lane.device_id.as_bytes(), &blob)
+            .unwrap();
+        rmp_serde::from_slice(&plain).unwrap()
+    }
+
+    // -- who may ask --------------------------------------------------------
+
+    #[tokio::test]
+    async fn only_the_other_devices_of_the_account_may_ask() {
+        let w = World::new().await;
+        let (registry, _) = w
+            .lan(&FakeEngine::new(1, vec![]))
+            .registry()
+            .await
+            .unwrap()
+            .unwrap();
+
+        let senders = senders_of(&registry, "dev-server");
+        assert_eq!(senders.len(), 1);
+        assert_eq!(
+            senders[0].verifying_key.to_bytes(),
+            w.requester.verifying_key().to_bytes()
+        );
+        assert!(is_account_device(
+            &registry,
+            "dev-server",
+            &peer_info(&w.requester)
+        ));
+        assert!(!is_account_device(
+            &registry,
+            "dev-server",
+            &peer_info(&w.server)
+        ));
+        assert!(!is_account_device(
+            &registry,
+            "dev-server",
+            &peer_info(&w.stranger)
+        ));
+        // Both keys of the SAME entry: one device's signing key with another's
+        // encryption key is nobody.
+        let mixed = PeerInfo {
+            verifying_key: w.requester.verifying_key(),
+            x25519_public: w.stranger.x25519_public_key(),
+        };
+        assert!(!is_account_device(&registry, "dev-server", &mixed));
+    }
+
+    #[tokio::test]
+    async fn an_older_enrollment_of_this_device_is_not_a_sender() {
+        let w = World::new().await;
+        let registry = DeviceRegistry {
+            account_id: ACCOUNT.to_string(),
+            registry_seq: 4,
+            devices: vec![
+                entry("dev-server", &w.server, "Server"),
+                entry("dev-server-old", &w.server, "Server"),
+                entry("dev-requester", &w.requester, "Requester"),
+            ],
+        };
+        assert_eq!(senders_of(&registry, "dev-server").len(), 1);
+        assert!(!is_account_device(
+            &registry,
+            "dev-server",
+            &peer_info(&w.server)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_device_the_registry_dropped_serves_nobody() {
+        let w = World::new().await;
+        let mut other = World::new().await;
+        // Its own copy of the registry no longer lists it.
+        other.state = state_with(
+            &other.bundle,
+            vec![entry("dev-requester", &other.requester, "Requester")],
+            5,
+        )
+        .await;
+        let engine = FakeEngine::new(1, vec![]);
+        assert!(other.lan(&engine).registry().await.unwrap().is_none());
+        assert!(w.lan(&engine).registry().await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn without_a_registry_nobody_is_authorized() {
+        let mut w = World::new().await;
+        w.state = state_with(&w.bundle, vec![], 0).await;
+        let engine = FakeEngine::new(1, vec![change("b1", 1)]);
+        let envelope = w.request(
+            &w.requester,
+            LANES_REQUEST,
+            lanes_payload(&LanesRequest::default()),
+        );
+        let out = handle(
+            &w.lan(&engine),
+            &w.server_crypto(),
+            &RateLimiter::new(10, RATE_WINDOW),
+            Instant::now(),
+            LanInput::Envelope(&envelope),
+        )
+        .await;
+        assert!(matches!(
+            out,
+            LanOutcome::Refused(CryptoError::UnknownSender)
+        ));
+        assert!(engine.asked().is_empty());
+    }
+
+    #[test]
+    fn the_rate_limit_slides_and_spares_the_others() {
+        let limiter = RateLimiter::new(2, Duration::from_secs(10));
+        let t0 = Instant::now();
+        let (a, b) = ([1u8; 32], [2u8; 32]);
+        assert!(limiter.allow(a, t0));
+        assert!(limiter.allow(a, t0 + Duration::from_secs(1)));
+        assert!(!limiter.allow(a, t0 + Duration::from_secs(2)));
+        // Another device has its own count.
+        assert!(limiter.allow(b, t0 + Duration::from_secs(2)));
+        // A refused request was not counted: the window opens when the first one leaves.
+        assert!(limiter.allow(a, t0 + Duration::from_secs(10)));
+        assert!(!limiter.allow(a, t0 + Duration::from_secs(10)));
+        assert!(limiter.allow(a, t0 + Duration::from_secs(11)));
+    }
+
+    // -- the page -----------------------------------------------------------
+
+    #[tokio::test]
+    async fn a_page_carries_sealed_lanes_the_account_can_open() {
+        let w = World::new().await;
+        let engine = FakeEngine::new(7, vec![change("b1", 5), change("b2", 6)]);
+        let lan = w.lan(&engine);
+        let (registry, blob) = lan.registry().await.unwrap().unwrap();
+
+        let answer = lan
+            .serve(
+                &registry,
+                &blob,
+                &LanesRequest {
+                    registry_seq: 3,
+                    ..Default::default()
+                },
+            )
+            .await;
+
+        assert_eq!(answer.status, LanesStatus::Ok);
+        assert_eq!(answer.db_version, 7);
+        assert!(!answer.restarted);
+        assert_eq!(answer.lanes.len(), 2);
+        assert!(answer.next.is_none());
+        let first = &answer.lanes[0];
+        assert_eq!(first.device_id, "dev-server");
+        assert_eq!(
+            first.opaque_id,
+            w.bundle.opaque_id_b64("book", "b1"),
+            "the lane key is the one the hub would use"
+        );
+        let frame = open_lane(&w, first);
+        assert_eq!(
+            (frame.t.as_str(), frame.u.as_str(), frame.h),
+            ("book", "b1", 5)
+        );
+        assert_eq!(frame.c, b"changeset of b1");
+        // Up to date: the registry does not ride along.
+        assert!(answer.registry.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_requester_behind_gets_the_registry_as_adopted() {
+        let w = World::new().await;
+        let engine = FakeEngine::new(1, vec![]);
+        let lan = w.lan(&engine);
+        let (registry, blob) = lan.registry().await.unwrap().unwrap();
+
+        let behind = lan
+            .serve(
+                &registry,
+                &blob,
+                &LanesRequest {
+                    registry_seq: 2,
+                    ..Default::default()
+                },
+            )
+            .await;
+        let sent = crate::services::account_sync_client::decode_blob_standard(
+            &behind
+                .registry
+                .expect("the registry is newer than the requester's"),
+        )
+        .unwrap();
+        assert_eq!(sent, blob, "byte for byte as adopted");
+        // The requester can adopt it exactly as it would from the hub.
+        assert!(DeviceRegistry::adopt(&sent, &w.bundle, ACCOUNT, 2).is_ok());
+
+        let level = lan
+            .serve(
+                &registry,
+                &blob,
+                &LanesRequest {
+                    registry_seq: 3,
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(level.registry.is_none());
+        let ahead = lan
+            .serve(
+                &registry,
+                &blob,
+                &LanesRequest {
+                    registry_seq: 9,
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(
+            ahead.registry.is_none(),
+            "an older registry is never pushed back"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cursor_above_the_clock_starts_over_and_says_so() {
+        let w = World::new().await;
+        let engine = FakeEngine::new(25, vec![change("b1", 21)]);
+        let lan = w.lan(&engine);
+        let (registry, blob) = lan.registry().await.unwrap().unwrap();
+
+        // The requester holds 100 for this device, which went back to 20 and made edits.
+        let restored = lan
+            .serve(
+                &registry,
+                &blob,
+                &LanesRequest {
+                    cursor: ChangeCursor::after_version(100),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(restored.restarted);
+        assert_eq!(restored.db_version, 25);
+        assert_eq!(restored.lanes.len(), 1);
+        assert_eq!(engine.asked()[0].0, ChangeCursor::default());
+
+        // A cursor at or below the clock is taken as it is.
+        let normal = lan
+            .serve(
+                &registry,
+                &blob,
+                &LanesRequest {
+                    cursor: ChangeCursor::after_version(25),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(!normal.restarted);
+        assert_eq!(engine.asked()[1].0, ChangeCursor::after_version(25));
+    }
+
+    #[tokio::test]
+    async fn what_a_requester_may_ask_for_is_capped() {
+        let w = World::new().await;
+        let engine = FakeEngine::new(1, vec![]);
+        let lan = w.lan(&engine);
+        let (registry, blob) = lan.registry().await.unwrap().unwrap();
+
+        let ask = |max_lanes, max_bytes| LanesRequest {
+            max_lanes,
+            max_bytes,
+            ..Default::default()
+        };
+        lan.serve(&registry, &blob, &ask(u32::MAX, u32::MAX)).await;
+        lan.serve(&registry, &blob, &ask(0, 0)).await;
+        lan.serve(&registry, &blob, &ask(10, 1000)).await;
+
+        let asked = engine.asked();
+        assert_eq!(
+            (asked[0].1, asked[0].2),
+            (MAX_REQUEST_LANES, MAX_REQUEST_BYTES)
+        );
+        assert_eq!(
+            (asked[1].1, asked[1].2),
+            (MAX_REQUEST_LANES, MAX_REQUEST_BYTES)
+        );
+        assert_eq!((asked[2].1, asked[2].2), (10, 1000));
+    }
+
+    #[tokio::test]
+    async fn a_cursor_that_is_not_one_never_reaches_the_engine() {
+        let w = World::new().await;
+        let engine = FakeEngine::new(1, vec![change("b1", 1)]);
+        let lan = w.lan(&engine);
+        let (registry, blob) = lan.registry().await.unwrap().unwrap();
+
+        let bad = [
+            ChangeCursor {
+                version: -1,
+                last: None,
+            },
+            ChangeCursor {
+                version: 1,
+                last: Some(("t".repeat(MAX_CURSOR_TABLE_BYTES + 1), vec![0])),
+            },
+            ChangeCursor {
+                version: 1,
+                last: Some(("books".to_string(), vec![0; MAX_CURSOR_KEY_BYTES + 1])),
+            },
+        ];
+        for cursor in bad {
+            let answer = lan
+                .serve(
+                    &registry,
+                    &blob,
+                    &LanesRequest {
+                        cursor,
+                        ..Default::default()
+                    },
+                )
+                .await;
+            assert_eq!(answer.status, LanesStatus::BadRequest);
+            assert!(answer.lanes.is_empty());
+        }
+        assert!(engine.asked().is_empty());
+
+        // The longest legitimate ones go through.
+        let edge = ChangeCursor {
+            version: 1,
+            last: Some((
+                "t".repeat(MAX_CURSOR_TABLE_BYTES),
+                vec![0; MAX_CURSOR_KEY_BYTES],
+            )),
+        };
+        let ok = lan
+            .serve(
+                &registry,
+                &blob,
+                &LanesRequest {
+                    cursor: edge,
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert_eq!(ok.status, LanesStatus::Ok);
+    }
+
+    #[tokio::test]
+    async fn the_next_position_is_handed_back_as_the_engine_gave_it() {
+        let w = World::new().await;
+        let mut engine = FakeEngine::new(9, vec![change("b1", 4)]);
+        let position = ChangeCursor {
+            version: 4,
+            last: Some(("books".to_string(), vec![1, 2, 3])),
+        };
+        engine.next = Some(position.clone());
+        let lan = w.lan(&engine);
+        let (registry, blob) = lan.registry().await.unwrap().unwrap();
+
+        let answer = lan.serve(&registry, &blob, &LanesRequest::default()).await;
+        assert_eq!(answer.next, Some(position));
+        assert_eq!(answer.db_version, 9);
+    }
+
+    // -- the envelope -------------------------------------------------------
+
+    async fn ask(
+        w: &World,
+        engine: &FakeEngine,
+        from: &NodeIdentity,
+        request: &LanesRequest,
+    ) -> LanOutcome {
+        let envelope = w.request(from, LANES_REQUEST, lanes_payload(request));
+        handle(
+            &w.lan(engine),
+            &w.server_crypto(),
+            &RateLimiter::new(10, RATE_WINDOW),
+            Instant::now(),
+            LanInput::Envelope(&envelope),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_device_of_the_account_gets_a_sealed_answer_only_it_can_open() {
+        let w = World::new().await;
+        let engine = FakeEngine::new(3, vec![change("b1", 2)]);
+
+        let LanOutcome::Answer(envelope) =
+            ask(&w, &engine, &w.requester, &LanesRequest::default()).await
+        else {
+            panic!("a device of the account must be answered");
+        };
+        let answer = w.open_answer(&envelope);
+        assert_eq!(answer.status, LanesStatus::Ok);
+        assert_eq!(answer.lanes.len(), 1);
+
+        // Sealed to the requester: nobody else opens it.
+        let stranger = CryptoService::new(clone_identity(&w.stranger), InMemoryNonceStore::new());
+        assert!(stranger.open(&envelope, &[peer_info(&w.server)]).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_stranger_is_answered_like_any_unknown_sender() {
+        let w = World::new().await;
+        let engine = FakeEngine::new(3, vec![change("b1", 2)]);
+        let out = ask(&w, &engine, &w.stranger, &LanesRequest::default()).await;
+        assert!(matches!(
+            out,
+            LanOutcome::Refused(CryptoError::UnknownSender)
+        ));
+        assert!(engine.asked().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_removed_device_is_a_stranger() {
+        let mut w = World::new().await;
+        // The registry moves on without the requester.
+        w.state = state_with(&w.bundle, vec![entry("dev-server", &w.server, "Server")], 4).await;
+        let engine = FakeEngine::new(3, vec![change("b1", 2)]);
+        let out = ask(&w, &engine, &w.requester, &LanesRequest::default()).await;
+        assert!(matches!(
+            out,
+            LanOutcome::Refused(CryptoError::UnknownSender)
+        ));
+        assert!(engine.asked().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_device_of_the_account_gets_no_other_message_type() {
+        let w = World::new().await;
+        let engine = FakeEngine::new(3, vec![change("b1", 2)]);
+        let envelope = w.request(&w.requester, "book_sync_request", serde_json::json!({}));
+        let out = handle(
+            &w.lan(&engine),
+            &w.server_crypto(),
+            &RateLimiter::new(10, RATE_WINDOW),
+            Instant::now(),
+            LanInput::Envelope(&envelope),
+        )
+        .await;
+        assert!(matches!(
+            out,
+            LanOutcome::Refused(CryptoError::UnknownSender)
+        ));
+        assert!(engine.asked().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_same_envelope_is_never_answered_twice() {
+        let w = World::new().await;
+        let engine = FakeEngine::new(3, vec![]);
+        let crypto = w.server_crypto();
+        let limiter = RateLimiter::new(10, RATE_WINDOW);
+        let envelope = w.request(
+            &w.requester,
+            LANES_REQUEST,
+            lanes_payload(&LanesRequest::default()),
+        );
+
+        let first = handle(
+            &w.lan(&engine),
+            &crypto,
+            &limiter,
+            Instant::now(),
+            LanInput::Envelope(&envelope),
+        )
+        .await;
+        assert!(matches!(first, LanOutcome::Answer(_)));
+        let replay = handle(
+            &w.lan(&engine),
+            &crypto,
+            &limiter,
+            Instant::now(),
+            LanInput::Envelope(&envelope),
+        )
+        .await;
+        assert!(matches!(
+            replay,
+            LanOutcome::Refused(CryptoError::ReplayDetected)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_request_that_cannot_be_read_is_answered_not_dropped() {
+        let w = World::new().await;
+        let engine = FakeEngine::new(3, vec![change("b1", 2)]);
+        let envelope = w.request(
+            &w.requester,
+            LANES_REQUEST,
+            serde_json::json!({ "cursor": "not a cursor" }),
+        );
+        let LanOutcome::Answer(sealed) = handle(
+            &w.lan(&engine),
+            &w.server_crypto(),
+            &RateLimiter::new(10, RATE_WINDOW),
+            Instant::now(),
+            LanInput::Envelope(&envelope),
+        )
+        .await
+        else {
+            panic!("an authenticated sender is told what is wrong");
+        };
+        assert_eq!(w.open_answer(&sealed).status, LanesStatus::BadRequest);
+        assert!(engine.asked().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_device_that_asks_too_often_is_told_to_wait() {
+        let w = World::new().await;
+        let engine = FakeEngine::new(3, vec![change("b1", 2)]);
+        let crypto = w.server_crypto();
+        let limiter = RateLimiter::new(1, RATE_WINDOW);
+        let now = Instant::now();
+
+        let mut statuses = Vec::new();
+        for _ in 0..2 {
+            let envelope = w.request(
+                &w.requester,
+                LANES_REQUEST,
+                lanes_payload(&LanesRequest::default()),
+            );
+            let LanOutcome::Answer(sealed) = handle(
+                &w.lan(&engine),
+                &crypto,
+                &limiter,
+                now,
+                LanInput::Envelope(&envelope),
+            )
+            .await
+            else {
+                panic!("an authorized device is always answered");
+            };
+            statuses.push(w.open_answer(&sealed).status);
+        }
+        assert_eq!(statuses, [LanesStatus::Ok, LanesStatus::RateLimited]);
+        assert_eq!(engine.asked().len(), 1, "the refused request cost nothing");
+    }
+
+    #[tokio::test]
+    async fn a_paired_library_is_served_only_if_the_registry_lists_it() {
+        let w = World::new().await;
+        let engine = FakeEngine::new(3, vec![change("b1", 2)]);
+        let crypto = w.server_crypto();
+        let limiter = RateLimiter::new(10, RATE_WINDOW);
+        let message = |_: ()| ClearMessage {
+            message_type: LANES_REQUEST.to_string(),
+            payload: lanes_payload(&LanesRequest::default()),
+            timestamp: chrono::Utc::now().timestamp(),
+            message_id: "m".to_string(),
+            correlation_id: None,
+            reply_to_mailbox: None,
+            reply_to_write_token: None,
+        };
+
+        // A paired library that is also a device of the account.
+        let paired_device = peer_info(&w.requester);
+        let served = handle(
+            &w.lan(&engine),
+            &crypto,
+            &limiter,
+            Instant::now(),
+            LanInput::Opened {
+                sender: &paired_device,
+                message: &message(()),
+            },
+        )
+        .await;
+        assert!(matches!(served, LanOutcome::Answer(_)));
+
+        // A paired library that is not: the `peers` row is not enough.
+        let paired_stranger = peer_info(&w.stranger);
+        let refused = handle(
+            &w.lan(&engine),
+            &crypto,
+            &limiter,
+            Instant::now(),
+            LanInput::Opened {
+                sender: &paired_stranger,
+                message: &message(()),
+            },
+        )
+        .await;
+        assert!(matches!(
+            refused,
+            LanOutcome::Refused(CryptoError::UnknownSender)
+        ));
+        assert_eq!(engine.asked().len(), 1);
+    }
+
+    /// A page at the cap must stay near the 4 MB the ADR promises on the wire, with the
+    /// envelope as it is serialized today.
+    #[tokio::test]
+    async fn a_page_at_the_cap_stays_small_on_the_wire() {
+        use rand::RngCore;
+        let w = World::new().await;
+        const LANE_BYTES: usize = 50 * 1024;
+        // One lane more than the cap: the lane that crosses it stays in the page.
+        let lanes = MAX_REQUEST_BYTES / LANE_BYTES + 1;
+        let changes = (0..lanes)
+            .map(|i| {
+                let mut changeset = vec![0u8; LANE_BYTES];
+                rand::rngs::OsRng.fill_bytes(&mut changeset);
+                OutboundChange {
+                    entity: EntityRef {
+                        entity_type: "book".to_string(),
+                        entity_uuid: format!("b{i}"),
+                    },
+                    deleted: false,
+                    changeset,
+                    hlc: 1,
+                }
+            })
+            .collect();
+        let engine = FakeEngine::new(3, changes);
+
+        let LanOutcome::Answer(envelope) =
+            ask(&w, &engine, &w.requester, &LanesRequest::default()).await
+        else {
+            panic!("an authorized device is answered");
+        };
+
+        let on_the_wire = serde_json::to_vec(&*envelope).unwrap().len();
+        assert!(
+            on_the_wire < 5_000_000,
+            "a page at the cap weighs {on_the_wire} bytes on the wire"
+        );
+    }
+}

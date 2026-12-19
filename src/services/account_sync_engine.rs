@@ -606,21 +606,21 @@ impl CoverSink for NoopCovers {
 /// INSIDE the ciphertext (the hub's opaque_id is non-invertible), alongside the
 /// engine's changeset which itself carries the merge clock.
 #[derive(Debug, Serialize, Deserialize)]
-struct LaneBlob {
+pub(crate) struct LaneBlob {
     /// entity type.
-    t: String,
+    pub(crate) t: String,
     /// entity uuid.
-    u: String,
+    pub(crate) u: String,
     /// deleted (tombstone) flag.
-    d: bool,
+    pub(crate) d: bool,
     /// opaque payload: a cr-sqlite changeset for a row, or the image bytes for a
     /// cover. Encoded as a msgpack `bin` (not an int array) so a large cover does
     /// not inflate ~1.5x — the difference between fitting the hub blob cap and not.
     #[serde(with = "serde_bytes")]
-    c: Vec<u8>,
+    pub(crate) c: Vec<u8>,
     /// sender merge clock (HLC). Monotonic per lane; the receiver rejects a blob
     /// whose `h` does not advance past the last applied one (anti-rollback, H5).
-    h: i64,
+    pub(crate) h: i64,
 }
 
 fn decode_opaque_id(b64url: &str) -> std::result::Result<[u8; 32], SyncError> {
@@ -635,7 +635,7 @@ fn decode_opaque_id(b64url: &str) -> std::result::Result<[u8; 32], SyncError> {
 /// Frame, seal, and encode one entity (a row change or a cover) into a push lane.
 /// Shared by the row-change and cover legs of the push so both seal identically.
 #[allow(clippy::too_many_arguments)]
-fn seal_lane(
+pub(crate) fn seal_lane(
     bundle: &AccountKeyBundle,
     account_aad: &[u8],
     device_id: &[u8],
@@ -1393,6 +1393,19 @@ pub async fn local_authorized_devices(
     account_id: &str,
     bundle: &AccountKeyBundle,
 ) -> std::result::Result<Option<DeviceRegistry>, SyncError> {
+    Ok(local_registry_copy(state, account_id, bundle)
+        .await?
+        .map(|(registry, _blob)| registry))
+}
+
+/// [`local_authorized_devices`] with the blob it was read from, for the serving side of
+/// the local exchange: it hands that blob to a requester whose registry is older, byte
+/// for byte as it was adopted (ADR-075, "Before PR 2", point 1).
+pub async fn local_registry_copy(
+    state: &dyn SyncStateStore,
+    account_id: &str,
+    bundle: &AccountKeyBundle,
+) -> std::result::Result<Option<(DeviceRegistry, Vec<u8>)>, SyncError> {
     let last_seen = state.registry_seq(account_id).await?.max(0) as u64;
     let Some(blob) = state.registry_blob(account_id).await? else {
         if last_seen > 0 {
@@ -1402,9 +1415,9 @@ pub async fn local_authorized_devices(
         }
         return Ok(None);
     };
-    DeviceRegistry::adopt(&blob, bundle, account_id, last_seen)
-        .map(Some)
-        .map_err(|e| SyncError::Registry(e.to_string()))
+    let registry = DeviceRegistry::adopt(&blob, bundle, account_id, last_seen)
+        .map_err(|e| SyncError::Registry(e.to_string()))?;
+    Ok(Some((registry, blob)))
 }
 
 /// One full sync cycle: refresh the signed device registry (H3) FIRST, then run

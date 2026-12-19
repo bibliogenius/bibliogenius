@@ -678,6 +678,90 @@ async fn sign_out(
     Ok(())
 }
 
+/// What the serving side of the local exchange tells the E2EE endpoint.
+pub(crate) enum AccountLan {
+    /// The sealed answer, sent with a 200. Only a build with the merge engine produces one.
+    #[cfg_attr(not(feature = "account_sync"), allow(dead_code))]
+    Answer(Box<crate::crypto::envelope::EncryptedEnvelope>),
+    /// This device is running an exchange of its own and holds the session: the requester
+    /// asks again after a random delay (ADR-075, "Before PR 2", point 2).
+    Busy,
+    /// Not for this device to serve: the reply of any unknown sender.
+    Refused(crate::crypto::errors::CryptoError),
+}
+
+/// The serving side of the local exchange for the process: [`serve_account_lan`] on the
+/// running session.
+pub(crate) async fn account_lan_serve<N: crate::services::crypto_service::NonceStore>(
+    db: &DatabaseConnection,
+    crypto: &crate::services::crypto_service::CryptoService<N>,
+    input: crate::services::account_lan_service::LanInput<'_>,
+) -> AccountLan {
+    let gate = &*crate::services::account_lan_service::LAN_GATE;
+    serve_account_lan(db, &ACCOUNT_SESSION, gate, crypto, input).await
+}
+
+/// Answer an account device that asks for the lanes this device authored (ADR-075 D3).
+///
+/// The session is taken with `try_lock`, never awaited: two devices that start an exchange
+/// together each hold their own lock while waiting for the other's answer, and would wait
+/// out the timeout. A taken lock is answered `Busy`, and a requester retries after a random
+/// delay. While the lock is held the exchange reads the database alone, so a cursor written
+/// by this device's own exchange cannot interleave with a page.
+///
+/// Phase 1 serves only a device whose session is open in RAM (D5): the trousseau is not
+/// restored from disk for a request, which would let any sender on the network make this
+/// device run Argon2id (64 MiB) before it knew who asked. Then it answers `Refused`, the
+/// reply of an unknown sender.
+async fn serve_account_lan<N: crate::services::crypto_service::NonceStore>(
+    db: &DatabaseConnection,
+    session: &tokio::sync::Mutex<Option<AccountSession>>,
+    gate: &crate::services::account_lan_service::RateLimiter,
+    crypto: &crate::services::crypto_service::CryptoService<N>,
+    input: crate::services::account_lan_service::LanInput<'_>,
+) -> AccountLan {
+    // Before the lock and before the registry: naming the sender costs both, and nobody
+    // is authenticated yet.
+    if !gate.allow(
+        crate::services::account_lan_service::GATE_KEY,
+        std::time::Instant::now(),
+    ) {
+        return AccountLan::Busy;
+    }
+    let Ok(guard) = session.try_lock() else {
+        return AccountLan::Busy;
+    };
+    let Some(open) = guard.as_ref() else {
+        return AccountLan::Refused(crate::crypto::errors::CryptoError::UnknownSender);
+    };
+
+    #[cfg(feature = "account_sync")]
+    {
+        use crate::services::account_lan_service::{LAN_RATE, LanOutcome, LanServer, handle};
+
+        let engine = crate::services::crsqlite_engine::CrSqliteMergeEngine::new(db.clone());
+        let state = crate::services::account_sync_engine::DbSyncStateStore::new(db.clone());
+        let server = LanServer {
+            engine: &engine,
+            state: &state,
+            bundle: &open.bundle,
+            account_id: &open.account_id,
+            device_id: &open.device_id,
+        };
+        match handle(&server, crypto, &LAN_RATE, std::time::Instant::now(), input).await {
+            LanOutcome::Answer(envelope) => AccountLan::Answer(envelope),
+            LanOutcome::Refused(e) => AccountLan::Refused(e),
+        }
+    }
+
+    // No merge engine in this binary: there is nothing to serve.
+    #[cfg(not(feature = "account_sync"))]
+    {
+        let _ = (db, open, crypto, input);
+        AccountLan::Refused(crate::crypto::errors::CryptoError::UnknownSender)
+    }
+}
+
 /// Score a candidate passphrase locally for the signup strength meter. No network, no DB,
 /// no logging (SECURITY_GUIDELINES F7: the check is 100% local). Returns JSON
 /// `{score 0-4, length, acceptable, warning, suggestions}`; the UI gates the signup button
@@ -1060,5 +1144,243 @@ mod sign_out_tests {
             .unwrap();
 
         assert_eq!(*pending.lock().await, None);
+    }
+}
+
+/// The serving side of the local exchange, with the session lock the way an exchange in
+/// progress holds it (ADR-075, D3 and D5).
+#[cfg(all(test, feature = "account_sync"))]
+mod account_lan_serving_tests {
+    use super::{AccountLan, AccountSession, serve_account_lan};
+    use crate::crypto::account_keys::AccountKeyBundle;
+    use crate::crypto::device_registry::{DeviceEntry, DeviceRegistry};
+    use crate::crypto::envelope::ClearMessage;
+    use crate::crypto::errors::CryptoError;
+    use crate::crypto::identity::NodeIdentity;
+    use crate::services::account_lan_service::{
+        GATE_KEY, LANES_REQUEST, LANES_RESPONSE, LanInput, LanesRequest, LanesResponse,
+        LanesStatus, RATE_WINDOW, RateLimiter,
+    };
+    use crate::services::account_sync_client::AccountSyncClient;
+    use crate::services::account_sync_engine::{DbSyncStateStore, MergeEngine, SyncStateStore};
+    use crate::services::crsqlite_engine::CrSqliteMergeEngine;
+    use crate::services::crypto_service::{CryptoService, InMemoryNonceStore, PeerInfo};
+    use sea_orm::{ActiveModelTrait, Set};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    fn entry(device_id: &str, identity: &NodeIdentity) -> DeviceEntry {
+        DeviceEntry {
+            device_id: device_id.to_string(),
+            ed25519_pk: identity.verifying_key().to_bytes(),
+            x25519_pk: identity.x25519_public_key().to_bytes(),
+            name: device_id.to_string(),
+        }
+    }
+
+    /// A gate no test comes near.
+    fn open_gate() -> RateLimiter {
+        RateLimiter::new(1000, RATE_WINDOW)
+    }
+
+    fn copy_of(identity: &NodeIdentity) -> NodeIdentity {
+        let (signing, x25519) = identity.export_secret_bytes();
+        NodeIdentity::from_bytes(&signing, &x25519)
+    }
+
+    struct Fixture {
+        engine: CrSqliteMergeEngine,
+        lock: tokio::sync::Mutex<Option<AccountSession>>,
+        bundle: Arc<AccountKeyBundle>,
+        server: NodeIdentity,
+        requester: NodeIdentity,
+    }
+
+    /// A device with a real schema, three authors, and a registry listing it and one more.
+    async fn fixture() -> Fixture {
+        let engine = CrSqliteMergeEngine::open_real_schema_in_memory()
+            .await
+            .unwrap();
+        for i in 0..3 {
+            crate::models::author::ActiveModel {
+                id: Set(format!("a-{i}")),
+                name: Set(format!("Author {i}")),
+                created_at: Set("2026-06-29T00:00:00Z".to_owned()),
+                updated_at: Set("2026-06-29T00:00:00Z".to_owned()),
+            }
+            .insert(engine.db())
+            .await
+            .unwrap();
+        }
+        let bundle = Arc::new(AccountKeyBundle::generate());
+        let (server, requester) = (NodeIdentity::generate(), NodeIdentity::generate());
+        let registry = DeviceRegistry {
+            account_id: "acct-1".to_string(),
+            registry_seq: 2,
+            devices: vec![
+                entry("dev-server", &server),
+                entry("dev-requester", &requester),
+            ],
+        };
+        DbSyncStateStore::new(engine.db().clone())
+            .store_registry("acct-1", 2, &registry.sign(&bundle.signing_key()).unwrap())
+            .await
+            .unwrap();
+        let session = AccountSession {
+            bundle: bundle.clone(),
+            client: AccountSyncClient::with_base_url("http://127.0.0.1:1"),
+            account_id: "acct-1".to_string(),
+            device_id: "dev-server".to_string(),
+            email: "r@e.org".to_string(),
+        };
+        Fixture {
+            engine,
+            lock: tokio::sync::Mutex::new(Some(session)),
+            bundle,
+            server,
+            requester,
+        }
+    }
+
+    fn lanes_request(f: &Fixture) -> crate::crypto::envelope::EncryptedEnvelope {
+        CryptoService::new(copy_of(&f.requester), InMemoryNonceStore::new())
+            .seal(
+                &f.server.x25519_public_key(),
+                &ClearMessage {
+                    message_type: LANES_REQUEST.to_string(),
+                    payload: serde_json::to_value(LanesRequest::default()).unwrap(),
+                    timestamp: chrono::Utc::now().timestamp(),
+                    message_id: "m-1".to_string(),
+                    correlation_id: None,
+                    reply_to_mailbox: None,
+                    reply_to_write_token: None,
+                },
+            )
+            .unwrap()
+    }
+
+    fn server_crypto(f: &Fixture) -> CryptoService<InMemoryNonceStore> {
+        CryptoService::new(copy_of(&f.server), InMemoryNonceStore::new())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_open_session_serves_what_the_device_authored() {
+        let f = fixture().await;
+        let envelope = lanes_request(&f);
+
+        let AccountLan::Answer(sealed) = serve_account_lan(
+            f.engine.db(),
+            &f.lock,
+            &open_gate(),
+            &server_crypto(&f),
+            LanInput::Envelope(&envelope),
+        )
+        .await
+        else {
+            panic!("a device of the account is served");
+        };
+
+        let server_peer = PeerInfo {
+            verifying_key: f.server.verifying_key(),
+            x25519_public: f.server.x25519_public_key(),
+        };
+        let requester = CryptoService::new(copy_of(&f.requester), InMemoryNonceStore::new());
+        let (message, _) = requester.open(&sealed, &[server_peer]).unwrap();
+        assert_eq!(message.message_type, LANES_RESPONSE);
+        let answer: LanesResponse = serde_json::from_value(message.payload).unwrap();
+        assert_eq!(answer.status, LanesStatus::Ok);
+        assert_eq!(answer.lanes.len(), 3);
+        assert_eq!(answer.db_version, f.engine.local_version().await.unwrap());
+        assert!(answer.lanes.iter().all(|l| l.device_id == "dev-server"));
+        assert!(
+            answer
+                .lanes
+                .iter()
+                .any(|l| l.opaque_id == f.bundle.opaque_id_b64("authors", "a-1"))
+        );
+        f.engine.finalize().await.unwrap();
+    }
+
+    /// Two devices that start an exchange together each hold their own lock while they wait
+    /// for the other's answer. The serving side must not wait for it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_device_in_the_middle_of_its_own_exchange_answers_busy_at_once() {
+        let f = fixture().await;
+        let envelope = lanes_request(&f);
+        let exchange = f.lock.lock().await;
+
+        let answer = tokio::time::timeout(
+            Duration::from_secs(2),
+            serve_account_lan(
+                f.engine.db(),
+                &f.lock,
+                &open_gate(),
+                &server_crypto(&f),
+                LanInput::Envelope(&envelope),
+            ),
+        )
+        .await
+        .expect("the serving side waited for the session lock");
+
+        assert!(matches!(answer, AccountLan::Busy));
+        drop(exchange);
+        f.engine.finalize().await.unwrap();
+    }
+
+    /// Phase 1 serves a device whose session is open. It does not restore the trousseau
+    /// from disk for a request: that costs an Argon2id before it knows who asks.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn without_an_open_session_it_is_an_unknown_sender() {
+        let f = fixture().await;
+        let envelope = lanes_request(&f);
+        *f.lock.lock().await = None;
+
+        let answer = serve_account_lan(
+            f.engine.db(),
+            &f.lock,
+            &open_gate(),
+            &server_crypto(&f),
+            LanInput::Envelope(&envelope),
+        )
+        .await;
+
+        assert!(matches!(
+            answer,
+            AccountLan::Refused(CryptoError::UnknownSender)
+        ));
+        f.engine.finalize().await.unwrap();
+    }
+
+    /// Naming the sender takes the session lock and reads the registry, so the gate comes
+    /// first: past it, a request is turned away without touching either.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn past_the_gate_a_request_never_reaches_the_session() {
+        let f = fixture().await;
+        let gate = RateLimiter::new(1, RATE_WINDOW);
+        let server = server_crypto(&f);
+
+        let first = serve_account_lan(
+            f.engine.db(),
+            &f.lock,
+            &gate,
+            &server,
+            LanInput::Envelope(&lanes_request(&f)),
+        )
+        .await;
+        assert!(matches!(first, AccountLan::Answer(_)));
+
+        // The session is empty: only the gate can explain "busy" rather than "unknown".
+        *f.lock.lock().await = None;
+        let second = serve_account_lan(
+            f.engine.db(),
+            &f.lock,
+            &gate,
+            &server,
+            LanInput::Envelope(&lanes_request(&f)),
+        )
+        .await;
+        assert!(matches!(second, AccountLan::Busy));
+        assert!(!gate.allow(GATE_KEY, std::time::Instant::now()));
+        f.engine.finalize().await.unwrap();
     }
 }

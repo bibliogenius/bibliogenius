@@ -60,26 +60,28 @@ pub async fn receive_encrypted_message(
     // 3. Build PeerInfo vec from peers with valid keys
     let (known_peers, peer_models) = build_known_peers(&peers);
 
-    if known_peers.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "No known E2EE peers" })),
-        )
-            .into_response();
-    }
-
-    // 4. Open the envelope
-    let (clear_message, peer_index) = match crypto_service.open(&envelope, &known_peers) {
+    // 4. Open the envelope. A sender no paired library matches may still be another
+    // device of our account (ADR-075, D3): those are looked up in the signed device
+    // registry, which is not the `peers` table.
+    let opened = if known_peers.is_empty() {
+        Err(crate::crypto::errors::CryptoError::UnknownSender)
+    } else {
+        crypto_service.open(&envelope, &known_peers)
+    };
+    let (clear_message, peer_index) = match opened {
         Ok(result) => result,
+        Err(crate::crypto::errors::CryptoError::UnknownSender) => {
+            let answer = crate::api::frb::account_lan_serve(
+                db,
+                &crypto_service,
+                crate::services::account_lan_service::LanInput::Envelope(&envelope),
+            )
+            .await;
+            return account_lan_response(answer, known_peers.is_empty());
+        }
         Err(e) => {
             tracing::warn!("E2EE: Failed to open envelope: {e}");
-            let status = match e {
-                crate::crypto::errors::CryptoError::ReplayDetected => StatusCode::CONFLICT,
-                crate::crypto::errors::CryptoError::UnknownSender => StatusCode::FORBIDDEN,
-                crate::crypto::errors::CryptoError::MessageExpired => StatusCode::GONE,
-                _ => StatusCode::BAD_REQUEST,
-            };
-            return (status, Json(json!({ "error": e.to_string() }))).into_response();
+            return crypto_error_response(&e);
         }
     };
 
@@ -90,6 +92,21 @@ pub async fn receive_encrypted_message(
         sender_peer.name,
         sender_peer.id
     );
+
+    // A paired library may be a device of our account too. For this one message type the
+    // registry decides who may ask, not the `peers` row (ADR-075, D3).
+    if clear_message.message_type == crate::services::account_lan_service::LANES_REQUEST {
+        let answer = crate::api::frb::account_lan_serve(
+            db,
+            &crypto_service,
+            crate::services::account_lan_service::LanInput::Opened {
+                sender: &known_peers[peer_index],
+                message: &clear_message,
+            },
+        )
+        .await;
+        return account_lan_response(answer, false);
+    }
 
     // 5. Dispatch by message_type
     let our_uuid = state.identity_service.library_uuid().map(|s| s.to_string());
@@ -103,6 +120,57 @@ pub async fn receive_encrypted_message(
         our_uuid.as_deref(),
     )
     .await
+}
+
+/// The status an envelope that could not be opened earns.
+fn crypto_error_response(e: &crate::crypto::errors::CryptoError) -> axum::response::Response {
+    let status = match e {
+        crate::crypto::errors::CryptoError::ReplayDetected => StatusCode::CONFLICT,
+        crate::crypto::errors::CryptoError::UnknownSender => StatusCode::FORBIDDEN,
+        crate::crypto::errors::CryptoError::MessageExpired => StatusCode::GONE,
+        _ => StatusCode::BAD_REQUEST,
+    };
+    (status, Json(json!({ "error": e.to_string() }))).into_response()
+}
+
+/// The HTTP answer to what the serving side of the account exchange returned.
+///
+/// `no_peers` keeps the answer an unknown sender got before this road existed when the
+/// library has no paired peer at all: a 400, not a 403.
+fn account_lan_response(
+    answer: crate::api::frb::AccountLan,
+    no_peers: bool,
+) -> axum::response::Response {
+    use crate::api::frb::AccountLan;
+    match answer {
+        AccountLan::Answer(envelope) => (
+            StatusCode::OK,
+            [(
+                axum::http::header::HeaderName::from_static("x-e2ee"),
+                axum::http::header::HeaderValue::from_static("true"),
+            )],
+            Json(*envelope),
+        )
+            .into_response(),
+        // Plain, not sealed: a device that holds its own session cannot tell who asked
+        // without reading the registry, which the session guards. It tells nothing a
+        // second request would not.
+        AccountLan::Busy => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(axum::http::header::RETRY_AFTER, "1")],
+            Json(json!({ "error": "busy" })),
+        )
+            .into_response(),
+        AccountLan::Refused(crate::crypto::errors::CryptoError::UnknownSender) if no_peers => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "No known E2EE peers" })),
+        )
+            .into_response(),
+        AccountLan::Refused(e) => {
+            tracing::warn!("E2EE: Failed to open envelope: {e}");
+            crypto_error_response(&e)
+        }
+    }
 }
 
 /// Build PeerInfo vec from peer models with valid E2EE keys.
@@ -3319,6 +3387,66 @@ mod loan_offer_notification_tests {
             notification_event_types(&db).await,
             vec!["borrow_accepted".to_string()],
             "a confirmation answers a request the borrower made"
+        );
+    }
+}
+
+/// What the endpoint tells a device that asks for the lanes of an account (ADR-075, D3).
+#[cfg(test)]
+mod account_lan_response_tests {
+    use super::account_lan_response;
+    use crate::api::frb::AccountLan;
+    use crate::crypto::envelope::EncryptedEnvelope;
+    use crate::crypto::errors::CryptoError;
+    use axum::http::{StatusCode, header};
+
+    fn sealed() -> Box<EncryptedEnvelope> {
+        Box::new(EncryptedEnvelope {
+            version: 1,
+            ephemeral_public_key: [0; 32],
+            nonce: [0; 12],
+            sender_hint: [0; 8],
+            ciphertext: vec![1, 2, 3],
+        })
+    }
+
+    #[test]
+    fn an_answer_is_sent_sealed_like_every_other_e2ee_response() {
+        let response = account_lan_response(AccountLan::Answer(sealed()), false);
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers().get("x-e2ee").unwrap(), "true");
+    }
+
+    #[test]
+    fn a_device_in_the_middle_of_an_exchange_is_busy_and_says_when_to_come_back() {
+        let response = account_lan_response(AccountLan::Busy, false);
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(response.headers().contains_key(header::RETRY_AFTER));
+    }
+
+    #[test]
+    fn an_unknown_sender_gets_what_it_got_before_this_road_existed() {
+        let unknown = || AccountLan::Refused(CryptoError::UnknownSender);
+        // A library with paired peers: its envelope matched none of them.
+        assert_eq!(
+            account_lan_response(unknown(), false).status(),
+            StatusCode::FORBIDDEN
+        );
+        // A library with no paired peer at all.
+        assert_eq!(
+            account_lan_response(unknown(), true).status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[test]
+    fn a_replayed_or_expired_envelope_keeps_its_status() {
+        let status = |e| account_lan_response(AccountLan::Refused(e), false).status();
+        assert_eq!(status(CryptoError::ReplayDetected), StatusCode::CONFLICT);
+        assert_eq!(status(CryptoError::MessageExpired), StatusCode::GONE);
+        assert_eq!(
+            status(CryptoError::InvalidSignature),
+            StatusCode::BAD_REQUEST
         );
     }
 }
