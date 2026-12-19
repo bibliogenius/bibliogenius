@@ -212,10 +212,6 @@ pub struct PeerCursor {
 
 /// Lanes in one page of the local-network exchange (ADR-075, "Before PR 2", point 4).
 pub const CHANGE_PAGE_LANES: usize = 500;
-/// A page is also closed once its changesets reach this many bytes, before sealing
-/// (about 4 MB once sealed and encoded). The lane that crosses the line is included,
-/// so one large entity still goes through alone.
-pub const CHANGE_PAGE_BYTES: usize = 4 * 1024 * 1024;
 
 /// A position in the order a device serves the entities it authored: by the highest
 /// `db_version` it authored for each entity, then by table, then by packed primary
