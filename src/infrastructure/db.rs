@@ -9,7 +9,7 @@ use crate::utils::default_library_name::compute_default_library_name_seed;
 /// can decide whether to migrate the archived DB forward or refuse a
 /// future-version archive. **Bump this constant whenever a new migration
 /// is appended to `run_migrations`.**
-pub const SCHEMA_VERSION: u32 = 82;
+pub const SCHEMA_VERSION: u32 = 110;
 
 pub async fn init_db(database_url: &str) -> Result<DatabaseConnection, DbErr> {
     let db = Database::connect(database_url).await?;
@@ -4507,6 +4507,34 @@ pub async fn backfill_borrow_metadata(db: &DatabaseConnection) -> Result<Backfil
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // `SCHEMA_VERSION` is bumped by hand, and a backup carries it: a constant
+    // left behind lets an older build accept an archive from a newer one, and
+    // skips the migration of an older archive before it replaces the live
+    // database. Each migration of `run_migrations` is introduced by a comment
+    // that starts with its number; the highest one must be the constant.
+    #[test]
+    fn schema_version_is_the_highest_migration_number() {
+        let label = ["//", "Migration"].join(" ");
+        let highest = include_str!("db.rs")
+            .lines()
+            .filter_map(|line| line.trim_start().strip_prefix(label.as_str()))
+            .filter_map(|rest| {
+                let digits: String = rest
+                    .trim_start()
+                    .chars()
+                    .take_while(char::is_ascii_digit)
+                    .collect();
+                digits.parse::<u32>().ok()
+            })
+            .max()
+            .expect("db.rs labels its migrations");
+
+        assert_eq!(
+            SCHEMA_VERSION, highest,
+            "a migration was added without bumping SCHEMA_VERSION"
+        );
+    }
 
     // --- Migration 078: stable UUIDs ---
 
