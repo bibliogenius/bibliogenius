@@ -643,10 +643,22 @@ pub async fn shutdown_backend_ffi() -> Result<String, String> {
 /// from another device). Idempotent.
 pub async fn account_logout_ffi() -> Result<String, String> {
     let db = db().ok_or("Database not initialized")?;
+    sign_out(db, &ACCOUNT_SESSION, &PENDING_PAIRING_DEVICE_ID).await?;
+    Ok("Signed out".to_string())
+}
 
-    // The session lock comes first and is held to the end. An exchange in progress holds
-    // it while it writes its cursors, so none can land after the reset below.
-    let mut session = ACCOUNT_SESSION.lock().await;
+/// The sign-out itself, with the session lock, the pending pairing id and the database as
+/// parameters so a test can hold the lock the way an exchange in progress does.
+///
+/// The lock comes first and is held to the end. An exchange in progress holds it while it
+/// writes its cursors, so none can land after the reset below: sign-out waits for the
+/// exchange (up to 15 s per hub call), it never overtakes it.
+async fn sign_out(
+    db: &sea_orm::DatabaseConnection,
+    session: &tokio::sync::Mutex<Option<AccountSession>>,
+    pending_pairing: &tokio::sync::Mutex<Option<String>>,
+) -> Result<(), String> {
+    let mut session = session.lock().await;
 
     // Demote the replicated tables from CRRs back to plain tables so the database is
     // no longer locked to cr-sqlite builds (writable by any build), reversing the
@@ -662,8 +674,8 @@ pub async fn account_logout_ffi() -> Result<String, String> {
         .await
         .map_err(|e| e.to_string())?;
     *session = None;
-    *PENDING_PAIRING_DEVICE_ID.lock().await = None;
-    Ok("Signed out".to_string())
+    *pending_pairing.lock().await = None;
+    Ok(())
 }
 
 /// Score a candidate passphrase locally for the signup strength meter. No network, no DB,
@@ -936,5 +948,117 @@ mod restore_account_session_tests {
             .err()
             .expect("no session stored");
         assert!(err.contains("No account session"));
+    }
+}
+
+#[cfg(test)]
+mod sign_out_tests {
+    use super::{AccountSession, sign_out};
+    use crate::crypto::account_keys::AccountKeyBundle;
+    use crate::services::account_session_service::{generate_device_id, load, persist};
+    use crate::services::account_sync_engine::{DbSyncStateStore, PeerCursor, SyncStateStore};
+    use crate::services::account_sync_client::AccountSyncClient;
+    use sea_orm::Database;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    async fn signed_in_db() -> sea_orm::DatabaseConnection {
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        crate::infrastructure::db::run_migrations(&db)
+            .await
+            .unwrap();
+        persist(
+            &db,
+            "lib",
+            "acct-1",
+            "r@e.org",
+            &generate_device_id(),
+            &AccountKeyBundle::generate(),
+        )
+        .await
+        .unwrap();
+        db
+    }
+
+    fn no_pairing() -> tokio::sync::Mutex<Option<String>> {
+        tokio::sync::Mutex::new(None)
+    }
+
+    fn session() -> AccountSession {
+        AccountSession {
+            bundle: Arc::new(AccountKeyBundle::generate()),
+            client: AccountSyncClient::with_base_url("http://127.0.0.1:1"),
+            account_id: "acct-1".to_string(),
+            device_id: "dev-a".to_string(),
+            email: "r@e.org".to_string(),
+        }
+    }
+
+    /// An exchange in progress holds the session lock while it writes its cursors. Sign-out
+    /// waits for it: it never clears the state under the exchange, which would write its
+    /// cursor after the reset.
+    #[tokio::test]
+    async fn sign_out_waits_for_the_exchange_holding_the_lock() {
+        let db = Arc::new(signed_in_db().await);
+        let lock = Arc::new(tokio::sync::Mutex::new(Some(session())));
+
+        let exchange = lock.clone().lock_owned().await;
+        let waiting = {
+            let (db, lock) = (db.clone(), lock.clone());
+            tokio::spawn(async move { sign_out(&db, &lock, &no_pairing()).await })
+        };
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!waiting.is_finished(), "sign-out overtook the exchange");
+        assert!(load(&db, "lib").await.unwrap().is_some());
+
+        drop(exchange);
+        waiting.await.unwrap().unwrap();
+        assert!(load(&db, "lib").await.unwrap().is_none());
+        assert!(lock.lock().await.is_none());
+    }
+
+    /// The local copy of the registry holds the devices' names and keys, and the peer
+    /// cursors belong to a replication the device left. Both go; `registry_seq` stays so a
+    /// hub cannot serve back an old registry that still lists a removed device.
+    #[tokio::test]
+    async fn sign_out_clears_the_registry_blob_and_cursors_but_keeps_the_sequence() {
+        let db = signed_in_db().await;
+        let store = DbSyncStateStore::new(db.clone());
+        store.store_registry("acct-1", 6, &[1, 2, 3]).await.unwrap();
+        let at_b = PeerCursor {
+            row_version: 12,
+            cover_hlc: 34,
+        };
+        store.set_peer_cursor("acct-1", "devB", at_b).await.unwrap();
+
+        sign_out(
+            &db,
+            &tokio::sync::Mutex::new(Some(session())),
+            &no_pairing(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(store.registry_blob("acct-1").await.unwrap(), None);
+        assert_eq!(store.registry_seq("acct-1").await.unwrap(), 6);
+        assert_eq!(
+            store.peer_cursor("acct-1", "devB").await.unwrap(),
+            PeerCursor::default()
+        );
+    }
+
+    /// A pairing started before sign-out must not outlive it: its device id would enroll
+    /// the next account under the old lane key.
+    #[tokio::test]
+    async fn sign_out_forgets_the_pending_pairing_id() {
+        let db = signed_in_db().await;
+        let pending = tokio::sync::Mutex::new(Some("dev-new".to_string()));
+
+        sign_out(&db, &tokio::sync::Mutex::new(None), &pending)
+            .await
+            .unwrap();
+
+        assert_eq!(*pending.lock().await, None);
     }
 }

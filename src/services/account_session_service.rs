@@ -295,6 +295,26 @@ pub async fn clear(db: &DatabaseConnection) -> Result<(), SessionStoreError> {
     {
         tracing::warn!(error = %e, "could not clear the lane retry queue on sign-out");
     }
+    // The local copy of the device registry (ADR-075) and the per-peer cursors go too.
+    // In the plain format the registry holds the names and keys of the account's
+    // devices; the cursors belong to a replication this device no longer takes part in.
+    // `registry_seq` stays, and so does the row: without the sequence a hub could serve
+    // back an old registry that still lists a removed device when this one joins again.
+    // Best-effort for the same reason as the queue above.
+    for sql in [
+        "UPDATE account_sync_state SET registry_blob = NULL",
+        "DELETE FROM account_peer_cursor",
+    ] {
+        if let Err(e) = db
+            .execute(Statement::from_string(
+                db.get_database_backend(),
+                sql.to_owned(),
+            ))
+            .await
+        {
+            tracing::warn!(error = %e, "could not clear the local registry state on sign-out");
+        }
+    }
     Ok(())
 }
 

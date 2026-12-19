@@ -386,6 +386,24 @@ pub trait SyncStateStore: Send + Sync {
         account_id: &str,
         seq: i64,
     ) -> std::result::Result<(), SyncError>;
+    /// The last adopted registry, byte for byte as it was adopted (plain signed or
+    /// sealed), `None` when none was kept: never adopted, signed out, or adopted by a
+    /// build older than ADR-075. Served as is to a peer on the local network and read
+    /// back through [`DeviceRegistry::adopt`], never trusted without it.
+    async fn registry_blob(
+        &self,
+        account_id: &str,
+    ) -> std::result::Result<Option<Vec<u8>>, SyncError>;
+    /// Record an adopted registry: its signed `registry_seq` and its blob, in ONE
+    /// statement. A stop between two writes would leave a blob [`DeviceRegistry::adopt`]
+    /// refuses as a rollback (or a sequence with no blob), and no local exchange would
+    /// work until the hub answered.
+    async fn store_registry(
+        &self,
+        account_id: &str,
+        seq: i64,
+        blob: &[u8],
+    ) -> std::result::Result<(), SyncError>;
     /// The [`MergeEngine::replicated_set_fingerprint`] the last pull ran with
     /// (0 = never recorded: an account enrolled before fingerprints existed).
     async fn replicated_set_fingerprint(
@@ -1206,6 +1224,8 @@ pub async fn sync_once_with_covers(
 struct AdoptedRegistry {
     registry: DeviceRegistry,
     sealed: bool,
+    /// The blob as the hub served it, kept byte for byte (ADR-075).
+    blob: Vec<u8>,
 }
 
 /// Fetch the signed registry from the hub and adopt it: verify the account signature and
@@ -1229,6 +1249,7 @@ async fn fetch_and_adopt(
     Ok(Some(AdoptedRegistry {
         registry,
         sealed: blob.starts_with(SEALED_PREFIX),
+        blob,
     }))
 }
 
@@ -1256,7 +1277,7 @@ async fn publish_updated_registry(
         .publish_registry(&encode_blob_standard(&blob))
         .await?;
     state
-        .set_registry_seq(account_id, updated.registry_seq as i64)
+        .store_registry(account_id, updated.registry_seq as i64, &blob)
         .await?;
     Ok(())
 }
@@ -1271,15 +1292,48 @@ pub async fn refresh_authorized_devices(
     account_id: &str,
     bundle: &AccountKeyBundle,
 ) -> std::result::Result<Option<DeviceRegistry>, SyncError> {
-    let Some(AdoptedRegistry { registry: reg, .. }) =
-        fetch_and_adopt(transport, state, account_id, bundle).await?
+    let Some(AdoptedRegistry {
+        registry: reg,
+        blob,
+        ..
+    }) = fetch_and_adopt(transport, state, account_id, bundle).await?
     else {
         return Ok(None);
     };
     state
-        .set_registry_seq(account_id, reg.registry_seq as i64)
+        .store_registry(account_id, reg.registry_seq as i64, &blob)
         .await?;
     Ok(Some(reg))
+}
+
+/// The registry this device kept at its last adoption, read back without the hub
+/// (ADR-075, "Before PR 2", point 1). The blob goes through [`DeviceRegistry::adopt`]
+/// with the same `registry_seq` floor as a hub refresh: a stale copy is refused as a
+/// rollback, one of another account or signed by another key is refused too.
+///
+/// `Ok(None)` only for a device that never adopted one (`registry_seq == 0`): there the
+/// caller may fall back to "accept every lane" exactly as the hub road does. A device
+/// that holds a sequence but no blob (updated from an older build, or signed out and in
+/// again before the hub answered) gets [`SyncError::Registry`]: an absent registry means
+/// "accept every lane" in [`apply_pulled_lanes`], which a peer must not be able to
+/// obtain by exchanging before the registry is back.
+pub async fn local_authorized_devices(
+    state: &dyn SyncStateStore,
+    account_id: &str,
+    bundle: &AccountKeyBundle,
+) -> std::result::Result<Option<DeviceRegistry>, SyncError> {
+    let last_seen = state.registry_seq(account_id).await?.max(0) as u64;
+    let Some(blob) = state.registry_blob(account_id).await? else {
+        if last_seen > 0 {
+            return Err(SyncError::Registry(
+                "no local copy of the device registry for an enrolled account".to_string(),
+            ));
+        }
+        return Ok(None);
+    };
+    DeviceRegistry::adopt(&blob, bundle, account_id, last_seen)
+        .map(Some)
+        .map_err(|e| SyncError::Registry(e.to_string()))
 }
 
 /// One full sync cycle: refresh the signed device registry (H3) FIRST, then run
@@ -1527,6 +1581,49 @@ impl SyncStateStore for DbSyncStateStore {
         seq: i64,
     ) -> std::result::Result<(), SyncError> {
         self.upsert(account_id, "registry_seq", seq).await
+    }
+    async fn registry_blob(
+        &self,
+        account_id: &str,
+    ) -> std::result::Result<Option<Vec<u8>>, SyncError> {
+        let row = self
+            .db
+            .query_one(Statement::from_sql_and_values(
+                self.db.get_database_backend(),
+                "SELECT registry_blob AS v FROM account_sync_state WHERE account_id = ?",
+                [account_id.into()],
+            ))
+            .await
+            .map_err(|e| SyncError::State(e.to_string()))?;
+        match row {
+            Some(r) => r
+                .try_get::<Option<Vec<u8>>>("", "v")
+                .map_err(|e| SyncError::State(e.to_string())),
+            None => Ok(None),
+        }
+    }
+    async fn store_registry(
+        &self,
+        account_id: &str,
+        seq: i64,
+        blob: &[u8],
+    ) -> std::result::Result<(), SyncError> {
+        // `full_repush_done` is set on INSERT for the reason given on `upsert`.
+        self.db
+            .execute(Statement::from_sql_and_values(
+                self.db.get_database_backend(),
+                "INSERT INTO account_sync_state \
+                 (account_id, registry_seq, registry_blob, last_synced_at, full_repush_done) \
+                 VALUES (?, ?, ?, datetime('now'), 1) \
+                 ON CONFLICT(account_id) DO UPDATE SET \
+                 registry_seq = excluded.registry_seq, \
+                 registry_blob = excluded.registry_blob, \
+                 last_synced_at = datetime('now')",
+                [account_id.into(), seq.into(), blob.to_vec().into()],
+            ))
+            .await
+            .map_err(|e| SyncError::State(e.to_string()))?;
+        Ok(())
     }
     async fn replicated_set_fingerprint(
         &self,
@@ -1791,6 +1888,7 @@ mod tests {
         pull: Mutex<HashMap<String, i64>>,
         push: Mutex<HashMap<String, i64>>,
         registry: Mutex<HashMap<String, i64>>,
+        registry_blobs: Mutex<HashMap<String, Vec<u8>>>,
         fingerprint: Mutex<HashMap<String, i64>>,
         // key: (account_id, opaque_id, device_id) -> last applied HLC.
         lane: Mutex<HashMap<(String, String, String), i64>>,
@@ -1836,6 +1934,28 @@ mod tests {
                 .lock()
                 .unwrap()
                 .insert(account_id.to_string(), seq);
+            Ok(())
+        }
+        async fn registry_blob(
+            &self,
+            account_id: &str,
+        ) -> std::result::Result<Option<Vec<u8>>, SyncError> {
+            Ok(self.registry_blobs.lock().unwrap().get(account_id).cloned())
+        }
+        async fn store_registry(
+            &self,
+            account_id: &str,
+            seq: i64,
+            blob: &[u8],
+        ) -> std::result::Result<(), SyncError> {
+            self.registry
+                .lock()
+                .unwrap()
+                .insert(account_id.to_string(), seq);
+            self.registry_blobs
+                .lock()
+                .unwrap()
+                .insert(account_id.to_string(), blob.to_vec());
             Ok(())
         }
         async fn replicated_set_fingerprint(
@@ -3299,7 +3419,8 @@ mod tests {
              push_version INTEGER NOT NULL DEFAULT 0, \
              registry_seq INTEGER NOT NULL DEFAULT 0, last_synced_at TEXT, \
              full_repush_done INTEGER NOT NULL DEFAULT 0, \
-             replicated_set_fingerprint INTEGER NOT NULL DEFAULT 0)"
+             replicated_set_fingerprint INTEGER NOT NULL DEFAULT 0, \
+             registry_blob BLOB)"
                 .to_owned(),
         ))
         .await
@@ -3356,6 +3477,28 @@ mod tests {
         assert_eq!(store.pull_cursor("acct-1").await.unwrap(), 7);
         assert_eq!(store.push_version("acct-1").await.unwrap(), 12);
         assert_eq!(store.registry_seq("acct-1").await.unwrap(), 3);
+
+        // The registry blob: none until stored, written with its sequence in one
+        // statement, replaced as a whole, and untouched by a write to another column.
+        assert_eq!(store.registry_blob("acct-1").await.unwrap(), None);
+        assert_eq!(store.registry_blob("acct-2").await.unwrap(), None);
+        store
+            .store_registry("acct-1", 4, &[0, 1, 255])
+            .await
+            .unwrap();
+        assert_eq!(store.registry_seq("acct-1").await.unwrap(), 4);
+        assert_eq!(
+            store.registry_blob("acct-1").await.unwrap(),
+            Some(vec![0, 1, 255])
+        );
+        store.store_registry("acct-1", 5, &[9]).await.unwrap();
+        assert_eq!(store.registry_seq("acct-1").await.unwrap(), 5);
+        assert_eq!(store.registry_blob("acct-1").await.unwrap(), Some(vec![9]));
+        store.set_pull_cursor("acct-1", 1).await.unwrap();
+        assert_eq!(store.registry_blob("acct-1").await.unwrap(), Some(vec![9]));
+        assert_eq!(store.registry_blob("acct-2").await.unwrap(), None);
+        // Put the state the rest of the test expects back.
+        store.set_registry_seq("acct-1", 3).await.unwrap();
 
         // Upsert path: updating one column leaves the others intact (ON CONFLICT).
         store.set_pull_cursor("acct-1", 9).await.unwrap();
@@ -3571,6 +3714,132 @@ mod tests {
             .unwrap();
         assert!(got.is_none());
         assert_eq!(state.registry_seq("acct-1").await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn refresh_keeps_the_adopted_blob_byte_for_byte_in_either_format() {
+        for sealed in [false, true] {
+            let bundle = AccountKeyBundle::generate();
+            let hub = MemHub::default();
+            let state = MemState::default();
+            let mut reg = registry_for(&["devA"]);
+            reg.registry_seq = 4;
+            if sealed {
+                seed_sealed_registry(&hub, &reg, &bundle).await;
+            } else {
+                seed_registry(&hub, &reg, &bundle).await;
+            }
+
+            refresh_authorized_devices(&hub, &state, "acct-1", &bundle)
+                .await
+                .unwrap();
+
+            let kept = state.registry_blob("acct-1").await.unwrap().expect("kept");
+            assert_eq!(kept, published_blob(&hub).await, "sealed = {sealed}");
+            assert_eq!(kept.starts_with(SEALED_PREFIX), sealed);
+        }
+    }
+
+    #[tokio::test]
+    async fn enroll_keeps_the_blob_it_published() {
+        // After a publish the local copy is the new registry, not the one read before.
+        let bundle = AccountKeyBundle::generate();
+        let hub = MemHub::default();
+        let state = MemState::default();
+        seed_registry(&hub, &registry_for(&["devA"]), &bundle).await;
+        let newcomer = registry_for(&["devB"]).devices.remove(0);
+
+        enroll_device(&hub, &state, &bundle, "acct-1", newcomer)
+            .await
+            .unwrap();
+
+        let kept = state.registry_blob("acct-1").await.unwrap().expect("kept");
+        assert_eq!(kept, published_blob(&hub).await);
+        let local = local_authorized_devices(&state, "acct-1", &bundle)
+            .await
+            .unwrap()
+            .expect("local copy");
+        assert!(local.is_authorized("devA") && local.is_authorized("devB"));
+    }
+
+    #[tokio::test]
+    async fn the_local_copy_is_read_back_through_adopt() {
+        let bundle = AccountKeyBundle::generate();
+        let state = MemState::default();
+
+        // Never adopted: nothing to read, and the caller may accept every lane as on
+        // the hub road.
+        assert!(
+            local_authorized_devices(&state, "acct-1", &bundle)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let mut reg = registry_for(&["devA"]);
+        reg.registry_seq = 4;
+        let blob = reg.sign(&bundle.signing_key()).unwrap();
+        state.store_registry("acct-1", 4, &blob).await.unwrap();
+        let local = local_authorized_devices(&state, "acct-1", &bundle)
+            .await
+            .unwrap()
+            .expect("local copy");
+        assert!(local.is_authorized("devA"));
+        assert_eq!(local.registry_seq, 4);
+
+        // The same copy sealed reads the same.
+        let sealed = reg.seal(&bundle).unwrap();
+        state.store_registry("acct-1", 4, &sealed).await.unwrap();
+        assert!(
+            local_authorized_devices(&state, "acct-1", &bundle)
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn the_local_copy_is_refused_when_it_cannot_be_trusted() {
+        let bundle = AccountKeyBundle::generate();
+        let state = MemState::default();
+        let mut reg = registry_for(&["devA"]);
+        reg.registry_seq = 4;
+        let blob = reg.sign(&bundle.signing_key()).unwrap();
+
+        // A sequence with no blob (updated from an older build): refused, not "accept
+        // every lane".
+        state.set_registry_seq("acct-1", 4).await.unwrap();
+        let err = local_authorized_devices(&state, "acct-1", &bundle)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SyncError::Registry(_)));
+
+        // A copy older than the sequence held: a rollback.
+        state.store_registry("acct-1", 4, &blob).await.unwrap();
+        state.set_registry_seq("acct-1", 9).await.unwrap();
+        assert!(matches!(
+            local_authorized_devices(&state, "acct-1", &bundle)
+                .await
+                .unwrap_err(),
+            SyncError::Registry(_)
+        ));
+
+        // Signed by another key, and read for another account.
+        let attacker = AccountKeyBundle::generate();
+        state.store_registry("acct-1", 4, &blob).await.unwrap();
+        assert!(matches!(
+            local_authorized_devices(&state, "acct-1", &attacker)
+                .await
+                .unwrap_err(),
+            SyncError::Registry(_)
+        ));
+        state.store_registry("acct-2", 4, &blob).await.unwrap();
+        assert!(matches!(
+            local_authorized_devices(&state, "acct-2", &bundle)
+                .await
+                .unwrap_err(),
+            SyncError::Registry(_)
+        ));
     }
 
     #[tokio::test]

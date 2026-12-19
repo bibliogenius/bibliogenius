@@ -9,7 +9,7 @@ use crate::utils::default_library_name::compute_default_library_name_seed;
 /// can decide whether to migrate the archived DB forward or refuse a
 /// future-version archive. **Bump this constant whenever a new migration
 /// is appended to `run_migrations`.**
-pub const SCHEMA_VERSION: u32 = 110;
+pub const SCHEMA_VERSION: u32 = 111;
 
 pub async fn init_db(database_url: &str) -> Result<DatabaseConnection, DbErr> {
     let db = Database::connect(database_url).await?;
@@ -2802,6 +2802,26 @@ pub async fn run_migrations(db: &DatabaseConnection) -> Result<(), DbErr> {
     ))
     .await?;
 
+    // Migration 111: the device registry of the account, kept as it was
+    // adopted (ADR-075, "Before PR 2", point 1). Only `registry_seq` was stored
+    // until now; the registry itself came from the hub at every cycle and lived
+    // in memory, so without the hub a device could neither recognise a peer nor
+    // serve its registry to one. The blob is the last adopted registry byte for
+    // byte, plain signed or sealed (ADR-042 §13.5ter), and is written in the
+    // same statement as `registry_seq`: a stop between the two would leave a
+    // copy that `adopt` refuses as a rollback. NULL until the first adoption
+    // after this migration; a device with `registry_seq > 0` and no blob
+    // refuses the local exchange. Cleared at sign-out (in the plain format it
+    // holds device names and keys), while `registry_seq` stays. Device-local,
+    // not a CRR, additive.
+    if !table_has_column(db, "account_sync_state", "registry_blob").await? {
+        db.execute(Statement::from_string(
+            db.get_database_backend(),
+            "ALTER TABLE account_sync_state ADD COLUMN registry_blob BLOB".to_owned(),
+        ))
+        .await?;
+    }
+
     Ok(())
 }
 
@@ -4534,6 +4554,56 @@ mod tests {
             SCHEMA_VERSION, highest,
             "a migration was added without bumping SCHEMA_VERSION"
         );
+    }
+
+    // --- Migration 111: local copy of the account's device registry ---
+
+    // The column exists after the chain, starts NULL (a device updated from an
+    // older build has `registry_seq > 0` and no blob: it must be told apart from
+    // a device holding one), and running the chain again neither fails nor
+    // wipes a stored blob.
+    #[tokio::test]
+    async fn account_sync_state_registry_blob_is_added_once_and_kept() {
+        let db = init_db("sqlite::memory:").await.expect("init db");
+        assert!(
+            table_has_column(&db, "account_sync_state", "registry_blob")
+                .await
+                .expect("table_has_column")
+        );
+
+        db.execute(Statement::from_string(
+            db.get_database_backend(),
+            "INSERT INTO account_sync_state (account_id, registry_seq) VALUES ('acc', 3)"
+                .to_owned(),
+        ))
+        .await
+        .expect("insert row");
+        let blob = |db: &DatabaseConnection| {
+            let db = db.clone();
+            async move {
+                db.query_one(Statement::from_string(
+                    db.get_database_backend(),
+                    "SELECT registry_blob FROM account_sync_state WHERE account_id = 'acc'"
+                        .to_owned(),
+                ))
+                .await
+                .expect("select")
+                .expect("row")
+                .try_get::<Option<Vec<u8>>>("", "registry_blob")
+                .expect("decode")
+            }
+        };
+        assert_eq!(blob(&db).await, None);
+
+        db.execute(Statement::from_string(
+            db.get_database_backend(),
+            "UPDATE account_sync_state SET registry_blob = x'0001ff' WHERE account_id = 'acc'"
+                .to_owned(),
+        ))
+        .await
+        .expect("store blob");
+        run_migrations(&db).await.expect("second run");
+        assert_eq!(blob(&db).await, Some(vec![0x00, 0x01, 0xff]));
     }
 
     // --- Migration 078: stable UUIDs ---
