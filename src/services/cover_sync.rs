@@ -296,32 +296,39 @@ impl CoverSink for FsCoverSink {
         let dir = self.covers_dir.clone();
         let uuid = book_uuid.to_string();
         let bytes = bytes.to_vec();
-        // Stat the file we just wrote so the dedup state records its ACTUAL local
-        // mtime (the receiver's write time, not the sender's): this is what the next
-        // `pending_covers` scan reads, so recording it prevents this device from
-        // bouncing the cover straight back to the sender (the A->B->A echo).
-        let written_mtime = tokio::task::spawn_blocking(move || -> std::io::Result<i64> {
-            std::fs::create_dir_all(&dir)?;
-            let final_path = dir.join(cover_url::local_cover_filename(&uuid));
-            // Write a temp sibling then rename over the target so a reader never
-            // observes a half-written cover.
-            let tmp_path = dir.join(format!("{uuid}.jpg.tmp"));
-            std::fs::write(&tmp_path, &bytes)?;
-            std::fs::rename(&tmp_path, &final_path)?;
-            let mtime = std::fs::metadata(&final_path)?
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
-            Ok(mtime)
-        })
+        // The file is written under a temp name first, so a reader never observes a
+        // half-written cover, and renamed over the target last.
+        //
+        // The row that records it as received is written BETWEEN the two, with the time of
+        // the temp file: a rename keeps a file's time, so this is the time the cover will
+        // have, the receiver's write time and not the sender's, which is what the next
+        // `pending_covers` scan reads (so the cover is not bounced back to its sender, the
+        // A->B->A echo). Recording it after the rename left a window where a stop made a
+        // received cover read as the user's own, dated by its reception, and it would then
+        // beat any genuinely more recent cover of another device. In this order a stop
+        // leaves, at worst, a row with no file at that time, which reads as nothing.
+        let (tmp_path, final_path, written_mtime) = tokio::task::spawn_blocking(
+            move || -> std::io::Result<(std::path::PathBuf, std::path::PathBuf, i64)> {
+                std::fs::create_dir_all(&dir)?;
+                let final_path = dir.join(cover_url::local_cover_filename(&uuid));
+                let tmp_path = dir.join(format!("{uuid}.jpg.tmp"));
+                std::fs::write(&tmp_path, &bytes)?;
+                let mtime = file_mtime(&tmp_path).ok_or_else(|| {
+                    std::io::Error::other("the cover just written cannot be read back")
+                })?;
+                Ok((tmp_path, final_path, mtime))
+            },
+        )
         .await
         .map_err(|e| SyncError::State(format!("cover write task: {e}")))?
         .map_err(|e| SyncError::State(format!("write cover {book_uuid}: {e}")))?;
         cover_sync_state::mark_received(&self.db, book_uuid, written_mtime)
             .await
             .map_err(|e| SyncError::State(format!("record received cover {book_uuid}: {e}")))?;
+        tokio::task::spawn_blocking(move || std::fs::rename(&tmp_path, &final_path))
+            .await
+            .map_err(|e| SyncError::State(format!("cover write task: {e}")))?
+            .map_err(|e| SyncError::State(format!("write cover {book_uuid}: {e}")))?;
         Ok(())
     }
 
@@ -567,6 +574,34 @@ mod tests {
             mtime
         );
         assert!(!cover_sync_state::serves(&received, "book-r", mtime));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A stop between putting the file in place and recording it as received would leave
+    /// a cover that reads as the user's own, dated by the time it was received, and it
+    /// would then beat any genuinely more recent cover of another device. So the row comes
+    /// first: a rename keeps the file's time, and the row is written with the time the file
+    /// will have.
+    #[tokio::test]
+    async fn the_cover_is_recorded_as_received_before_it_is_put_in_place() {
+        let db = db().await;
+        let dir = std::env::temp_dir().join(format!("bg_cover_order_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // The rename fails: a folder stands where the file would go.
+        std::fs::create_dir_all(dir.join("book-o.jpg")).unwrap();
+        std::fs::write(dir.join("book-o.jpg").join("keep"), b"x").unwrap();
+        let sink = FsCoverSink::new(db.clone(), dir.clone());
+
+        assert!(sink.write_cover("book-o", b"JPEGDATA", 42).await.is_err());
+
+        let written = file_mtime(&dir.join("book-o.jpg.tmp")).expect("the temp file was written");
+        assert_eq!(
+            cover_sync_state::received_mtime(&db, "book-o")
+                .await
+                .unwrap(),
+            Some(written),
+            "recorded before the rename, with the time the file keeps through it"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
