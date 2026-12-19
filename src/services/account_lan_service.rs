@@ -333,12 +333,14 @@ pub fn is_account_device(
     })
 }
 
-/// The `device_id` of the registry entry whose two keys are the sender's.
+/// The `device_id` of the registry entry whose two keys are the sender's. A device that
+/// joined again has several, all authorized: the last is its current id, the one it serves
+/// its lanes under.
 pub fn device_id_of(registry: &DeviceRegistry, sender: &PeerInfo) -> Option<String> {
     registry
         .devices
         .iter()
-        .find(|d| {
+        .rfind(|d| {
             d.ed25519_pk == sender.verifying_key.to_bytes()
                 && d.x25519_pk == *sender.x25519_public.as_bytes()
         })
@@ -1098,6 +1100,31 @@ mod tests {
         assert!(limiter.allow(a, t0 + Duration::from_secs(10)));
         assert!(!limiter.allow(a, t0 + Duration::from_secs(10)));
         assert!(limiter.allow(a, t0 + Duration::from_secs(11)));
+    }
+
+    /// The device that joined again answers under its latest id, so that is the one to pull
+    /// from; pulling from an older id of the same device drops every lane as foreign and the
+    /// device would still answer that it had pulled.
+    #[tokio::test]
+    async fn a_device_that_joined_again_is_pulled_from_under_its_latest_id() {
+        let mut w = World::new().await;
+        w.state = state_with(
+            &w.bundle,
+            vec![
+                entry("dev-requester-old", &w.requester, "Requester"),
+                entry("dev-server", &w.server, "Server"),
+                entry("dev-requester", &w.requester, "Requester"),
+            ],
+            3,
+        )
+        .await;
+        let pull = RecordingPull::new(Ok(()));
+
+        ask_pull(&w, &w.requester, &pull, serde_json::json!({}))
+            .await
+            .unwrap();
+
+        assert_eq!(pull.pulled(), ["dev-requester"]);
     }
 
     #[test]
