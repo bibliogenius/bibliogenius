@@ -18,10 +18,15 @@
 //!   next scan skips it while its mtime is unchanged;
 //! - the receiver records a cover it just wrote from another device, so this
 //!   device never bounces that same cover back (the A→B→A echo).
+//!
+//! `received` tells them apart (ADR-075): 1 for the receiver's rows, 0 for the
+//! producer's, NULL for a row older than the column. The dedup above does not
+//! need it; serving on the local network does, because a device must not serve
+//! back what it was sent.
 
 use std::collections::HashMap;
 
-use sea_orm::{ConnectionTrait, DatabaseConnection, DbErr, Statement};
+use sea_orm::{ConnectionTrait, DatabaseConnection, DbErr, Statement, TransactionTrait};
 
 /// Every book uuid that has a recorded last-synced cover mtime, as
 /// `book_uuid -> file_mtime` (epoch seconds). The producer loads this once per
@@ -55,12 +60,93 @@ pub async fn mark_synced(
 ) -> Result<(), DbErr> {
     db.execute(Statement::from_sql_and_values(
         db.get_database_backend(),
-        "INSERT INTO cover_sync_state (book_uuid, file_mtime) VALUES (?, ?) \
-         ON CONFLICT(book_uuid) DO UPDATE SET file_mtime = excluded.file_mtime",
+        "INSERT INTO cover_sync_state (book_uuid, file_mtime, received) VALUES (?, ?, 0) \
+         ON CONFLICT(book_uuid) DO UPDATE SET \
+         file_mtime = excluded.file_mtime, received = 0",
         [book_uuid.into(), file_mtime.into()],
     ))
     .await?;
     Ok(())
+}
+
+/// Record a cover this device just WROTE from another device's lane, at the
+/// file's own mtime (the reception time, not the sender's). Same dedup effect as
+/// [`mark_synced`], plus the origin: the cover is not this device's to serve at
+/// that mtime (see [`received_mtimes`]). Cleared again by [`mark_synced`] when
+/// the user replaces the photo here.
+pub async fn mark_received(
+    db: &DatabaseConnection,
+    book_uuid: &str,
+    file_mtime: i64,
+) -> Result<(), DbErr> {
+    db.execute(Statement::from_sql_and_values(
+        db.get_database_backend(),
+        "INSERT INTO cover_sync_state (book_uuid, file_mtime, received) VALUES (?, ?, 1) \
+         ON CONFLICT(book_uuid) DO UPDATE SET \
+         file_mtime = excluded.file_mtime, received = 1",
+        [book_uuid.into(), file_mtime.into()],
+    ))
+    .await?;
+    Ok(())
+}
+
+/// The covers this device holds BECAUSE another device sent them, as
+/// `book_uuid -> file_mtime`. A cover is this device's to serve unless it is here
+/// and the file still has this mtime: a file touched since (the user replaced the
+/// photo) is its own again. A row of unknown origin (NULL, written before the
+/// column existed) is not here either; it is resolved by
+/// [`crate::services::cover_sync::resolve_cover_origins`] before anything is served.
+pub async fn received_mtimes(db: &DatabaseConnection) -> Result<HashMap<String, i64>, DbErr> {
+    let rows = db
+        .query_all(Statement::from_string(
+            db.get_database_backend(),
+            "SELECT book_uuid, file_mtime FROM cover_sync_state WHERE received = 1".to_owned(),
+        ))
+        .await?;
+    let mut out = HashMap::with_capacity(rows.len());
+    for r in &rows {
+        out.insert(r.try_get("", "book_uuid")?, r.try_get("", "file_mtime")?);
+    }
+    Ok(out)
+}
+
+/// Whether this device serves the cover of `book_uuid` whose file has `file_mtime`
+/// on the local network: unless it holds it as received at that very mtime. A file
+/// touched since was replaced here, and a book with no row was never synced: both
+/// are this device's own.
+pub fn serves(received: &HashMap<String, i64>, book_uuid: &str, file_mtime: i64) -> bool {
+    received.get(book_uuid) != Some(&file_mtime)
+}
+
+/// The books whose cover has no recorded origin yet: rows written before the
+/// `received` column existed.
+pub async fn unresolved_origins(db: &DatabaseConnection) -> Result<Vec<String>, DbErr> {
+    let rows = db
+        .query_all(Statement::from_string(
+            db.get_database_backend(),
+            "SELECT book_uuid FROM cover_sync_state WHERE received IS NULL".to_owned(),
+        ))
+        .await?;
+    rows.iter().map(|r| r.try_get("", "book_uuid")).collect()
+}
+
+/// Settle the origin of rows that have none, without touching `file_mtime`.
+/// Only `received IS NULL` rows are written, so a cover marked since is never
+/// overwritten by a stale answer.
+pub async fn set_origins(db: &DatabaseConnection, origins: &[(String, bool)]) -> Result<(), DbErr> {
+    // One transaction: a library with thousands of covers would otherwise pay a commit
+    // per row, and a stop half-way would leave some rows settled and others not.
+    let txn = db.begin().await?;
+    for (uuid, received) in origins {
+        txn.execute(Statement::from_sql_and_values(
+            txn.get_database_backend(),
+            "UPDATE cover_sync_state SET received = ? \
+             WHERE book_uuid = ? AND received IS NULL",
+            [i64::from(*received).into(), uuid.as_str().into()],
+        ))
+        .await?;
+    }
+    txn.commit().await
 }
 
 /// Batched [`mark_synced`] for the producer's after-push recording: a single
@@ -77,10 +163,11 @@ pub async fn mark_synced_many(
     const ROWS_PER_BATCH: usize = 400;
     let backend = db.get_database_backend();
     for chunk in covers.chunks(ROWS_PER_BATCH) {
-        let placeholders = vec!["(?, ?)"; chunk.len()].join(", ");
+        let placeholders = vec!["(?, ?, 0)"; chunk.len()].join(", ");
         let sql = format!(
-            "INSERT INTO cover_sync_state (book_uuid, file_mtime) VALUES {placeholders} \
-             ON CONFLICT(book_uuid) DO UPDATE SET file_mtime = excluded.file_mtime"
+            "INSERT INTO cover_sync_state (book_uuid, file_mtime, received) VALUES {placeholders} \
+             ON CONFLICT(book_uuid) DO UPDATE SET \
+             file_mtime = excluded.file_mtime, received = 0"
         );
         let mut values: Vec<sea_orm::Value> = Vec::with_capacity(chunk.len() * 2);
         for (uuid, mtime) in chunk {
@@ -167,5 +254,103 @@ mod tests {
         assert_eq!(map.len(), 850);
         assert_eq!(map.get("book-0"), Some(&0));
         assert_eq!(map.get("book-849"), Some(&849));
+    }
+
+    async fn origin_of(db: &DatabaseConnection, uuid: &str) -> Option<i64> {
+        db.query_one(Statement::from_sql_and_values(
+            db.get_database_backend(),
+            "SELECT received FROM cover_sync_state WHERE book_uuid = ?",
+            [uuid.into()],
+        ))
+        .await
+        .unwrap()
+        .expect("row")
+        .try_get::<Option<i64>>("", "received")
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_received_cover_is_listed_until_the_user_replaces_it() {
+        let db = setup().await;
+        mark_received(&db, "book-1", 1000).await.unwrap();
+        mark_synced(&db, "book-2", 2000).await.unwrap();
+
+        let received = received_mtimes(&db).await.unwrap();
+        assert_eq!(received.len(), 1);
+        assert_eq!(received.get("book-1"), Some(&1000));
+        // The dedup reads both kinds of row the same way.
+        assert_eq!(synced_mtimes(&db).await.unwrap().len(), 2);
+
+        // The user replaces the photo here and it is pushed: the cover is theirs.
+        mark_synced(&db, "book-1", 1500).await.unwrap();
+        assert!(received_mtimes(&db).await.unwrap().is_empty());
+        assert_eq!(origin_of(&db, "book-1").await, Some(0));
+
+        // And a cover pushed, then received again from a later replacement elsewhere.
+        mark_received(&db, "book-1", 1800).await.unwrap();
+        assert_eq!(origin_of(&db, "book-1").await, Some(1));
+        assert_eq!(synced_mtimes(&db).await.unwrap().get("book-1"), Some(&1800));
+    }
+
+    #[tokio::test]
+    async fn the_batched_push_marks_covers_as_authored() {
+        let db = setup().await;
+        mark_received(&db, "book-1", 100).await.unwrap();
+        mark_synced_many(&db, &[("book-1".into(), 200), ("book-2".into(), 300)])
+            .await
+            .unwrap();
+        assert_eq!(origin_of(&db, "book-1").await, Some(0));
+        assert_eq!(origin_of(&db, "book-2").await, Some(0));
+    }
+
+    #[test]
+    fn a_device_serves_a_cover_unless_it_holds_it_as_received_at_that_mtime() {
+        let received = HashMap::from([("book-1".to_string(), 1000)]);
+        assert!(!serves(&received, "book-1", 1000));
+        // Touched since: replaced here, so it is this device's own again.
+        assert!(serves(&received, "book-1", 1001));
+        // Never synced at all.
+        assert!(serves(&received, "book-2", 1000));
+    }
+
+    #[tokio::test]
+    async fn a_row_older_than_the_column_has_no_origin_until_it_is_settled() {
+        let db = setup().await;
+        // What a database upgraded from before migration 111 holds.
+        for (uuid, mtime) in [("old-1", 10), ("old-2", 20)] {
+            db.execute(Statement::from_sql_and_values(
+                db.get_database_backend(),
+                "INSERT INTO cover_sync_state (book_uuid, file_mtime) VALUES (?, ?)",
+                [uuid.into(), mtime.into()],
+            ))
+            .await
+            .unwrap();
+        }
+        mark_received(&db, "new-1", 30).await.unwrap();
+
+        let mut open = unresolved_origins(&db).await.unwrap();
+        open.sort();
+        assert_eq!(open, vec!["old-1".to_string(), "old-2".to_string()]);
+        // Unknown is not "received": nothing is withheld on a guess.
+        assert!(!received_mtimes(&db).await.unwrap().contains_key("old-1"));
+
+        set_origins(
+            &db,
+            &[
+                ("old-1".into(), true),
+                ("old-2".into(), false),
+                // Already known: a stale answer must not overwrite it.
+                ("new-1".into(), false),
+            ],
+        )
+        .await
+        .unwrap();
+
+        assert!(unresolved_origins(&db).await.unwrap().is_empty());
+        assert_eq!(origin_of(&db, "old-1").await, Some(1));
+        assert_eq!(origin_of(&db, "old-2").await, Some(0));
+        assert_eq!(origin_of(&db, "new-1").await, Some(1));
+        // Settling leaves the mtime alone.
+        assert_eq!(synced_mtimes(&db).await.unwrap().get("old-1"), Some(&10));
     }
 }

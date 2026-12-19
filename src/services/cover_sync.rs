@@ -18,7 +18,9 @@ use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QuerySe
 
 use crate::infrastructure::cover_sync_state;
 use crate::models::book;
-use crate::services::account_sync_engine::{CoverSink, CoverSource, OutboundCover, SyncError};
+use crate::services::account_sync_engine::{
+    COVER_ENTITY_TYPE, CoverSink, CoverSource, OutboundCover, SyncError,
+};
 use crate::utils::cover_image;
 use crate::utils::cover_url;
 use async_trait::async_trait;
@@ -184,11 +186,66 @@ impl CoverSink for FsCoverSink {
         .await
         .map_err(|e| SyncError::State(format!("cover write task: {e}")))?
         .map_err(|e| SyncError::State(format!("write cover {book_uuid}: {e}")))?;
-        cover_sync_state::mark_synced(&self.db, book_uuid, written_mtime)
+        cover_sync_state::mark_received(&self.db, book_uuid, written_mtime)
             .await
             .map_err(|e| SyncError::State(format!("record received cover {book_uuid}: {e}")))?;
         Ok(())
     }
+}
+
+/// Settle the origin of the covers recorded before the `received` column existed
+/// (ADR-075, "Before PR 2", point 3). Returns how many rows were settled.
+///
+/// A row counts as received when this device already holds a floor for that cover
+/// under another device: the floor is only written when a lane of that cover was
+/// applied. Counting it as authored instead would let the device serve a received
+/// cover as its own, and the author's original would be replaced by a thumbnail
+/// compressed twice. A row with no such floor is this device's own.
+///
+/// It needs the trousseau because the key of a cover lane is an HMAC under the
+/// account key; run it once the account is open, before anything is served. Joining
+/// an account clears the floors, so a row still unresolved after a join reads as
+/// authored: the origin is only recoverable while the floors are still there.
+pub async fn resolve_cover_origins(
+    db: &DatabaseConnection,
+    bundle: &crate::crypto::account_keys::AccountKeyBundle,
+    account_id: &str,
+    own_device_id: &str,
+) -> Result<usize, SyncError> {
+    use sea_orm::{ConnectionTrait, Statement};
+
+    let unresolved = cover_sync_state::unresolved_origins(db)
+        .await
+        .map_err(|e| SyncError::State(format!("read unresolved cover origins: {e}")))?;
+    if unresolved.is_empty() {
+        return Ok(0);
+    }
+    let rows = db
+        .query_all(Statement::from_sql_and_values(
+            db.get_database_backend(),
+            "SELECT DISTINCT opaque_id FROM account_lane_hlc \
+             WHERE account_id = ? AND device_id <> ?",
+            [account_id.into(), own_device_id.into()],
+        ))
+        .await
+        .map_err(|e| SyncError::State(format!("read lane floors: {e}")))?;
+    let floors: std::collections::HashSet<String> = rows
+        .iter()
+        .map(|r| r.try_get("", "opaque_id"))
+        .collect::<Result<_, _>>()
+        .map_err(|e| SyncError::State(format!("read lane floors: {e}")))?;
+
+    let origins: Vec<(String, bool)> = unresolved
+        .into_iter()
+        .map(|uuid| {
+            let held = floors.contains(&bundle.opaque_id_b64(COVER_ENTITY_TYPE, &uuid));
+            (uuid, held)
+        })
+        .collect();
+    cover_sync_state::set_origins(db, &origins)
+        .await
+        .map_err(|e| SyncError::State(format!("settle cover origins: {e}")))?;
+    Ok(origins.len())
 }
 
 #[cfg(test)]
@@ -332,5 +389,92 @@ mod tests {
         let second = source.pending_covers().await.unwrap();
         assert!(second.is_empty(), "unchanged cover must be skipped");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn the_sink_records_the_cover_as_received() {
+        let db = db().await;
+        let dir = std::env::temp_dir().join(format!("bg_cover_origin_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sink = FsCoverSink::new(db.clone(), dir.clone());
+
+        sink.write_cover("book-r", b"JPEGDATA", 42).await.unwrap();
+
+        let received = cover_sync_state::received_mtimes(&db).await.unwrap();
+        let mtime = received
+            .get("book-r")
+            .copied()
+            .expect("recorded as received");
+        assert_eq!(
+            cover_sync_state::synced_mtimes(&db).await.unwrap()["book-r"],
+            mtime
+        );
+        assert!(!cover_sync_state::serves(&received, "book-r", mtime));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_row_older_than_the_column_is_received_only_with_a_floor_under_another_device() {
+        use crate::crypto::account_keys::AccountKeyBundle;
+        use crate::services::account_sync_engine::{DbSyncStateStore, SyncStateStore};
+
+        let db = db().await;
+        let bundle = AccountKeyBundle::generate();
+        let store = DbSyncStateStore::new(db.clone());
+        for uuid in ["from-peer", "own", "own-echoed", "other-type", "settled"] {
+            sea_orm::ConnectionTrait::execute_unprepared(
+                &db,
+                &format!(
+                    "INSERT INTO cover_sync_state (book_uuid, file_mtime) VALUES ('{uuid}', 10)"
+                ),
+            )
+            .await
+            .unwrap();
+        }
+        cover_sync_state::mark_synced(&db, "settled", 10)
+            .await
+            .unwrap();
+        let oid = |kind: &str, uuid: &str| bundle.opaque_id_b64(kind, uuid);
+        // A cover lane applied from another device: this one was received.
+        store
+            .set_lane_hlc("acct-1", &oid("cover", "from-peer"), "devB", 5)
+            .await
+            .unwrap();
+        // A floor under this device's own id is its own push read back, not a reception.
+        store
+            .set_lane_hlc("acct-1", &oid("cover", "own-echoed"), "devA", 5)
+            .await
+            .unwrap();
+        // A floor for the book's row, not its cover.
+        store
+            .set_lane_hlc("acct-1", &oid("book", "other-type"), "devB", 5)
+            .await
+            .unwrap();
+        // Another account's floor does not count.
+        store
+            .set_lane_hlc("acct-2", &oid("cover", "own"), "devB", 5)
+            .await
+            .unwrap();
+
+        let settled = resolve_cover_origins(&db, &bundle, "acct-1", "devA")
+            .await
+            .unwrap();
+
+        assert_eq!(settled, 4, "the row already marked is left alone");
+        let received = cover_sync_state::received_mtimes(&db).await.unwrap();
+        assert_eq!(received.keys().collect::<Vec<_>>(), vec!["from-peer"]);
+        // Nothing left to settle, and a second run does nothing.
+        assert!(
+            cover_sync_state::unresolved_origins(&db)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            resolve_cover_origins(&db, &bundle, "acct-1", "devA")
+                .await
+                .unwrap(),
+            0
+        );
     }
 }

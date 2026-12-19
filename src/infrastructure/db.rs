@@ -2822,6 +2822,24 @@ pub async fn run_migrations(db: &DatabaseConnection) -> Result<(), DbErr> {
         .await?;
     }
 
+    // Migration 111, second column: where the cover of a book came from
+    // (ADR-075, "Before PR 2", point 3). 1 = received from another device by
+    // `FsCoverSink`, 0 = this device's own (the producer's `mark_synced`), NULL
+    // = a row written before this column existed, resolved in code once the
+    // trousseau is open: the lane key of a cover (`opaque_id`) is an HMAC under
+    // the account key, which SQL cannot compute. A device serves a cover on
+    // the local network unless the table records it as received at the file's
+    // current mtime; without that, B would serve A's own cover back under B's
+    // lane, A's floor for it would be 0, and A would rewrite its own file.
+    // Device-local like the table, not a CRR, additive.
+    if !table_has_column(db, "cover_sync_state", "received").await? {
+        db.execute(Statement::from_string(
+            db.get_database_backend(),
+            "ALTER TABLE cover_sync_state ADD COLUMN received INTEGER".to_owned(),
+        ))
+        .await?;
+    }
+
     Ok(())
 }
 
