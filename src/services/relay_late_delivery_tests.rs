@@ -524,7 +524,7 @@ async fn the_direct_endpoint_still_refuses_a_message_older_than_five_minutes() {
         &message("catalog_changed", json!({}), 10 * MINUTE),
     );
 
-    let response = receive_encrypted_message(State(p.bruno.state.clone()), Json(envelope))
+    let response = receive_encrypted_message(State(p.bruno.state.clone()), None, Json(envelope))
         .await
         .into_response();
 

@@ -782,14 +782,24 @@ pub(crate) enum AccountLan {
 
 /// The serving side of the local exchange for the process: [`serve_account_lan`] on the
 /// running session.
+///
+/// `source` is the address the request came from, when the server knows it: each address
+/// has its own count, taken before the one all the network shares.
 pub(crate) async fn account_lan_serve<N: crate::services::crypto_service::NonceStore>(
     db: &DatabaseConnection,
     crypto: &crate::services::crypto_service::CryptoService<N>,
     input: crate::services::account_lan_service::LanInput<'_>,
+    source: Option<std::net::IpAddr>,
 ) -> AccountLan {
     use crate::services::account_lan_exchange::Deliver;
     use crate::services::account_lan_http::HttpDeliver;
 
+    if let Some(ip) = source
+        && !crate::services::account_lan_service::LAN_SOURCE_GATE
+            .allow(ip, std::time::Instant::now())
+    {
+        return AccountLan::Busy;
+    }
     let gate = &*crate::services::account_lan_service::LAN_GATE;
     let covers_dir = covers_dir().map(|dir| dir.as_path());
     // The view of the network is read once a request is in, and used only if that request

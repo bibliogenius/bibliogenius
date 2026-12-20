@@ -22,6 +22,7 @@
 //! the session lock and the HTTP status codes belong to the callers.
 
 use std::collections::{HashMap, VecDeque};
+use std::net::IpAddr;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -383,6 +384,105 @@ impl RateLimiter {
     }
 }
 
+/// A sliding-window limit on the requests of each network address, counted before anything
+/// is known of the sender. The gate below is shared by the whole network: without this, one
+/// host sending a few requests a second, with no key at all, would use it up and make every
+/// device of the account answer "busy".
+///
+/// The table is filled by senders nobody has authenticated, so it is bounded: at its cap,
+/// expired entries are dropped, and if it is still full a new address goes through without
+/// being counted (the shared gate still counts it). IPv6 addresses count by their /64.
+pub struct SourceLimiter {
+    max: usize,
+    window: Duration,
+    tracked_max: usize,
+    table: Mutex<SourceTable>,
+}
+
+#[derive(Default)]
+struct SourceTable {
+    hits: HashMap<u128, VecDeque<Instant>>,
+    /// When the table was last cleaned of expired entries.
+    cleaned_at: Option<Instant>,
+    /// How many times it was, for the tests.
+    cleanups: usize,
+}
+
+impl SourceLimiter {
+    pub fn new(max: usize, window: Duration, tracked_max: usize) -> Self {
+        Self {
+            max,
+            window,
+            tracked_max,
+            table: Mutex::new(SourceTable::default()),
+        }
+    }
+
+    fn key(ip: IpAddr) -> u128 {
+        match ip.to_canonical() {
+            IpAddr::V4(v4) => u128::from(v4.to_ipv6_mapped()),
+            IpAddr::V6(v6) => u128::from(v6) & (u128::MAX << 64),
+        }
+    }
+
+    fn table(&self) -> std::sync::MutexGuard<'_, SourceTable> {
+        self.table.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether `ip` may send one more request at `now`. A refused request is not counted.
+    pub fn allow(&self, ip: IpAddr, now: Instant) -> bool {
+        let key = Self::key(ip);
+        let mut table = self.table();
+        if !table.hits.contains_key(&key) && table.hits.len() >= self.tracked_max {
+            // Cleaned once per window: an entry only expires with the window, and a flood of
+            // new addresses would otherwise have every request scan the whole table.
+            let due = table
+                .cleaned_at
+                .is_none_or(|at| now.saturating_duration_since(at) >= self.window);
+            if due {
+                let window = self.window;
+                table.hits.retain(|_, seen| {
+                    seen.back()
+                        .is_some_and(|t| now.saturating_duration_since(*t) < window)
+                });
+                table.cleaned_at = Some(now);
+                table.cleanups += 1;
+            }
+            if table.hits.len() >= self.tracked_max {
+                return true;
+            }
+        }
+        let seen = table.hits.entry(key).or_default();
+        while seen
+            .front()
+            .is_some_and(|t| now.saturating_duration_since(*t) >= self.window)
+        {
+            seen.pop_front();
+        }
+        if seen.len() >= self.max {
+            return false;
+        }
+        seen.push_back(now);
+        true
+    }
+
+    #[cfg(test)]
+    fn tracked(&self) -> usize {
+        self.table().hits.len()
+    }
+
+    #[cfg(test)]
+    fn cleanups(&self) -> usize {
+        self.table().cleanups
+    }
+}
+
+/// Requests one address may send in [`GATE_WINDOW`]: above what an honest device needs
+/// (60 in the worst minute measured, 240 allowed it), well below the shared gate.
+pub const SOURCE_MAX_REQUESTS: usize = 300;
+/// How many addresses [`SourceLimiter`] follows at once.
+pub const SOURCE_TRACKED_MAX: usize = 1024;
+
 /// Requests the process takes from anyone, in [`GATE_WINDOW`], before it looks at who
 /// asks. Naming the sender takes the session lock and reads and verifies the registry, so
 /// without a cap on this step a flood of envelopes from nobody would keep the lock taken:
@@ -399,6 +499,11 @@ pub static LAN_PULL_RATE: std::sync::LazyLock<RateLimiter> =
     std::sync::LazyLock::new(|| RateLimiter::new(PULL_RATE_MAX_REQUESTS, PULL_RATE_WINDOW));
 pub static LAN_RATE: std::sync::LazyLock<RateLimiter> =
     std::sync::LazyLock::new(|| RateLimiter::new(RATE_MAX_REQUESTS, RATE_WINDOW));
+
+/// The per-address limit of the running process, applied before the shared gate.
+pub static LAN_SOURCE_GATE: std::sync::LazyLock<SourceLimiter> = std::sync::LazyLock::new(|| {
+    SourceLimiter::new(SOURCE_MAX_REQUESTS, GATE_WINDOW, SOURCE_TRACKED_MAX)
+});
 
 /// The gate of the running process, applied before the sender is known.
 pub static LAN_GATE: std::sync::LazyLock<RateLimiter> =
@@ -1085,6 +1190,84 @@ mod tests {
             LanOutcome::Refused(CryptoError::UnknownSender)
         ));
         assert!(engine.asked().is_empty());
+    }
+
+    #[test]
+    fn one_address_cannot_use_up_the_requests_of_the_others() {
+        let limiter = SourceLimiter::new(2, Duration::from_secs(10), 8);
+        let t0 = Instant::now();
+        let (a, b): (IpAddr, IpAddr) = (
+            "192.168.1.10".parse().unwrap(),
+            "192.168.1.11".parse().unwrap(),
+        );
+
+        assert!(limiter.allow(a, t0));
+        assert!(limiter.allow(a, t0));
+        assert!(!limiter.allow(a, t0), "a third request inside the window");
+        assert!(limiter.allow(b, t0), "another address has its own count");
+        assert!(limiter.allow(a, t0 + Duration::from_secs(11)));
+        // An IPv4 address seen through an IPv6 socket is the same address.
+        let mapped: IpAddr = "::ffff:192.168.1.11".parse().unwrap();
+        assert!(limiter.allow(mapped, t0));
+        assert!(!limiter.allow(b, t0));
+    }
+
+    #[test]
+    fn the_addresses_of_one_ipv6_network_count_together() {
+        let limiter = SourceLimiter::new(1, Duration::from_secs(10), 8);
+        let t0 = Instant::now();
+        let first: IpAddr = "fd12:3456:789a:1::1".parse().unwrap();
+        let same_network: IpAddr = "fd12:3456:789a:1:dead:beef::2".parse().unwrap();
+        let other_network: IpAddr = "fd12:3456:789a:2::1".parse().unwrap();
+
+        assert!(limiter.allow(first, t0));
+        assert!(!limiter.allow(same_network, t0));
+        assert!(limiter.allow(other_network, t0));
+    }
+
+    /// The table is filled by senders nobody has authenticated: it stops at its cap, and a
+    /// full table lets a new address through (the gate behind it still counts it) rather
+    /// than refusing the honest device that comes next.
+    #[test]
+    fn the_table_of_addresses_stops_growing_and_locks_nobody_out() {
+        let limiter = SourceLimiter::new(1, Duration::from_secs(10), 3);
+        let t0 = Instant::now();
+        for n in 0..3u8 {
+            assert!(limiter.allow(IpAddr::from([10, 0, 0, n]), t0));
+        }
+        let newcomer = IpAddr::from([10, 0, 1, 1]);
+
+        assert!(limiter.allow(newcomer, t0));
+        assert!(
+            limiter.allow(newcomer, t0),
+            "not tracked while the table is full"
+        );
+        assert_eq!(limiter.tracked(), 3);
+        // Once the window has passed the old entries are dropped and the newcomer counts.
+        let later = t0 + Duration::from_secs(11);
+        assert!(limiter.allow(newcomer, later));
+        assert!(!limiter.allow(newcomer, later));
+        assert_eq!(limiter.tracked(), 1);
+    }
+
+    /// A full table is cleaned once per window, not on every request of an address it does
+    /// not hold: a flood from many addresses would otherwise make each request scan it all.
+    #[test]
+    fn a_full_table_is_cleaned_once_per_window() {
+        let limiter = SourceLimiter::new(1, Duration::from_secs(10), 3);
+        let t0 = Instant::now();
+        for n in 0..3u8 {
+            limiter.allow(IpAddr::from([10, 0, 0, n]), t0);
+        }
+
+        for n in 0..50u8 {
+            limiter.allow(IpAddr::from([10, 0, 1, n]), t0 + Duration::from_secs(1));
+        }
+
+        assert_eq!(limiter.cleanups(), 1);
+        // The next window cleans again.
+        limiter.allow(IpAddr::from([10, 0, 2, 0]), t0 + Duration::from_secs(11));
+        assert_eq!(limiter.cleanups(), 2);
     }
 
     #[test]

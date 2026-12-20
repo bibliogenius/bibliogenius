@@ -4,7 +4,7 @@
 //! and dispatches by `message_type` to existing business logic.
 
 use axum::{
-    extract::{Json, State},
+    extract::{ConnectInfo, Json, State},
     http::StatusCode,
     response::IntoResponse,
 };
@@ -24,9 +24,11 @@ use crate::services::crypto_service::PeerInfo;
 /// Pipeline: open envelope → identify sender → dispatch by message_type → optional encrypted response.
 pub async fn receive_encrypted_message(
     State(state): State<AppState>,
+    connection: Option<ConnectInfo<std::net::SocketAddr>>,
     Json(envelope): Json<EncryptedEnvelope>,
 ) -> impl IntoResponse {
     let db = state.db();
+    let source = connection.map(|ConnectInfo(addr)| addr.ip());
 
     // 1. Get crypto service
     let crypto_service = match state.crypto_service() {
@@ -75,6 +77,7 @@ pub async fn receive_encrypted_message(
                 db,
                 &crypto_service,
                 crate::services::account_lan_service::LanInput::Envelope(&envelope),
+                source,
             )
             .await;
             return account_lan_response(answer, known_peers.is_empty());
@@ -103,6 +106,7 @@ pub async fn receive_encrypted_message(
                 sender: &known_peers[peer_index],
                 message: &clear_message,
             },
+            source,
         )
         .await;
         return account_lan_response(answer, false);
