@@ -234,6 +234,121 @@ impl CrSqliteMergeEngine {
         Ok(grouped)
     }
 
+    /// The full rows of `wanted`, as `crsql_changes` would return them, read through
+    /// the per-table clock instead.
+    ///
+    /// `crsql_changes` filters on `db_version` and `site_id` only, so asking it for a
+    /// few hundred entities reads every row of the tables they belong to (measured:
+    /// 0.5 s per page on 5,000 books, a `pk = ?` filter costing the same per entity).
+    /// The clock tables (`<t>__crsql_clock`, `<t>__crsql_pks`) are real tables: the
+    /// entities are found through the unique index of the keys and their clock rows
+    /// through the primary key. The columns are the ones `crsql_changes` builds
+    /// (cr-sqlite v0.16.3): the value is read from the base table, `cl` is the
+    /// `col_version` of the entity's `-1` row, and `site_id` is the blob of
+    /// `crsql_site_id` for the row's ordinal (0 is this device). A test compares both
+    /// reads on every kind of row.
+    async fn full_rows_by_clock(
+        &self,
+        wanted: &HashSet<(String, Vec<u8>)>,
+    ) -> Result<BTreeMap<(String, Vec<u8>), Vec<ChangeRow>>, MergeEngineError> {
+        // Bound parameters per statement: far below SQLite's limit of 32,766.
+        const KEYS_PER_STATEMENT: usize = 400;
+        let pool = self.db.get_sqlite_connection_pool();
+        let mut by_table: BTreeMap<&str, Vec<&Vec<u8>>> = BTreeMap::new();
+        for (table, pk) in wanted {
+            by_table.entry(table.as_str()).or_default().push(pk);
+        }
+        let mut grouped: BTreeMap<(String, Vec<u8>), Vec<ChangeRow>> = Default::default();
+        for (table, pks) in by_table {
+            let columns = sqlx::query("SELECT name, pk FROM pragma_table_info(?) ORDER BY pk, cid")
+                .bind(table)
+                .fetch_all(pool)
+                .await
+                .map_err(err)?;
+            let mut key_columns: Vec<(i64, String)> = Vec::new();
+            let mut data_columns: Vec<String> = Vec::new();
+            for column in &columns {
+                let name: String = column.try_get("name").map_err(err)?;
+                let position: i64 = column.try_get("pk").map_err(err)?;
+                if position > 0 {
+                    key_columns.push((position, name));
+                } else {
+                    data_columns.push(name);
+                }
+            }
+            if key_columns.is_empty() {
+                return Err(err(format!("{table} has no primary key")));
+            }
+            key_columns.sort();
+            let quoted = |n: &str| format!("\"{}\"", n.replace('"', "\"\""));
+            let key_list = |prefix: &str| {
+                key_columns
+                    .iter()
+                    .map(|(_, n)| format!("{prefix}{}", quoted(n)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let joined_on = key_columns
+                .iter()
+                .map(|(_, n)| format!("b.{0} = p.{0}", quoted(n)))
+                .collect::<Vec<_>>()
+                .join(" AND ");
+            let value = if data_columns.is_empty() {
+                "NULL".to_owned()
+            } else {
+                let arms = data_columns
+                    .iter()
+                    .map(|n| format!("WHEN '{}' THEN b.{}", n.replace('\'', "''"), quoted(n)))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                format!("CASE c.col_name {arms} END")
+            };
+            let clock = quoted(&format!("{table}__crsql_clock"));
+            let keys = quoted(&format!("{table}__crsql_pks"));
+            let base = quoted(table);
+            for chunk in pks.chunks(KEYS_PER_STATEMENT) {
+                let placeholders = vec!["?"; chunk.len()].join(", ");
+                let sql = format!(
+                    "SELECT crsql_pack_columns({packed}) AS pk, c.col_name AS cid, {value} AS val, \
+                            c.col_version AS col_version, c.db_version AS db_version, \
+                            s.site_id AS site_id, COALESCE(l.col_version, 1) AS cl, c.seq AS seq \
+                     FROM {keys} p \
+                     JOIN {clock} c ON c.key = p.__crsql_key \
+                     LEFT JOIN {base} b ON {joined_on} \
+                     LEFT JOIN crsql_site_id s ON s.ordinal = c.site_id \
+                     LEFT JOIN {clock} l ON l.key = c.key AND l.col_name = '-1' \
+                     WHERE crsql_pack_columns({packed}) IN ({placeholders}) \
+                     ORDER BY c.db_version, c.seq",
+                    packed = key_list("p."),
+                );
+                let mut query = sqlx::query(&sql);
+                for pk in chunk {
+                    query = query.bind(pk.as_slice());
+                }
+                let mut rows = query.fetch(pool);
+                while let Some(row) = rows.try_next().await.map_err(err)? {
+                    let pk: Vec<u8> = row.try_get("pk").map_err(err)?;
+                    let change = ChangeRow {
+                        table: table.to_owned(),
+                        pk: pk.clone(),
+                        cid: row.try_get("cid").map_err(err)?,
+                        val: decode_any(&row, "val")?,
+                        col_version: row.try_get("col_version").map_err(err)?,
+                        db_version: row.try_get("db_version").map_err(err)?,
+                        site_id: row.try_get("site_id").map_err(err)?,
+                        cl: row.try_get("cl").map_err(err)?,
+                        seq: row.try_get("seq").map_err(err)?,
+                    };
+                    grouped
+                        .entry((table.to_owned(), pk))
+                        .or_default()
+                        .push(change);
+                }
+            }
+        }
+        Ok(grouped)
+    }
+
     /// Run `crsql_finalize()` before the connection is closed (cr-sqlite contract).
     ///
     /// `Drop` cannot do this here because teardown is async (sqlx). Callers hold the
@@ -365,7 +480,7 @@ impl MergeEngine for CrSqliteMergeEngine {
             .iter()
             .map(|(t, pk, _)| (t.clone(), pk.clone()))
             .collect();
-        let mut grouped = self.full_rows_of(&wanted).await?;
+        let mut grouped = self.full_rows_by_clock(&wanted).await?;
 
         let hlc = self.local_version().await?;
         let mut changes = Vec::with_capacity(ordered.len());
@@ -1544,5 +1659,81 @@ mod tests {
         assert_eq!(page.changes.len(), 4);
         assert!(page.next.is_none());
         eng.finalize().await.unwrap();
+    }
+
+    /// Both reads of the full rows must give the same rows, whatever their history:
+    /// created, edited, deleted, created again, received from another device, a
+    /// composite key. The page reads through the clock tables, `changes_since` through
+    /// `crsql_changes`, and a change on the version of cr-sqlite shows up here.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_clock_read_gives_the_rows_of_crsql_changes() {
+        let a = CrSqliteMergeEngine::open_real_schema_in_memory()
+            .await
+            .unwrap();
+        let b = CrSqliteMergeEngine::open_real_schema_in_memory()
+            .await
+            .unwrap();
+        for i in 0..6 {
+            a.exec(&format!(
+                "INSERT INTO books (uuid, title, isbn, created_at, updated_at) VALUES \
+                 ('019f0000-0000-7000-8000-00000000000{i}', 'Book {i}', '97820703600{i}0', 't', 't')"
+            ))
+            .await
+            .unwrap();
+        }
+        a.exec("INSERT INTO authors (uuid, name, created_at, updated_at) VALUES ('019f0000-0000-7000-8000-0000000000a1', 'Jack', 't', 't')").await.unwrap();
+        a.exec("INSERT INTO book_authors (book_id, author_id) VALUES ('019f0000-0000-7000-8000-000000000001', '019f0000-0000-7000-8000-0000000000a1')").await.unwrap();
+        a.exec(
+            "UPDATE books SET title = 'Edited' WHERE uuid = '019f0000-0000-7000-8000-000000000002'",
+        )
+        .await
+        .unwrap();
+        a.exec("DELETE FROM books WHERE uuid = '019f0000-0000-7000-8000-000000000003'")
+            .await
+            .unwrap();
+        a.exec("DELETE FROM books WHERE uuid = '019f0000-0000-7000-8000-000000000004'")
+            .await
+            .unwrap();
+        a.exec("INSERT INTO books (uuid, title, isbn, created_at, updated_at) VALUES ('019f0000-0000-7000-8000-000000000004', 'Back again', NULL, 't', 't')").await.unwrap();
+        // Another device's rows (a site id other than this one's), then an edit here.
+        for lane in a.changes_since(0).await.unwrap() {
+            b.apply(&InboundChange {
+                entity: lane.entity.clone(),
+                deleted: lane.deleted,
+                changeset: lane.changeset.clone(),
+            })
+            .await
+            .unwrap();
+        }
+        b.exec("UPDATE books SET isbn = 'edited here' WHERE uuid = '019f0000-0000-7000-8000-000000000000'").await.unwrap();
+
+        for eng in [&a, &b] {
+            let pool = eng.db().get_sqlite_connection_pool();
+            let every: HashSet<(String, Vec<u8>)> =
+                sqlx::query("SELECT DISTINCT \"table\" AS tbl, pk FROM crsql_changes")
+                    .fetch_all(pool)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|r| (r.get("tbl"), r.get("pk")))
+                    .collect();
+            assert!(every.len() >= 8, "the fixture holds every kind of row");
+            let flat = |m: BTreeMap<(String, Vec<u8>), Vec<ChangeRow>>| {
+                m.into_iter()
+                    .map(|(k, rows)| {
+                        let mut rows: Vec<Vec<u8>> =
+                            rows.iter().map(|r| rmp_serde::to_vec(r).unwrap()).collect();
+                        rows.sort();
+                        (k, rows)
+                    })
+                    .collect::<BTreeMap<_, _>>()
+            };
+            let scanned = flat(eng.full_rows_of(&every).await.unwrap());
+            let by_clock = flat(eng.full_rows_by_clock(&every).await.unwrap());
+            assert_eq!(by_clock.len(), scanned.len());
+            assert_eq!(by_clock, scanned);
+        }
+        a.finalize().await.unwrap();
+        b.finalize().await.unwrap();
     }
 }
