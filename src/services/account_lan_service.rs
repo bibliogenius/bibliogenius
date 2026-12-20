@@ -338,12 +338,10 @@ pub fn is_account_device(
 /// its lanes under.
 pub fn device_id_of(registry: &DeviceRegistry, sender: &PeerInfo) -> Option<String> {
     registry
-        .devices
-        .iter()
-        .rfind(|d| {
-            d.ed25519_pk == sender.verifying_key.to_bytes()
-                && d.x25519_pk == *sender.x25519_public.as_bytes()
-        })
+        .current_entry_for_keys(
+            &sender.verifying_key.to_bytes(),
+            sender.x25519_public.as_bytes(),
+        )
         .map(|d| d.device_id.clone())
 }
 

@@ -282,6 +282,13 @@ impl LanExchange<'_> {
             .ok_or_else(|| {
                 SyncError::Registry("no device registry: nobody is authorized".into())
             })?;
+        // The peer answers under its latest id whichever of its entries was asked: read
+        // under that one, or every lane it serves would be dropped as foreign.
+        let peer_device_id = registry
+            .current_id_of(peer_device_id)
+            .unwrap_or(peer_device_id)
+            .to_string();
+        let peer_device_id = peer_device_id.as_str();
         check_parties(&registry, self.device_id, peer_device_id)?;
         let mut ctx = SyncContext {
             account_id: self.account_id.to_string(),
@@ -351,6 +358,9 @@ impl LanExchange<'_> {
                 None => break response.db_version,
             }
         };
+        // What was dropped was not received: the walk would be recorded as complete and
+        // never read again. The lanes applied stay (the floors spare them next time).
+        self.refuse_dropped_lanes(&out)?;
         // Only now, with the whole walk applied: an interrupted copy starts that version
         // again, and the floors drop the lanes already applied.
         self.state
@@ -494,6 +504,18 @@ impl LanExchange<'_> {
         }
         out.covers_applied = cover_stats.applied;
         out.failed += cover_stats.failed;
+        self.refuse_dropped_lanes(out)
+    }
+
+    /// The exchange fails when part of what the peer served was dropped as foreign: the app
+    /// must not be told that this device is up to date with it.
+    fn refuse_dropped_lanes(&self, out: &LanExchangeStats) -> Result<(), SyncError> {
+        if out.foreign_lanes > 0 {
+            return Err(SyncError::Transport(format!(
+                "the peer served {} lanes sealed under another device's id",
+                out.foreign_lanes
+            )));
+        }
         Ok(())
     }
 
@@ -1255,8 +1277,10 @@ mod tests {
 
     // -- the peer cannot make this device do what it likes ---------------------
 
+    /// What was dropped was not received: saying "synchronised" and writing the cursor would
+    /// have this device skip it for good.
     #[tokio::test]
-    async fn lanes_sealed_under_another_devices_id_are_dropped() {
+    async fn lanes_sealed_under_another_devices_id_fail_the_exchange_and_keep_the_cursor() {
         let w = World::new().await;
         let forged = seal_lane(
             &w.bundle,
@@ -1269,28 +1293,79 @@ mod tests {
             5,
         )
         .unwrap();
-        let script = Scripted::new(vec![
-            ok(|r| {
-                r.db_version = 5;
-                r.lanes = vec![WireLane {
-                    opaque_id: forged.opaque_id,
-                    device_id: "dev-third".to_string(),
-                    deleted: false,
-                    blob: forged.blob,
-                }];
-            }),
-            ok(|_| {}),
-        ]);
+        let script = Scripted::new(vec![ok(|r| {
+            r.db_version = 5;
+            r.lanes = vec![WireLane {
+                opaque_id: forged.opaque_id,
+                device_id: "dev-third".to_string(),
+                deleted: false,
+                blob: forged.blob,
+            }];
+        })]);
         let (mine, sink) = (RecordingEngine::default(), RecordingSink::default());
 
-        let stats = w
+        let outcome = w
             .requester(&mine, &sink, &NoCovers)
             .exchange(&script, SERVER)
+            .await;
+
+        assert!(
+            matches!(outcome, Err(SyncError::Transport(_))),
+            "got {outcome:?}"
+        );
+        assert!(mine.applied_uuids().is_empty());
+        assert_eq!(
+            w.requester_state
+                .peer_cursor(ACCOUNT, SERVER)
+                .await
+                .unwrap()
+                .row_version,
+            0,
+            "the cursor stays where it was"
+        );
+    }
+
+    /// A device renamed between two enrollments is listed twice, under two names: it answers
+    /// under its latest id, so that is the one to read from whichever entry was asked.
+    #[tokio::test]
+    async fn a_peer_asked_under_an_older_enrollment_is_read_under_its_latest_id() {
+        let w = World::new().await;
+        let blob = signed(
+            &w.bundle,
+            4,
+            vec![
+                entry("dev-server-old", &w.server_id),
+                entry(SERVER, &w.server_id),
+                entry(REQUESTER, &w.requester_id),
+                entry("dev-third", &w.third),
+            ],
+        );
+        for state in [&w.server_state, &w.requester_state] {
+            state.store_registry(ACCOUNT, 4, &blob).await.unwrap();
+        }
+        let peer = PagingEngine::new(7, five_books(), 2);
+        let server = w.server(&peer, &NoCovers);
+        let (mine, sink) = (RecordingEngine::default(), RecordingSink::default());
+
+        let crypto = w.requester_crypto();
+        let transport = SealedTransport::new(&crypto, w.server_peer(), &server);
+        let stats = w
+            .requester(&mine, &sink, &NoCovers)
+            .exchange(&transport, "dev-server-old")
             .await
             .unwrap();
 
-        assert!(mine.applied_uuids().is_empty());
-        assert_eq!(stats.foreign_lanes, 1);
+        assert_eq!(mine.applied_uuids(), ["b1", "b2", "b3", "b4", "b5"]);
+        assert_eq!((stats.rows_applied, stats.foreign_lanes), (5, 0));
+        assert_eq!(
+            w.requester_state
+                .peer_cursor(ACCOUNT, SERVER)
+                .await
+                .unwrap()
+                .row_version,
+            7,
+            "the cursor is kept under the id the peer answers under"
+        );
     }
 
     #[tokio::test]

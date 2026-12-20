@@ -98,6 +98,28 @@ impl DeviceRegistry {
         self.devices.iter().find(|d| d.device_id == device_id)
     }
 
+    /// The entry a device with these two public keys answers under: the last one listed,
+    /// its most recent enrollment. A device that joined again has several, all authorized,
+    /// and keeps serving under the latest only. The name plays no part: a device renamed
+    /// between two enrollments is still the one holding these keys.
+    pub fn current_entry_for_keys(
+        &self,
+        ed25519_pk: &[u8; 32],
+        x25519_pk: &[u8; 32],
+    ) -> Option<&DeviceEntry> {
+        self.devices
+            .iter()
+            .rfind(|d| &d.ed25519_pk == ed25519_pk && &d.x25519_pk == x25519_pk)
+    }
+
+    /// The id `device_id` answers under now: that of [`Self::current_entry_for_keys`] for
+    /// its keys. `None` when the id is not listed.
+    pub fn current_id_of(&self, device_id: &str) -> Option<&str> {
+        let entry = self.device(device_id)?;
+        self.current_entry_for_keys(&entry.ed25519_pk, &entry.x25519_pk)
+            .map(|d| d.device_id.as_str())
+    }
+
     /// The ids of every entry that is the same device as `device_id`
     /// ([`DeviceEntry::is_same_device_as`]), itself included, in registry order. Just
     /// `[device_id]` when the id is absent, so removing an unknown id stays a no-op.
@@ -320,6 +342,30 @@ mod tests {
             registry_seq: 3,
             devices: vec![entry("devA"), entry("devB")],
         }
+    }
+
+    #[test]
+    fn a_device_answers_under_the_last_entry_that_holds_its_keys_whatever_its_name() {
+        let keyed = |id: &str, name: &str, key: u8| DeviceEntry {
+            device_id: id.to_string(),
+            ed25519_pk: [key; 32],
+            x25519_pk: [key; 32],
+            name: name.to_string(),
+        };
+        let reg = DeviceRegistry {
+            account_id: "acct-1".to_string(),
+            registry_seq: 1,
+            devices: vec![
+                keyed("phone-1", "Phone", 7),
+                keyed("mac", "Mac", 8),
+                keyed("phone-2", "Renamed phone", 7),
+            ],
+        };
+
+        assert_eq!(reg.current_id_of("phone-1"), Some("phone-2"));
+        assert_eq!(reg.current_id_of("phone-2"), Some("phone-2"));
+        assert_eq!(reg.current_id_of("mac"), Some("mac"));
+        assert_eq!(reg.current_id_of("nobody"), None);
     }
 
     #[test]

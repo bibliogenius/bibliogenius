@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 
-use crate::crypto::device_registry::{DeviceRegistry, group_same_devices};
+use crate::crypto::device_registry::DeviceRegistry;
 use crate::crypto::envelope::EncryptedEnvelope;
 use crate::services::account_lan_exchange::{Deliver, Delivered};
 use crate::services::account_sync_engine::SyncError;
@@ -75,20 +75,30 @@ fn is_local_v6(ip: Ipv6Addr) -> bool {
 /// The other devices of the account that announce themselves on the network, with an
 /// address to reach each. This device and its older enrollments are left out.
 ///
-/// A device that joined again has an entry per join, all still authorized. It serves under
-/// its current id only (the last of its entries, the most recent enrollment), so it is
-/// offered once, under that one: a pull asked of an older id would drop every lane it
-/// receives as foreign.
+/// A device that joined again has an entry per join, all still authorized, whatever name it
+/// carried each time. It serves under its current id only (the last of its entries, the
+/// most recent enrollment: [`DeviceRegistry::current_entry_for_keys`], the rule the serving
+/// side answers by), so it is offered once, under that one: a pull asked of an older id
+/// would drop every lane it receives as foreign. Unlike the list shown to the user, which
+/// keeps apart two entries that share a key but not a name (a migrated device) when unsure,
+/// the network cannot tell them apart: the serving side answers by keys alone.
 pub fn devices_seen(
     registry: &DeviceRegistry,
     own_device_id: &str,
     seen: &[DiscoveredPeer],
 ) -> Vec<SeenDevice> {
-    let own = registry.device_group_ids(own_device_id);
-    group_same_devices(&registry.devices)
-        .into_iter()
-        .filter_map(|group| group.last().copied())
-        .filter(|entry| !own.contains(&entry.device_id))
+    let own_keys = registry
+        .device(own_device_id)
+        .map(|d| (d.ed25519_pk, d.x25519_pk));
+    registry
+        .devices
+        .iter()
+        .filter(|entry| {
+            registry
+                .current_entry_for_keys(&entry.ed25519_pk, &entry.x25519_pk)
+                .is_some_and(|current| current.device_id == entry.device_id)
+        })
+        .filter(|entry| own_keys != Some((entry.ed25519_pk, entry.x25519_pk)))
         .filter_map(|entry| {
             let url = seen
                 .iter()
@@ -267,6 +277,8 @@ mod tests {
     fn a_device_that_joined_again_is_offered_once_by_its_latest_id() {
         let (me, other, twin) = (identity(), identity(), identity());
         let registry = registry(vec![
+            // Renamed between two enrollments: still the one holding this key.
+            entry("dev-other-0", "Old phone", &other),
             entry("dev-other-1", "Phone", &other),
             entry("dev-me", "Mac", &me),
             // The same key under the same name: the same device, enrolled again.

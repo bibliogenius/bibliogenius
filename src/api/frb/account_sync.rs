@@ -1073,6 +1073,10 @@ async fn lan_peer(
         .ok_or_else(|| log_sync_failure("no device registry: nobody is authorized"))?;
     let seen =
         crate::services::account_lan_http::devices_seen(&registry, &session.device_id, on_network);
+    // A list drawn before the device joined again may still hold its older id.
+    let peer_device_id = registry
+        .current_id_of(peer_device_id)
+        .unwrap_or(peer_device_id);
     let Some(device) = seen.into_iter().find(|d| d.device_id == peer_device_id) else {
         return Ok(None);
     };
