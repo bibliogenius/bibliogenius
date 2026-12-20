@@ -20,7 +20,7 @@ use crate::infrastructure::cover_sync_state;
 use crate::models::book;
 use crate::services::account_lan_service::{CoverBatch, LanCovers};
 use crate::services::account_sync_engine::{
-    COVER_ENTITY_TYPE, CoverSink, CoverSource, OutboundCover, SyncError,
+    COVER_ENTITY_TYPE, CoverSink, CoverSource, OutboundCover, SyncError, cover_beats,
 };
 use crate::utils::cover_image;
 use crate::utils::cover_url;
@@ -412,6 +412,101 @@ pub async fn resolve_cover_origins(
     Ok(origins.len())
 }
 
+/// The last second (end of year 9999) a cover may be dated at. A date from a peer past it
+/// is a broken clock: following it would overflow a file time.
+const MAX_DATE_SECS: i64 = 253_402_300_799;
+
+/// Date the covers this device put on a book after the best one it received for that
+/// book, when the file's own time falls before it.
+///
+/// A photo is dated by its file. A device whose clock runs behind replaces a cover it
+/// received with one dated before it: every other device refuses the newer photo by the
+/// rule, and this one keeps it, so the account shows two covers with no error. The photo
+/// the user has just put is the latest for them: its file is dated one second after the
+/// one it replaces, the same time that is then offered to the hub and to the local
+/// network. It also frees a book whose cover was dated in the future by a clock ahead,
+/// which nobody could replace. Returns how many files were redated.
+///
+/// Run before the covers are read to be pushed or served. Floors under this device's own
+/// id are its own push read back, not a cover received.
+pub async fn date_covers_after_received(
+    db: &DatabaseConnection,
+    covers_dir: &std::path::Path,
+    bundle: &crate::crypto::account_keys::AccountKeyBundle,
+    account_id: &str,
+    own_device_id: &str,
+) -> Result<usize, SyncError> {
+    use sea_orm::{ConnectionTrait, Statement};
+
+    let rows = cover_rows(db).await?;
+    let received = cover_sync_state::received_mtimes(db)
+        .await
+        .map_err(|e| SyncError::State(format!("load received covers: {e}")))?;
+    let dir = covers_dir.to_path_buf();
+    let authored: Vec<LocalCover> = tokio::task::spawn_blocking(move || local_covers(rows, &dir))
+        .await
+        .map_err(|e| SyncError::State(format!("cover scan task: {e}")))?
+        .into_iter()
+        .filter(|c| cover_sync_state::serves(&received, &c.uuid, c.mtime))
+        .collect();
+    if authored.is_empty() {
+        return Ok(0);
+    }
+
+    // The best floor under another device, per lane: the cover this device holds from the
+    // account.
+    let floors = db
+        .query_all(Statement::from_sql_and_values(
+            db.get_database_backend(),
+            "SELECT opaque_id, last_hlc, device_id FROM account_lane_hlc \
+             WHERE account_id = ? AND device_id <> ?",
+            [account_id.into(), own_device_id.into()],
+        ))
+        .await
+        .map_err(|e| SyncError::State(format!("read lane floors: {e}")))?;
+    let mut best: std::collections::HashMap<String, (i64, String)> =
+        std::collections::HashMap::new();
+    for row in &floors {
+        let read = |e: sea_orm::DbErr| SyncError::State(format!("read lane floors: {e}"));
+        let lane: String = row.try_get("", "opaque_id").map_err(read)?;
+        let hlc: i64 = row.try_get("", "last_hlc").map_err(read)?;
+        let device: String = row.try_get("", "device_id").map_err(read)?;
+        let entry = best.entry(lane).or_insert((hlc, device.clone()));
+        if (hlc, device.as_str()) > (entry.0, entry.1.as_str()) {
+            *entry = (hlc, device);
+        }
+    }
+
+    let mut redate = Vec::new();
+    for cover in authored {
+        let lane = bundle.opaque_id_b64(COVER_ENTITY_TYPE, &cover.uuid);
+        if let Some((held_hlc, held_device)) = best.get(&lane)
+            && cover_beats(*held_hlc, held_device, cover.mtime, own_device_id)
+        {
+            if *held_hlc > MAX_DATE_SECS {
+                tracing::warn!(book = %cover.uuid, "the cover held is dated past any clock; not dated after it");
+                continue;
+            }
+            redate.push((cover.path, *held_hlc + 1));
+        }
+    }
+    let count = redate.len();
+    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        for (path, secs) in redate {
+            let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs.max(0) as u64);
+            std::fs::File::options()
+                .write(true)
+                .open(&path)?
+                .set_modified(at)?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| SyncError::State(format!("cover redate task: {e}")))?
+    .map_err(|e| SyncError::State(format!("redate a cover: {e}")))?;
+    Ok(count)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -709,6 +804,83 @@ mod tests {
                 .unwrap(),
             0
         );
+    }
+
+    /// A clock that runs behind dates the photo the user just put before the cover they
+    /// received: left so, every other device refuses it and this one alone shows it.
+    #[tokio::test]
+    async fn a_photo_dated_before_the_cover_received_for_its_book_is_dated_just_after() {
+        use crate::crypto::account_keys::AccountKeyBundle;
+        use crate::services::account_sync_engine::{DbSyncStateStore, SyncStateStore};
+
+        let db = db().await;
+        let dir = std::env::temp_dir().join(format!("bg_cover_redate_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bundle = AccountKeyBundle::generate();
+        let store = DbSyncStateStore::new(db.clone());
+        let mut own = std::collections::HashMap::new();
+        for uuid in [
+            "behind", "ahead", "tie-lost", "tie-won", "received", "no-floor", "echo", "extreme",
+        ] {
+            own.insert(
+                uuid,
+                add_book(&db, &dir, uuid, &format!("{uuid}.jpg"), true).await,
+            );
+        }
+        let now = own["behind"];
+        // A cover received after this one was put, from a device whose clock is ahead.
+        let floor = |uuid: &'static str, device: &'static str, hlc: i64| {
+            let lane = bundle.opaque_id_b64("cover", uuid);
+            let store = &store;
+            async move {
+                store
+                    .set_lane_hlc("acct-1", &lane, device, hlc)
+                    .await
+                    .unwrap()
+            }
+        };
+        floor("behind", "devB", now + 500).await;
+        // The photo is the more recent: it is left as it is.
+        floor("ahead", "devB", now - 500).await;
+        // The same second: the greater device id wins, and this device's id is smaller.
+        floor("tie-lost", "devZ", now).await;
+        floor("tie-won", "dev0", now).await;
+        // The cover this device holds IS the received one: nothing of its own to date.
+        cover_sync_state::mark_received(&db, "received", own["received"])
+            .await
+            .unwrap();
+        floor("received", "devB", now + 500).await;
+        // Its own push read back is not a reception.
+        floor("echo", "devA", now + 500).await;
+        // A date no clock reaches: the lane is read, the file is not dated after it.
+        floor("extreme", "devB", i64::MAX).await;
+
+        let redated = date_covers_after_received(&db, &dir, &bundle, "acct-1", "devA")
+            .await
+            .unwrap();
+
+        let mtime = |uuid: &str| {
+            std::fs::metadata(dir.join(format!("{uuid}.jpg")))
+                .unwrap()
+                .modified()
+                .unwrap()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64
+        };
+        assert_eq!(redated, 2);
+        assert_eq!(mtime("behind"), now + 501);
+        assert_eq!(mtime("tie-lost"), now + 1);
+        for kept in [
+            "ahead", "tie-won", "received", "no-floor", "echo", "extreme",
+        ] {
+            assert_eq!(mtime(kept), own[kept], "{kept} is left as it was");
+        }
+        // And the cover it now offers is the one that beats the one received.
+        let lan = DbLanCovers::new(db, dir.clone()).authored().await.unwrap();
+        assert!(lan.contains(&("behind".to_string(), now + 501)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A book with a cover value, and its file when `file` is true.

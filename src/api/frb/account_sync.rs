@@ -164,6 +164,68 @@ async fn restore_account_session(
     })
 }
 
+/// Date the covers put on this device after the one received for the same book, before the
+/// covers are read to be pushed or served. Best-effort: a failure is logged and the covers
+/// keep the time of their files.
+#[cfg(feature = "account_sync")]
+async fn date_own_covers(
+    db: &DatabaseConnection,
+    covers_dir: &std::path::Path,
+    bundle: &crate::crypto::account_keys::AccountKeyBundle,
+    account_id: &str,
+    device_id: &str,
+) {
+    if let Err(e) = crate::services::cover_sync::date_covers_after_received(
+        db, covers_dir, bundle, account_id, device_id,
+    )
+    .await
+    {
+        tracing::warn!(error = %e, "could not date the covers put on this device");
+    }
+}
+
+/// The covers this device serves, dated before the list of them is read: once per exchange,
+/// and only for a sender the registry has already named, not on every request that reaches
+/// the gate.
+#[cfg(feature = "account_sync")]
+struct DatingCovers<'a> {
+    inner: &'a crate::services::cover_sync::DbLanCovers,
+    db: &'a DatabaseConnection,
+    covers_dir: &'a std::path::Path,
+    bundle: &'a crate::crypto::account_keys::AccountKeyBundle,
+    account_id: &'a str,
+    device_id: &'a str,
+}
+
+#[cfg(feature = "account_sync")]
+#[async_trait::async_trait]
+impl crate::services::account_lan_service::LanCovers for DatingCovers<'_> {
+    async fn authored(
+        &self,
+    ) -> Result<Vec<(String, i64)>, crate::services::account_sync_engine::SyncError> {
+        date_own_covers(
+            self.db,
+            self.covers_dir,
+            self.bundle,
+            self.account_id,
+            self.device_id,
+        )
+        .await;
+        self.inner.authored().await
+    }
+
+    async fn read(
+        &self,
+        book_uuids: &[String],
+        max_bytes: usize,
+    ) -> Result<
+        crate::services::account_lan_service::CoverBatch,
+        crate::services::account_sync_engine::SyncError,
+    > {
+        self.inner.read(book_uuids, max_bytes).await
+    }
+}
+
 /// Settle the origin of the older cover rows of this device. Best-effort: a failure is
 /// logged and the rows stay unresolved, which reads as authored; the next opening tries again.
 #[cfg(feature = "account_sync")]
@@ -532,6 +594,14 @@ pub async fn account_sync_now_ffi() -> Result<String, String> {
         // cover_url row but not the file. The covers directory is registered in
         // `init_backend`; without it (server binary) covers are not transported.
         let stats = if let Some(covers_dir) = covers_dir() {
+            date_own_covers(
+                db,
+                covers_dir,
+                &session.bundle,
+                &session.account_id,
+                &session.device_id,
+            )
+            .await;
             let cover_source =
                 crate::services::cover_sync::DbCoverSource::new(db.clone(), covers_dir.clone());
             let cover_sink =
@@ -818,7 +888,17 @@ async fn serve_account_lan_on<N: crate::services::crypto_service::NonceStore>(
         let db_covers = covers_dir.map(|dir| {
             crate::services::cover_sync::DbLanCovers::new(db.clone(), dir.to_path_buf())
         });
-        let covers: &dyn LanCovers = match &db_covers {
+        let dating = covers_dir
+            .zip(db_covers.as_ref())
+            .map(|(dir, inner)| DatingCovers {
+                inner,
+                db,
+                covers_dir: dir,
+                bundle: &open.bundle,
+                account_id: &open.account_id,
+                device_id: &open.device_id,
+            });
+        let covers: &dyn LanCovers = match &dating {
             Some(covers) => covers,
             None => &NoCovers,
         };
@@ -1126,6 +1206,16 @@ async fn lan_sync_report<'a, N: crate::services::crypto_service::NonceStore>(
     let state = crate::services::account_sync_engine::DbSyncStateStore::new(db.clone());
     // Custom covers are files: without the covers directory (the server binary) there are
     // none to take or to give.
+    if let Some(dir) = covers_dir {
+        date_own_covers(
+            db,
+            dir,
+            &session.bundle,
+            &session.account_id,
+            &session.device_id,
+        )
+        .await;
+    }
     let fs_sink = covers_dir
         .map(|dir| crate::services::cover_sync::FsCoverSink::new(db.clone(), dir.to_path_buf()));
     let own_covers = covers_dir
