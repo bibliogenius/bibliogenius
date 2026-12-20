@@ -1048,7 +1048,8 @@ pub async fn account_lan_sync_ffi(peer_device_id: String) -> Result<String, Stri
 /// `"all_up_to_date"` once it completed: `"peer":{"pulled":true}` when the other device
 /// confirmed its own pull, so `"all_up_to_date":true`; `"peer":{"pulled":false,"reason"}`
 /// when it answered busy (`busy`), could not (`peer_not_seen`, `restart_required`, ...), was
-/// asked too often (`rate_limited`) or did not answer (`no_answer`). Then only this device
+/// asked too often (`rate_limited`), pulled but had lanes it could not merge
+/// (`lanes_failed`) or did not answer (`no_answer`). Then only this device
 /// is up to date, and the other one's screen offers the pull in its turn.
 pub async fn account_lan_sync_both_ffi(peer_device_id: String) -> Result<String, String> {
     #[cfg(feature = "account_sync")]
@@ -1339,10 +1340,27 @@ impl<N: crate::services::crypto_service::NonceStore> crate::services::account_la
         )
         .await
         {
-            Ok(LanSync::Synced(_)) => Ok(()),
+            Ok(LanSync::Synced(report)) => pull_answer(&report),
             Ok(LanSync::NotSynced(reason)) => Err(reason.to_string()),
             Err(_) => Err("failed".to_string()),
         }
+    }
+}
+
+/// Whether an exchange report says every lane the peer served was merged: a lane the engine
+/// refused is queued for retry, not lost, but the device is not up to date with the peer yet.
+#[cfg(feature = "account_sync")]
+fn nothing_failed(report: &serde_json::Value) -> bool {
+    report["failed"].as_u64().unwrap_or(0) == 0
+}
+
+/// What this device answers the peer that asked it to pull, once its pull is over.
+#[cfg(feature = "account_sync")]
+fn pull_answer(report: &serde_json::Value) -> Result<(), String> {
+    if nothing_failed(report) {
+        Ok(())
+    } else {
+        Err("lanes_failed".to_string())
     }
 }
 
@@ -1416,7 +1434,7 @@ async fn lan_sync_both<'a, N: crate::services::crypto_service::NonceStore>(
     };
     let pulled = reason.is_none();
     out["peer"] = serde_json::json!({ "pulled": pulled, "reason": reason });
-    out["all_up_to_date"] = serde_json::json!(pulled);
+    out["all_up_to_date"] = serde_json::json!(pulled && nothing_failed(&out));
     Ok(out.to_string())
 }
 
@@ -2496,6 +2514,22 @@ mod account_lan_serving_tests {
             .await
             .unwrap();
         }
+    }
+
+    /// "Everything is up to date" is said only when no lane failed, on either side: the
+    /// peer's own pull answers `lanes_failed` instead of `done` when one did.
+    #[test]
+    fn a_pull_with_failed_lanes_is_not_a_complete_one() {
+        let clean = serde_json::json!({ "synced": true, "failed": 0 });
+        let partial = serde_json::json!({ "synced": true, "failed": 2 });
+
+        assert!(super::nothing_failed(&clean));
+        assert!(!super::nothing_failed(&partial));
+        assert_eq!(super::pull_answer(&clean), Ok(()));
+        assert_eq!(
+            super::pull_answer(&partial),
+            Err("lanes_failed".to_string())
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
