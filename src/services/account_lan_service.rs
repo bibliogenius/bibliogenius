@@ -660,6 +660,9 @@ pub async fn handle<N: NonceStore>(
             (sender.clone(), message.clone())
         }
     };
+    // The answer carries the id of the request it answers, so that nobody between the two
+    // devices can keep one back and give it for a later request.
+    let request_id = message.message_id.clone();
     // Registry devices get these two message types and nothing else of the endpoint.
     let (reply_type, payload) = match message.message_type.as_str() {
         LANES_REQUEST => {
@@ -718,7 +721,7 @@ pub async fn handle<N: NonceStore>(
         payload,
         timestamp: chrono::Utc::now().timestamp(),
         message_id: uuid::Uuid::new_v4().to_string(),
-        correlation_id: None,
+        correlation_id: Some(request_id),
         reply_to_mailbox: None,
         reply_to_write_token: None,
     };

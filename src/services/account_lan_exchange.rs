@@ -110,6 +110,7 @@ impl<N: NonceStore> LanTransport for SealedTransport<'_, N> {
             reply_to_mailbox: None,
             reply_to_write_token: None,
         };
+        let request_id = message.message_id.clone();
         let envelope = self
             .crypto
             .seal(&self.peer.x25519_public, &message)
@@ -128,12 +129,24 @@ impl<N: NonceStore> LanTransport for SealedTransport<'_, N> {
                         opened.message_type
                     )));
                 }
+                check_answer_to(&opened, &request_id)?;
                 let response = serde_json::from_value(opened.payload)
                     .map_err(|e| SyncError::Encoding(format!("lanes response: {e}")))?;
                 Ok(LanReply::Answer(Box::new(response)))
             }
         }
     }
+}
+
+/// The answer is to the request just sent, not to an earlier one kept back and given now:
+/// sealed by the right device and not yet seen, it would open all the same.
+fn check_answer_to(answer: &ClearMessage, request_id: &str) -> Result<(), SyncError> {
+    if answer.correlation_id.as_deref() == Some(request_id) {
+        return Ok(());
+    }
+    Err(SyncError::Transport(
+        "the peer's answer is not to this request".to_string(),
+    ))
 }
 
 /// What the peer answered when this device asked it to pull (the second half of a tap).
@@ -169,6 +182,7 @@ pub async fn ask_to_pull<N: NonceStore>(
         reply_to_mailbox: None,
         reply_to_write_token: None,
     };
+    let request_id = message.message_id.clone();
     let envelope = crypto
         .seal(&peer.x25519_public, &message)
         .map_err(|e| SyncError::Crypto(e.to_string()))?;
@@ -185,6 +199,7 @@ pub async fn ask_to_pull<N: NonceStore>(
             opened.message_type
         )));
     }
+    check_answer_to(&opened, &request_id)?;
     let response: PullResponse = serde_json::from_value(opened.payload)
         .map_err(|e| SyncError::Encoding(format!("pull response: {e}")))?;
     Ok(match response.status {
@@ -1570,6 +1585,86 @@ mod tests {
             ask_to_pull(&requester, &w.server_peer(), &impostor).await,
             Err(SyncError::Crypto(_))
         ));
+    }
+
+    /// Someone between the two devices keeps an answer back and gives it for the next
+    /// request: sealed by the right device and not yet seen, it opens, but it answers
+    /// another question.
+    struct Holding<'a> {
+        inner: &'a InProcess<'a>,
+        held: Mutex<Option<EncryptedEnvelope>>,
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl Deliver for Holding<'_> {
+        async fn deliver(&self, envelope: &EncryptedEnvelope) -> Result<Delivered, SyncError> {
+            let answer = self.inner.deliver(envelope).await?;
+            let Delivered::Envelope(answer) = answer else {
+                return Ok(answer);
+            };
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                *self.held.lock().unwrap() = Some(answer);
+                return Ok(Delivered::Busy);
+            }
+            Ok(Delivered::Envelope(
+                self.held.lock().unwrap().take().unwrap(),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_held_back_does_not_confirm_the_next_pull_request() {
+        let w = World::new().await;
+        let engine = PagingEngine::new(7, vec![], 10);
+        let pull = recorder(Ok(()));
+        let mut server = w.server(&engine, &NoCovers);
+        server.server.pull_back = &pull;
+        let holding = Holding {
+            inner: &server,
+            held: Mutex::new(None),
+            calls: AtomicUsize::new(0),
+        };
+        let requester = w.requester_crypto();
+
+        assert_eq!(
+            ask_to_pull(&requester, &w.server_peer(), &holding)
+                .await
+                .unwrap(),
+            PeerPull::Busy
+        );
+        let replayed = ask_to_pull(&requester, &w.server_peer(), &holding).await;
+
+        assert!(
+            matches!(replayed, Err(SyncError::Transport(_))),
+            "got {replayed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_page_held_back_is_not_taken_for_the_answer_to_the_next_request() {
+        let w = World::new().await;
+        let peer = PagingEngine::new(7, five_books(), 2);
+        let server = w.server(&peer, &NoCovers);
+        let holding = Holding {
+            inner: &server,
+            held: Mutex::new(None),
+            calls: AtomicUsize::new(0),
+        };
+        let (mine, sink) = (RecordingEngine::default(), RecordingSink::default());
+        let crypto = w.requester_crypto();
+        let transport = SealedTransport::new(&crypto, w.server_peer(), &holding);
+
+        let outcome = w
+            .requester(&mine, &sink, &NoCovers)
+            .exchange(&transport, SERVER)
+            .await;
+
+        assert!(
+            matches!(outcome, Err(SyncError::Transport(_))),
+            "got {outcome:?}"
+        );
+        assert!(mine.applied_uuids().is_empty());
     }
 
     // -- waiting ------------------------------------------------------------
