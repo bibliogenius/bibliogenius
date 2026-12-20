@@ -322,13 +322,28 @@ impl CoverSink for FsCoverSink {
         .await
         .map_err(|e| SyncError::State(format!("cover write task: {e}")))?
         .map_err(|e| SyncError::State(format!("write cover {book_uuid}: {e}")))?;
+        let before = cover_sync_state::row_of(&self.db, book_uuid)
+            .await
+            .map_err(|e| SyncError::State(format!("read the cover note {book_uuid}: {e}")))?;
         cover_sync_state::mark_received(&self.db, book_uuid, written_mtime)
             .await
             .map_err(|e| SyncError::State(format!("record received cover {book_uuid}: {e}")))?;
-        tokio::task::spawn_blocking(move || std::fs::rename(&tmp_path, &final_path))
-            .await
-            .map_err(|e| SyncError::State(format!("cover write task: {e}")))?
-            .map_err(|e| SyncError::State(format!("write cover {book_uuid}: {e}")))?;
+        let cleanup = tmp_path.clone();
+        let placed = tokio::task::spawn_blocking(move || {
+            std::fs::rename(&tmp_path, &final_path).inspect_err(|_| {
+                let _ = std::fs::remove_file(&cleanup);
+            })
+        })
+        .await
+        .map_err(|e| SyncError::State(format!("cover write task: {e}")))?;
+        if let Err(e) = placed {
+            // The file still on disk is not the one the note describes: without this it
+            // would read as a photo the user put there.
+            if let Err(undo) = cover_sync_state::restore_row(&self.db, book_uuid, before).await {
+                tracing::warn!(book = %book_uuid, error = %undo, "could not undo the note of a cover that was not put in place");
+            }
+            return Err(SyncError::State(format!("write cover {book_uuid}: {e}")));
+        }
         Ok(())
     }
 
@@ -672,34 +687,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A stop between putting the file in place and recording it as received would leave
-    /// a cover that reads as the user's own, dated by the time it was received, and it
-    /// would then beat any genuinely more recent cover of another device. So the row comes
-    /// first: a rename keeps the file's time, and the row is written with the time the file
-    /// will have.
-    #[tokio::test]
-    async fn the_cover_is_recorded_as_received_before_it_is_put_in_place() {
-        let db = db().await;
-        let dir = std::env::temp_dir().join(format!("bg_cover_order_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        // The rename fails: a folder stands where the file would go.
-        std::fs::create_dir_all(dir.join("book-o.jpg")).unwrap();
-        std::fs::write(dir.join("book-o.jpg").join("keep"), b"x").unwrap();
-        let sink = FsCoverSink::new(db.clone(), dir.clone());
-
-        assert!(sink.write_cover("book-o", b"JPEGDATA", 42).await.is_err());
-
-        let written = file_mtime(&dir.join("book-o.jpg.tmp")).expect("the temp file was written");
-        assert_eq!(
-            cover_sync_state::received_mtime(&db, "book-o")
-                .await
-                .unwrap(),
-            Some(written),
-            "recorded before the rename, with the time the file keeps through it"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     #[tokio::test]
     async fn the_sink_dates_only_a_cover_put_on_the_device_by_its_file() {
         let db = db().await;
@@ -808,6 +795,48 @@ mod tests {
 
     /// A clock that runs behind dates the photo the user just put before the cover they
     /// received: left so, every other device refuses it and this one alone shows it.
+    /// The note "received" is written before the file is put in place, so that a stop in
+    /// between never leaves a received cover reading as the user's own. When putting the file
+    /// in place fails, the note goes back to what it was: the cover still on disk is not the
+    /// one the note describes.
+    #[tokio::test]
+    async fn a_cover_that_could_not_be_put_in_place_leaves_the_note_as_it_was() {
+        let db = db().await;
+        let dir = std::env::temp_dir().join(format!("bg_cover_inplace_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sink = FsCoverSink::new(db.clone(), dir.clone());
+        // An earlier reception, then something in the way of the file.
+        cover_sync_state::mark_received(&db, "book-x", 1234)
+            .await
+            .unwrap();
+        std::fs::create_dir_all(dir.join("book-x.jpg")).unwrap();
+        std::fs::write(dir.join("book-x.jpg").join("in-the-way"), b"x").unwrap();
+        // A book with no earlier reception.
+        std::fs::create_dir_all(dir.join("book-y.jpg")).unwrap();
+        std::fs::write(dir.join("book-y.jpg").join("in-the-way"), b"x").unwrap();
+
+        assert!(sink.write_cover("book-x", b"JPEG", 1).await.is_err());
+        assert!(sink.write_cover("book-y", b"JPEG", 1).await.is_err());
+
+        assert_eq!(
+            cover_sync_state::received_mtime(&db, "book-x")
+                .await
+                .unwrap(),
+            Some(1234),
+            "the earlier note is back"
+        );
+        assert_eq!(
+            cover_sync_state::received_mtime(&db, "book-y")
+                .await
+                .unwrap(),
+            None,
+            "a cover never received has no note"
+        );
+        assert!(!dir.join("book-x.jpg.tmp").exists(), "no temp file left");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn a_photo_dated_before_the_cover_received_for_its_book_is_dated_just_after() {
         use crate::crypto::account_keys::AccountKeyBundle;

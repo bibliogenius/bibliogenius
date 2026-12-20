@@ -90,6 +90,49 @@ pub async fn mark_received(
     Ok(())
 }
 
+/// A row of the table as it stands: `(file_mtime, received)`, `None` when the book has none.
+/// With [`restore_row`], it lets a writer undo its own record when the file it described
+/// could not be put in place.
+pub async fn row_of(
+    db: &DatabaseConnection,
+    book_uuid: &str,
+) -> Result<Option<(i64, Option<i64>)>, DbErr> {
+    let row = db
+        .query_one(Statement::from_sql_and_values(
+            db.get_database_backend(),
+            "SELECT file_mtime, received FROM cover_sync_state WHERE book_uuid = ?",
+            [book_uuid.into()],
+        ))
+        .await?;
+    row.map(|r| Ok((r.try_get("", "file_mtime")?, r.try_get("", "received")?)))
+        .transpose()
+}
+
+/// Put a row back as [`row_of`] read it; `None` removes it.
+pub async fn restore_row(
+    db: &DatabaseConnection,
+    book_uuid: &str,
+    row: Option<(i64, Option<i64>)>,
+) -> Result<(), DbErr> {
+    let backend = db.get_database_backend();
+    let statement = match row {
+        None => Statement::from_sql_and_values(
+            backend,
+            "DELETE FROM cover_sync_state WHERE book_uuid = ?",
+            [book_uuid.into()],
+        ),
+        Some((file_mtime, received)) => Statement::from_sql_and_values(
+            backend,
+            "INSERT INTO cover_sync_state (book_uuid, file_mtime, received) VALUES (?, ?, ?) \
+             ON CONFLICT(book_uuid) DO UPDATE SET \
+             file_mtime = excluded.file_mtime, received = excluded.received",
+            [book_uuid.into(), file_mtime.into(), received.into()],
+        ),
+    };
+    db.execute(statement).await?;
+    Ok(())
+}
+
 /// The covers this device holds BECAUSE another device sent them, as
 /// `book_uuid -> file_mtime`. A cover is this device's to serve unless it is here
 /// and the file still has this mtime: a file touched since (the user replaced the
