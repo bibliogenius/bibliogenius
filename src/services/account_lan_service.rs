@@ -528,7 +528,7 @@ pub struct LanServer<'a> {
 /// A cursor is what the requester kept from an earlier answer, or nothing. Anything else
 /// is refused before it reaches a query: a negative version, a table name or a key
 /// longer than any real one.
-fn cursor_is_sane(cursor: &ChangeCursor) -> bool {
+pub(crate) fn cursor_is_sane(cursor: &ChangeCursor) -> bool {
     cursor.version >= 0
         && cursor.last.as_ref().is_none_or(|(table, key)| {
             table.len() <= MAX_CURSOR_TABLE_BYTES && key.len() <= MAX_CURSOR_KEY_BYTES

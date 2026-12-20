@@ -29,7 +29,7 @@ use crate::crypto::envelope::{ClearMessage, EncryptedEnvelope};
 use crate::services::account_lan_service::{
     LANES_REQUEST, LANES_RESPONSE, LanCovers, LanesPart, LanesRequest, LanesResponse, LanesStatus,
     MAX_COVERS_PER_REQUEST, PULL_REQUEST, PULL_RESPONSE, PullResponse, PullStatus, WireLane,
-    peer_info_of,
+    cursor_is_sane, peer_info_of,
 };
 use crate::services::account_sync_client::{LanePull, decode_blob_standard};
 use crate::services::account_sync_engine::{
@@ -328,7 +328,16 @@ impl LanExchange<'_> {
             .state
             .peer_cursor(self.account_id, peer_device_id)
             .await?;
-        let mut cursor = ChangeCursor::after_version(stored.row_version);
+        // A copy that stopped half-way starts again at the position kept after its last
+        // page applied; otherwise, after the last version received in full.
+        let mut cursor = match self
+            .state
+            .peer_resume(self.account_id, peer_device_id)
+            .await?
+        {
+            Some(resume) => resume,
+            None => ChangeCursor::after_version(stored.row_version),
+        };
         let complete_version = loop {
             out.pages += 1;
             if out.pages > MAX_ROW_PAGES {
@@ -359,6 +368,8 @@ impl LanExchange<'_> {
                 &mut out,
             )
             .await?;
+            // A page with a dropped lane is not received: the position stays before it.
+            self.refuse_dropped_lanes(&out)?;
             match response.next {
                 Some(next) => {
                     // A peer that hands back the position it was given would have this
@@ -368,16 +379,27 @@ impl LanExchange<'_> {
                             "the peer did not move its cursor".to_string(),
                         ));
                     }
+                    // The position is kept and sent back: one the peer would refuse
+                    // would fail every exchange after this one.
+                    if !cursor_is_sane(&next) {
+                        return Err(SyncError::Transport(
+                            "the peer sent a cursor out of bounds".to_string(),
+                        ));
+                    }
                     cursor = next;
+                    // Once the page is applied: a copy that stops from here on is not
+                    // read again from its first page.
+                    self.state
+                        .set_peer_resume(self.account_id, peer_device_id, Some(&cursor))
+                        .await?;
                 }
                 None => break response.db_version,
             }
         };
-        // What was dropped was not received: the walk would be recorded as complete and
-        // never read again. The lanes applied stay (the floors spare them next time).
-        self.refuse_dropped_lanes(&out)?;
-        // Only now, with the whole walk applied: an interrupted copy starts that version
-        // again, and the floors drop the lanes already applied.
+        // Only now, with the whole walk applied, is the version recorded as received in
+        // full (and the position of the walk forgotten, as the cursor is written). Before
+        // that an interrupted copy resumes at its last page; the floors drop the lanes of
+        // the page that was being applied when it stopped.
         self.state
             .set_peer_cursor(
                 self.account_id,
@@ -970,6 +992,7 @@ mod tests {
             "CREATE TABLE account_peer_cursor (account_id TEXT NOT NULL, \
              peer_device_id TEXT NOT NULL, row_version INTEGER NOT NULL DEFAULT 0, \
              cover_hlc INTEGER NOT NULL DEFAULT 0, updated_at TEXT, \
+             resume_version INTEGER, resume_table TEXT, resume_key BLOB, \
              PRIMARY KEY (account_id, peer_device_id))",
         ] {
             db.execute(Statement::from_string(
@@ -1200,9 +1223,61 @@ mod tests {
 
         assert_eq!(
             rest.rows_applied, 3,
-            "the two already applied are skipped by their floors"
+            "the copy resumes after the first page: the two applied are not asked for again"
         );
         assert_eq!(mine.applied_uuids(), ["b1", "b2", "b3", "b4", "b5"]);
+        assert_eq!(
+            w.requester_state
+                .peer_cursor(ACCOUNT, SERVER)
+                .await
+                .unwrap()
+                .row_version,
+            7
+        );
+    }
+
+    /// A copy that does not end in one go is not read again from its first page: the
+    /// position after each page applied is kept, and the next exchange starts there.
+    #[tokio::test]
+    async fn an_interrupted_copy_resumes_where_it_stopped() {
+        let w = World::new().await;
+        let peer = PagingEngine::new(7, five_books(), 2);
+        let server = w.server(&peer, &NoCovers);
+        let (mine, sink) = (RecordingEngine::default(), RecordingSink::default());
+
+        server.fail_after.store(1, Ordering::SeqCst);
+        assert!(w.run(&server, &mine, &sink, &NoCovers).await.is_err());
+        let left = w
+            .requester_state
+            .peer_resume(ACCOUNT, SERVER)
+            .await
+            .unwrap()
+            .expect("the position after the first page");
+        assert_eq!(
+            w.requester_state
+                .peer_cursor(ACCOUNT, SERVER)
+                .await
+                .unwrap()
+                .row_version,
+            0,
+            "the version is still not complete"
+        );
+
+        server.fail_after.store(usize::MAX, Ordering::SeqCst);
+        let asked_before = peer.asked().len();
+        let rest = w.run(&server, &mine, &sink, &NoCovers).await.unwrap();
+
+        assert_eq!(peer.asked()[asked_before], left, "starts where it stopped");
+        assert_eq!((rest.pages, rest.rows_applied), (2, 3));
+        assert_eq!(mine.applied_uuids(), ["b1", "b2", "b3", "b4", "b5"]);
+        assert_eq!(
+            w.requester_state
+                .peer_resume(ACCOUNT, SERVER)
+                .await
+                .unwrap(),
+            None,
+            "a complete walk leaves no position"
+        );
         assert_eq!(
             w.requester_state
                 .peer_cursor(ACCOUNT, SERVER)
@@ -1310,6 +1385,7 @@ mod tests {
         .unwrap();
         let script = Scripted::new(vec![ok(|r| {
             r.db_version = 5;
+            r.next = Some(ChangeCursor::after_version(3));
             r.lanes = vec![WireLane {
                 opaque_id: forged.opaque_id,
                 device_id: "dev-third".to_string(),
@@ -1337,6 +1413,48 @@ mod tests {
                 .row_version,
             0,
             "the cursor stays where it was"
+        );
+        assert_eq!(
+            w.requester_state
+                .peer_resume(ACCOUNT, SERVER)
+                .await
+                .unwrap(),
+            None,
+            "nor does the position move past a page that was dropped"
+        );
+    }
+
+    /// The position kept is sent back to the peer on the next exchange, and the peer
+    /// refuses one outside its bounds: one such answer, kept, would fail every exchange
+    /// after it. It is refused here, before anything is written.
+    #[tokio::test]
+    async fn a_position_the_peer_would_refuse_is_not_kept() {
+        let w = World::new().await;
+        let script = Scripted::new(vec![ok(|r| {
+            r.db_version = 5;
+            // Far past the longest key a real entity has.
+            r.next = Some(ChangeCursor {
+                version: 3,
+                last: Some(("books".to_string(), vec![0; 100_000])),
+            });
+        })]);
+        let (mine, sink) = (RecordingEngine::default(), RecordingSink::default());
+
+        let outcome = w
+            .requester(&mine, &sink, &NoCovers)
+            .exchange(&script, SERVER)
+            .await;
+
+        assert!(
+            matches!(outcome, Err(SyncError::Transport(_))),
+            "got {outcome:?}"
+        );
+        assert_eq!(
+            w.requester_state
+                .peer_resume(ACCOUNT, SERVER)
+                .await
+                .unwrap(),
+            None
         );
     }
 

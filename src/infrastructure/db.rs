@@ -2840,6 +2840,30 @@ pub async fn run_migrations(db: &DatabaseConnection) -> Result<(), DbErr> {
         .await?;
     }
 
+    // Migration 111, third change: where a copy of a peer's rows was left
+    // (ADR-075, the first copy of a large library). The rows of a peer are walked in
+    // pages, and `row_version` only says "received in full up to here": a copy that
+    // stops half-way, a first one on a phone above all, started again from its first
+    // page. The position after the last page applied is kept in these three columns,
+    // the packed `ChangeCursor` (`resume_version`, and the last entity served at that
+    // version as `resume_table` and `resume_key`, both NULL when the version was
+    // served in full). All NULL = no copy in flight. Cleared when a walk ends, with
+    // the rest of the row at a reset. Device-local like the table, not a CRR,
+    // additive.
+    for (column, kind) in [
+        ("resume_version", "INTEGER"),
+        ("resume_table", "TEXT"),
+        ("resume_key", "BLOB"),
+    ] {
+        if !table_has_column(db, "account_peer_cursor", column).await? {
+            db.execute(Statement::from_string(
+                db.get_database_backend(),
+                format!("ALTER TABLE account_peer_cursor ADD COLUMN {column} {kind}"),
+            ))
+            .await?;
+        }
+    }
+
     Ok(())
 }
 
@@ -4571,6 +4595,50 @@ mod tests {
         assert_eq!(
             SCHEMA_VERSION, highest,
             "a migration was added without bumping SCHEMA_VERSION"
+        );
+    }
+
+    // --- Migration 111: where a copy of a peer's rows was left ---
+
+    // The three columns exist after the chain, and running it again neither fails nor
+    // wipes a position kept in them.
+    #[tokio::test]
+    async fn account_peer_cursor_gets_its_resume_columns_once_and_keeps_them() {
+        let db = init_db("sqlite::memory:").await.expect("init db");
+        for column in ["resume_version", "resume_table", "resume_key"] {
+            assert!(
+                table_has_column(&db, "account_peer_cursor", column)
+                    .await
+                    .expect("table_has_column"),
+                "{column}"
+            );
+        }
+        db.execute(Statement::from_string(
+            db.get_database_backend(),
+            "INSERT INTO account_peer_cursor \
+             (account_id, peer_device_id, resume_version, resume_table, resume_key) \
+             VALUES ('acc', 'dev', 9, 'books', x'0102')"
+                .to_owned(),
+        ))
+        .await
+        .expect("insert row");
+
+        run_migrations(&db).await.expect("second run");
+
+        let row = db
+            .query_one(Statement::from_string(
+                db.get_database_backend(),
+                "SELECT resume_version, resume_table, resume_key FROM account_peer_cursor"
+                    .to_owned(),
+            ))
+            .await
+            .expect("select")
+            .expect("row");
+        assert_eq!(row.try_get::<i64>("", "resume_version").unwrap(), 9);
+        assert_eq!(row.try_get::<String>("", "resume_table").unwrap(), "books");
+        assert_eq!(
+            row.try_get::<Vec<u8>>("", "resume_key").unwrap(),
+            vec![1, 2]
         );
     }
 

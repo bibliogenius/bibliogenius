@@ -494,12 +494,33 @@ pub trait SyncStateStore: Send + Sync {
         account_id: &str,
         peer_device_id: &str,
     ) -> std::result::Result<PeerCursor, SyncError>;
-    /// Record the cursor a peer returned, once the lanes it served are applied.
+    /// Record the cursor a peer returned, once the lanes it served are applied. A walk
+    /// that ends here leaves no position to resume from.
     async fn set_peer_cursor(
         &self,
         account_id: &str,
         peer_device_id: &str,
         cursor: PeerCursor,
+    ) -> std::result::Result<(), SyncError>;
+    /// Where a copy of `peer_device_id`'s rows was left, when it stopped before its last
+    /// page: the position after the last page applied. `None` = no copy in flight, the
+    /// next walk starts after the version `peer_cursor` holds.
+    async fn peer_resume(
+        &self,
+        account_id: &str,
+        peer_device_id: &str,
+    ) -> std::result::Result<Option<ChangeCursor>, SyncError>;
+    /// Keep the position of a copy in flight (`None` clears it), once the page before it
+    /// is applied. It leaves the version of `peer_cursor` alone: only a walk that ends
+    /// moves that ([`SyncStateStore::set_peer_cursor`] clears this one). The position
+    /// means "after this entity, in the order the serving side pages in": a change of
+    /// that order must clear the positions kept (as a change of the replicated tables
+    /// does, through [`SyncStateStore::reset_peer_cursors`]).
+    async fn set_peer_resume(
+        &self,
+        account_id: &str,
+        peer_device_id: &str,
+        cursor: Option<&ChangeCursor>,
     ) -> std::result::Result<(), SyncError>;
     /// Forget every peer cursor of the account, so the next exchange with each
     /// peer starts from the start. Paired with the hub cursor reset when the
@@ -1838,12 +1859,89 @@ impl SyncStateStore for DbSyncStateStore {
                  VALUES (?, ?, ?, ?, datetime('now')) \
                  ON CONFLICT(account_id, peer_device_id) DO UPDATE SET \
                  row_version = excluded.row_version, cover_hlc = excluded.cover_hlc, \
+                 resume_version = NULL, resume_table = NULL, resume_key = NULL, \
                  updated_at = datetime('now')",
                 [
                     account_id.into(),
                     peer_device_id.into(),
                     cursor.row_version.into(),
                     cursor.cover_hlc.into(),
+                ],
+            ))
+            .await
+            .map_err(|e| SyncError::State(e.to_string()))?;
+        Ok(())
+    }
+
+    async fn peer_resume(
+        &self,
+        account_id: &str,
+        peer_device_id: &str,
+    ) -> std::result::Result<Option<ChangeCursor>, SyncError> {
+        let row = self
+            .db
+            .query_one(Statement::from_sql_and_values(
+                self.db.get_database_backend(),
+                "SELECT resume_version, resume_table, resume_key FROM account_peer_cursor \
+                 WHERE account_id = ? AND peer_device_id = ?",
+                [account_id.into(), peer_device_id.into()],
+            ))
+            .await
+            .map_err(|e| SyncError::State(e.to_string()))?;
+        let Some(r) = row else {
+            return Ok(None);
+        };
+        let state = |e: sea_orm::DbErr| SyncError::State(e.to_string());
+        let Some(version) = r
+            .try_get::<Option<i64>>("", "resume_version")
+            .map_err(state)?
+        else {
+            return Ok(None);
+        };
+        let table = r
+            .try_get::<Option<String>>("", "resume_table")
+            .map_err(state)?;
+        let key = r
+            .try_get::<Option<Vec<u8>>>("", "resume_key")
+            .map_err(state)?;
+        Ok(Some(ChangeCursor {
+            version,
+            last: table.zip(key),
+        }))
+    }
+
+    async fn set_peer_resume(
+        &self,
+        account_id: &str,
+        peer_device_id: &str,
+        cursor: Option<&ChangeCursor>,
+    ) -> std::result::Result<(), SyncError> {
+        let (version, table, key) = match cursor {
+            Some(c) => (
+                Some(c.version),
+                c.last.as_ref().map(|(table, _)| table.clone()),
+                c.last.as_ref().map(|(_, key)| key.clone()),
+            ),
+            None => (None, None, None),
+        };
+        self.db
+            .execute(Statement::from_sql_and_values(
+                self.db.get_database_backend(),
+                "INSERT INTO account_peer_cursor \
+                 (account_id, peer_device_id, resume_version, resume_table, resume_key, \
+                  updated_at) \
+                 VALUES (?, ?, ?, ?, ?, datetime('now')) \
+                 ON CONFLICT(account_id, peer_device_id) DO UPDATE SET \
+                 resume_version = excluded.resume_version, \
+                 resume_table = excluded.resume_table, \
+                 resume_key = excluded.resume_key, \
+                 updated_at = datetime('now')",
+                [
+                    account_id.into(),
+                    peer_device_id.into(),
+                    version.into(),
+                    table.into(),
+                    key.into(),
                 ],
             ))
             .await
@@ -2076,6 +2174,8 @@ mod tests {
         pending: Mutex<Vec<(String, PendingLane)>>,
         // key: (account_id, peer_device_id) -> local-network cursor.
         peers: Mutex<HashMap<(String, String), PeerCursor>>,
+        // key: (account_id, peer_device_id) -> where a copy in flight stands.
+        resumes: Mutex<HashMap<(String, String), ChangeCursor>>,
     }
 
     #[async_trait]
@@ -2181,11 +2281,37 @@ mod tests {
             cursor: PeerCursor,
         ) -> std::result::Result<(), SyncError> {
             let key = (account_id.to_string(), peer_device_id.to_string());
+            self.resumes.lock().unwrap().remove(&key);
             self.peers.lock().unwrap().insert(key, cursor);
+            Ok(())
+        }
+        async fn peer_resume(
+            &self,
+            account_id: &str,
+            peer_device_id: &str,
+        ) -> std::result::Result<Option<ChangeCursor>, SyncError> {
+            let key = (account_id.to_string(), peer_device_id.to_string());
+            Ok(self.resumes.lock().unwrap().get(&key).cloned())
+        }
+        async fn set_peer_resume(
+            &self,
+            account_id: &str,
+            peer_device_id: &str,
+            cursor: Option<&ChangeCursor>,
+        ) -> std::result::Result<(), SyncError> {
+            let key = (account_id.to_string(), peer_device_id.to_string());
+            match cursor {
+                Some(c) => self.resumes.lock().unwrap().insert(key, c.clone()),
+                None => self.resumes.lock().unwrap().remove(&key),
+            };
             Ok(())
         }
         async fn reset_peer_cursors(&self, account_id: &str) -> std::result::Result<(), SyncError> {
             self.peers
+                .lock()
+                .unwrap()
+                .retain(|(acct, _), _| acct != account_id);
+            self.resumes
                 .lock()
                 .unwrap()
                 .retain(|(acct, _), _| acct != account_id);
@@ -3848,6 +3974,7 @@ mod tests {
              peer_device_id TEXT NOT NULL, \
              row_version INTEGER NOT NULL DEFAULT 0, \
              cover_hlc INTEGER NOT NULL DEFAULT 0, updated_at TEXT, \
+             resume_version INTEGER, resume_table TEXT, resume_key BLOB, \
              PRIMARY KEY (account_id, peer_device_id))"
                 .to_owned(),
         ))
@@ -3936,10 +4063,58 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(store.peer_cursor("acct-1", "devB").await.unwrap(), further);
+        // A copy in flight: the position is kept apart from the version the last complete
+        // walk reached, which it leaves alone.
+        let mid = ChangeCursor {
+            version: 9,
+            last: Some(("books".to_string(), vec![1, 2, 3])),
+        };
+        assert_eq!(store.peer_resume("acct-1", "devB").await.unwrap(), None);
+        store
+            .set_peer_resume("acct-1", "devB", Some(&mid))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.peer_resume("acct-1", "devB").await.unwrap(),
+            Some(mid.clone())
+        );
+        assert_eq!(store.peer_cursor("acct-1", "devB").await.unwrap(), further);
+        // A version served in full has no last entity.
+        let whole = ChangeCursor::after_version(11);
+        store
+            .set_peer_resume("acct-1", "devB", Some(&whole))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.peer_resume("acct-1", "devB").await.unwrap(),
+            Some(whole)
+        );
+        // A walk that ended clears it, so does an explicit `None`.
+        store
+            .set_peer_cursor("acct-1", "devB", further)
+            .await
+            .unwrap();
+        assert_eq!(store.peer_resume("acct-1", "devB").await.unwrap(), None);
+        store
+            .set_peer_resume("acct-1", "devB", Some(&mid))
+            .await
+            .unwrap();
+        store.set_peer_resume("acct-1", "devB", None).await.unwrap();
+        assert_eq!(store.peer_resume("acct-1", "devB").await.unwrap(), None);
+        assert_eq!(store.peer_cursor("acct-1", "devB").await.unwrap(), further);
+        store
+            .set_peer_resume("acct-1", "devB", Some(&mid))
+            .await
+            .unwrap();
         store.set_peer_cursor("acct-1", "devC", at_b).await.unwrap();
         store.set_peer_cursor("acct-2", "devB", at_b).await.unwrap();
         assert_eq!(store.peer_cursor("acct-1", "devC").await.unwrap(), at_b);
         store.reset_peer_cursors("acct-1").await.unwrap();
+        assert_eq!(
+            store.peer_resume("acct-1", "devB").await.unwrap(),
+            None,
+            "a reset forgets the position too"
+        );
         assert_eq!(
             store.peer_cursor("acct-1", "devB").await.unwrap(),
             PeerCursor::default()
