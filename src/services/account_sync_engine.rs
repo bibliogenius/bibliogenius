@@ -1610,8 +1610,15 @@ pub async fn enroll_device(
         .ok_or_else(|| SyncError::Registry("no registry to extend".to_string()))?;
 
     let updated = current.registry.with_device(new_device);
-    publish_updated_registry(transport, state, bundle, account_id, &updated, current.sealed)
-        .await?;
+    publish_updated_registry(
+        transport,
+        state,
+        bundle,
+        account_id,
+        &updated,
+        current.sealed,
+    )
+    .await?;
     Ok(updated)
 }
 
@@ -1653,8 +1660,15 @@ pub async fn remove_device(
     }
     let group: Vec<&str> = group.iter().map(String::as_str).collect();
     let updated = current.registry.without_devices(&group);
-    publish_updated_registry(transport, state, bundle, account_id, &updated, current.sealed)
-        .await?;
+    publish_updated_registry(
+        transport,
+        state,
+        bundle,
+        account_id,
+        &updated,
+        current.sealed,
+    )
+    .await?;
     Ok(updated)
 }
 
