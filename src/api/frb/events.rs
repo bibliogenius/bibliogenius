@@ -407,3 +407,57 @@ pub async fn subscribe_leaderboard_changes(
 
     Ok(())
 }
+
+// ============ Account LAN Pull Stream (ADR-075) ============
+
+/// FFI-safe view of a pull another device of the account asked this one to make over the
+/// local network, once it is over. Nobody tapped here, so the app learns of it from this
+/// event: it shows the exchange and reloads what it displays when `applied` or `covers` is
+/// not zero.
+#[frb(dart_metadata=("freezed"))]
+pub struct FrbAccountLanPulledEvent {
+    /// The account device this one pulled from.
+    pub peer_device_id: String,
+    /// Changes written to the database.
+    pub applied: u64,
+    /// Covers put in place.
+    pub covers: u64,
+    /// Lanes the engine could not merge, retried on later exchanges.
+    pub failed: u64,
+}
+
+/// Subscribe to the pulls other devices of the account ask this one to make (ADR-075).
+///
+/// Returns immediately after spawning a forwarding task, which lives until the Dart side
+/// drops the `StreamSink`. Every subscriber receives its own copy of each event.
+pub async fn subscribe_account_lan_pulls(
+    sink: crate::frb_generated::StreamSink<FrbAccountLanPulledEvent>,
+) -> Result<(), String> {
+    let mut rx = crate::services::account_lan_events::bus().subscribe();
+
+    tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(event) => {
+                    let frb_event = FrbAccountLanPulledEvent {
+                        peer_device_id: event.peer_device_id,
+                        applied: event.applied,
+                        covers: event.covers,
+                        failed: event.failed,
+                    };
+                    if sink.add(frb_event).is_err() {
+                        break;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                    tracing::warn!(
+                        "Account LAN pull stream: subscriber lagged, dropped {n} events"
+                    );
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+
+    Ok(())
+}

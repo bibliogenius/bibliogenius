@@ -4,6 +4,7 @@
 //! Services can be called directly via FFI or through Axum handlers.
 
 pub mod account_enrollment;
+pub mod account_lan_events;
 pub mod account_lan_exchange;
 pub mod account_lan_http;
 pub mod account_lan_service;

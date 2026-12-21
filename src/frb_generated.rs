@@ -37,7 +37,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.11.1";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -717024622;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -1385341556;
 
 // Section: executor
 
@@ -8527,6 +8527,39 @@ fn wire__crate__api__frb__set_peer_delta_cursor_impl(
         },
     )
 }
+fn wire__crate__api__frb__set_peers_seen_by_app_ffi_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "set_peers_seen_by_app_ffi",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_peers =
+                <Vec<crate::api::frb::FrbDiscoveredPeer>>::sse_decode(&mut deserializer);
+            deserializer.end();
+            transform_result_sse::<_, ()>((move || {
+                let output_ok = Result::<_, ()>::Ok({
+                    crate::api::frb::set_peers_seen_by_app_ffi(api_peers);
+                })?;
+                Ok(output_ok)
+            })())
+        },
+    )
+}
 fn wire__crate__api__frb__shutdown_backend_ffi_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -8625,6 +8658,46 @@ fn wire__crate__api__frb__stop_mdns_ffi_impl(
                 transform_result_sse::<_, String>(
                     (move || async move {
                         let output_ok = crate::api::frb::stop_mdns_ffi().await?;
+                        Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
+fn wire__crate__api__frb__subscribe_account_lan_pulls_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "subscribe_account_lan_pulls",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_sink = <StreamSink<
+                crate::api::frb::FrbAccountLanPulledEvent,
+                flutter_rust_bridge::for_generated::SseCodec,
+            >>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, String>(
+                    (move || async move {
+                        let output_ok =
+                            crate::api::frb::subscribe_account_lan_pulls(api_sink).await?;
                         Ok(output_ok)
                     })()
                     .await,
@@ -9415,6 +9488,19 @@ impl SseDecode for std::collections::HashMap<String, bool> {
 
 impl SseDecode
     for StreamSink<
+        crate::api::frb::FrbAccountLanPulledEvent,
+        flutter_rust_bridge::for_generated::SseCodec,
+    >
+{
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut inner = <String>::sse_decode(deserializer);
+        return StreamSink::deserialize(inner);
+    }
+}
+
+impl SseDecode
+    for StreamSink<
         crate::api::frb::FrbCatalogChangedEvent,
         flutter_rust_bridge::for_generated::SseCodec,
     >
@@ -9501,6 +9587,22 @@ impl SseDecode for f64 {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         deserializer.cursor.read_f64::<NativeEndian>().unwrap()
+    }
+}
+
+impl SseDecode for crate::api::frb::FrbAccountLanPulledEvent {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_peerDeviceId = <String>::sse_decode(deserializer);
+        let mut var_applied = <u64>::sse_decode(deserializer);
+        let mut var_covers = <u64>::sse_decode(deserializer);
+        let mut var_failed = <u64>::sse_decode(deserializer);
+        return crate::api::frb::FrbAccountLanPulledEvent {
+            peer_device_id: var_peerDeviceId,
+            applied: var_applied,
+            covers: var_covers,
+            failed: var_failed,
+        };
     }
 }
 
@@ -12792,54 +12894,60 @@ fn pde_ffi_dispatcher_primary_impl(
         ),
         227 => wire__crate__api__frb__set_hub_url_ffi_impl(port, ptr, rust_vec_len, data_len),
         228 => wire__crate__api__frb__set_peer_delta_cursor_impl(port, ptr, rust_vec_len, data_len),
-        229 => wire__crate__api__frb__shutdown_backend_ffi_impl(port, ptr, rust_vec_len, data_len),
-        230 => wire__crate__api__frb__start_server_impl(port, ptr, rust_vec_len, data_len),
-        231 => wire__crate__api__frb__stop_mdns_ffi_impl(port, ptr, rust_vec_len, data_len),
-        232 => {
-            wire__crate__api__frb__subscribe_catalog_changes_impl(port, ptr, rust_vec_len, data_len)
-        }
-        233 => wire__crate__api__frb__subscribe_leaderboard_changes_impl(
+        230 => wire__crate__api__frb__shutdown_backend_ffi_impl(port, ptr, rust_vec_len, data_len),
+        231 => wire__crate__api__frb__start_server_impl(port, ptr, rust_vec_len, data_len),
+        232 => wire__crate__api__frb__stop_mdns_ffi_impl(port, ptr, rust_vec_len, data_len),
+        233 => wire__crate__api__frb__subscribe_account_lan_pulls_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
         234 => {
-            wire__crate__api__frb__subscribe_profile_changes_impl(port, ptr, rust_vec_len, data_len)
+            wire__crate__api__frb__subscribe_catalog_changes_impl(port, ptr, rust_vec_len, data_len)
         }
-        235 => {
-            wire__crate__api__frb__subscribe_relay_nudges_impl(port, ptr, rust_vec_len, data_len)
-        }
-        236 => wire__crate__api__frb__toggle_favorite_book_impl(port, ptr, rust_vec_len, data_len),
-        237 => wire__crate__api__frb__try_peer_avatar_pull_impl(port, ptr, rust_vec_len, data_len),
-        238 => {
-            wire__crate__api__frb__try_peer_catalog_delta_impl(port, ptr, rust_vec_len, data_len)
-        }
-        239 => wire__crate__api__frb__try_peer_catalog_delta_detailed_impl(
+        235 => wire__crate__api__frb__subscribe_leaderboard_changes_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        240 => wire__crate__api__frb__update_book_by_uuid_impl(port, ptr, rust_vec_len, data_len),
-        241 => {
+        236 => {
+            wire__crate__api__frb__subscribe_profile_changes_impl(port, ptr, rust_vec_len, data_len)
+        }
+        237 => {
+            wire__crate__api__frb__subscribe_relay_nudges_impl(port, ptr, rust_vec_len, data_len)
+        }
+        238 => wire__crate__api__frb__toggle_favorite_book_impl(port, ptr, rust_vec_len, data_len),
+        239 => wire__crate__api__frb__try_peer_avatar_pull_impl(port, ptr, rust_vec_len, data_len),
+        240 => {
+            wire__crate__api__frb__try_peer_catalog_delta_impl(port, ptr, rust_vec_len, data_len)
+        }
+        241 => wire__crate__api__frb__try_peer_catalog_delta_detailed_impl(
+            port,
+            ptr,
+            rust_vec_len,
+            data_len,
+        ),
+        242 => wire__crate__api__frb__update_book_by_uuid_impl(port, ptr, rust_vec_len, data_len),
+        243 => {
             wire__crate__api__frb__update_book_collections_impl(port, ptr, rust_vec_len, data_len)
         }
-        242 => wire__crate__api__frb__update_book_note_impl(port, ptr, rust_vec_len, data_len),
-        243 => wire__crate__api__frb__update_contact_impl(port, ptr, rust_vec_len, data_len),
-        244 => {
+        244 => wire__crate__api__frb__update_book_note_impl(port, ptr, rust_vec_len, data_len),
+        245 => wire__crate__api__frb__update_contact_impl(port, ptr, rust_vec_len, data_len),
+        246 => {
             wire__crate__api__frb__update_library_name_ffi_impl(port, ptr, rust_vec_len, data_len)
         }
-        245 => wire__crate__api__frb__update_loan_settings_impl(port, ptr, rust_vec_len, data_len),
-        246 => {
+        247 => wire__crate__api__frb__update_loan_settings_impl(port, ptr, rust_vec_len, data_len),
+        248 => {
             wire__crate__api__frb__update_peer_library_uuid_impl(port, ptr, rust_vec_len, data_len)
         }
-        247 => wire__crate__api__frb__update_tag_impl(port, ptr, rust_vec_len, data_len),
-        248 => wire__crate__api__frb__update_tag_by_uuid_impl(port, ptr, rust_vec_len, data_len),
-        249 => {
+        249 => wire__crate__api__frb__update_tag_impl(port, ptr, rust_vec_len, data_len),
+        250 => wire__crate__api__frb__update_tag_by_uuid_impl(port, ptr, rust_vec_len, data_len),
+        251 => {
             wire__crate__api__frb__withdraw_hub_registration_impl(port, ptr, rust_vec_len, data_len)
         }
-        250 => wire__crate__api__frb__write_backup_ffi_impl(port, ptr, rust_vec_len, data_len),
+        252 => wire__crate__api__frb__write_backup_ffi_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -12861,12 +12969,36 @@ fn pde_ffi_dispatcher_sync_impl(
         138 => wire__crate__api__frb__hub_effective_url_impl(ptr, rust_vec_len, data_len),
         147 => wire__crate__api__frb__is_mdns_available_impl(ptr, rust_vec_len, data_len),
         226 => wire__crate__api__frb__set_hub_contact_allowed_impl(ptr, rust_vec_len, data_len),
+        229 => wire__crate__api__frb__set_peers_seen_by_app_ffi_impl(ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
 
 // Section: rust2dart
 
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::frb::FrbAccountLanPulledEvent {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.peer_device_id.into_into_dart().into_dart(),
+            self.applied.into_into_dart().into_dart(),
+            self.covers.into_into_dart().into_dart(),
+            self.failed.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::frb::FrbAccountLanPulledEvent
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::frb::FrbAccountLanPulledEvent>
+    for crate::api::frb::FrbAccountLanPulledEvent
+{
+    fn into_into_dart(self) -> crate::api::frb::FrbAccountLanPulledEvent {
+        self
+    }
+}
 // Codec=Dco (DartCObject based), see doc to use other codecs
 impl flutter_rust_bridge::IntoDart for crate::api::frb::FrbBackupManifestPreview {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
@@ -14941,6 +15073,18 @@ impl SseEncode for std::collections::HashMap<String, bool> {
 
 impl SseEncode
     for StreamSink<
+        crate::api::frb::FrbAccountLanPulledEvent,
+        flutter_rust_bridge::for_generated::SseCodec,
+    >
+{
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        unimplemented!("")
+    }
+}
+
+impl SseEncode
+    for StreamSink<
         crate::api::frb::FrbCatalogChangedEvent,
         flutter_rust_bridge::for_generated::SseCodec,
     >
@@ -15021,6 +15165,16 @@ impl SseEncode for f64 {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
         serializer.cursor.write_f64::<NativeEndian>(self).unwrap();
+    }
+}
+
+impl SseEncode for crate::api::frb::FrbAccountLanPulledEvent {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.peer_device_id, serializer);
+        <u64>::sse_encode(self.applied, serializer);
+        <u64>::sse_encode(self.covers, serializer);
+        <u64>::sse_encode(self.failed, serializer);
     }
 }
 

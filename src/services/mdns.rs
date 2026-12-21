@@ -409,6 +409,44 @@ pub fn get_local_peer_count() -> usize {
         .unwrap_or(0)
 }
 
+/// The peers the app found with the system's own discovery (Bonjour, Android NSD), which
+/// the app runs instead of the service above. The engine holds the latest list the app sent,
+/// so the exchange between the devices of an account can recognise a device on the network
+/// (ADR-075). Bounded like the list of the service.
+#[derive(Default)]
+pub struct AppPeers(RwLock<Vec<DiscoveredPeer>>);
+
+impl AppPeers {
+    pub const fn new() -> Self {
+        Self(RwLock::new(Vec::new()))
+    }
+
+    /// Replace the list: the app sends all it sees each time, so a device it lost is gone.
+    pub fn replace(&self, mut peers: Vec<DiscoveredPeer>) {
+        peers.truncate(MAX_DISCOVERED_PEERS);
+        *self.0.write().unwrap_or_else(|e| e.into_inner()) = peers;
+    }
+
+    pub fn get(&self) -> Vec<DiscoveredPeer> {
+        self.0.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+static APP_PEERS: AppPeers = AppPeers::new();
+
+/// Record the peers the app sees on the local network now.
+pub fn set_peers_seen_by_app(peers: Vec<DiscoveredPeer>) {
+    APP_PEERS.replace(peers);
+}
+
+/// Every peer announced on the local network that this process knows of: those the app sent,
+/// then those the service above found itself (a build that runs it).
+pub fn peers_on_network() -> Vec<DiscoveredPeer> {
+    let mut peers = APP_PEERS.get();
+    peers.extend(get_local_peers());
+    peers
+}
+
 /// Check if mDNS is currently active
 pub fn is_mdns_active() -> bool {
     MDNS_SERVICE
@@ -431,6 +469,56 @@ pub fn stop_mdns() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_peers_hold_the_latest_list_only() {
+        let store = AppPeers::new();
+        assert!(store.get().is_empty());
+
+        store.replace(vec![make_peer("a", "1"), make_peer("b", "2")]);
+        assert_eq!(store.get().len(), 2);
+
+        // The app sends its whole list each time: a device it lost is gone.
+        store.replace(vec![make_peer("b", "2")]);
+        let held = store.get();
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].name, "b");
+
+        store.replace(Vec::new());
+        assert!(store.get().is_empty());
+    }
+
+    #[test]
+    fn app_peers_are_bounded_like_the_discovered_ones() {
+        let store = AppPeers::new();
+        let many: Vec<_> = (0..MAX_DISCOVERED_PEERS + 25)
+            .map(|i| make_peer(&format!("p{i}"), "1"))
+            .collect();
+
+        store.replace(many);
+
+        assert_eq!(store.get().len(), MAX_DISCOVERED_PEERS);
+    }
+
+    #[test]
+    fn app_peers_keep_the_keys_the_app_announced() {
+        let store = AppPeers::new();
+        let mut peer = make_peer("iphone", "1");
+        peer.ed25519_public_key = Some("aa".repeat(32));
+        peer.x25519_public_key = Some("bb".repeat(32));
+        store.replace(vec![peer]);
+
+        let held = store.get();
+
+        assert_eq!(
+            held[0].ed25519_public_key.as_deref(),
+            Some("aa".repeat(32).as_str())
+        );
+        assert_eq!(
+            held[0].x25519_public_key.as_deref(),
+            Some("bb".repeat(32).as_str())
+        );
+    }
 
     /// Helper: create a DiscoveredPeer with a given timestamp string.
     fn make_peer(name: &str, discovered_at: &str) -> DiscoveredPeer {

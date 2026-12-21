@@ -804,7 +804,7 @@ pub(crate) async fn account_lan_serve<N: crate::services::crypto_service::NonceS
     let covers_dir = covers_dir().map(|dir| dir.as_path());
     // The view of the network is read once a request is in, and used only if that request
     // asks this device to pull.
-    let on_network = crate::services::mdns::get_local_peers();
+    let on_network = crate::services::mdns::peers_on_network();
     let deliver_to = |device: &crate::services::account_lan_http::SeenDevice| {
         Ok(Box::new(HttpDeliver::new(&device.url)?) as Box<dyn Deliver>)
     };
@@ -971,7 +971,7 @@ pub async fn account_lan_devices_ffi() -> Result<String, String> {
     let db = db().ok_or("Database not initialized")?;
     let mut guard = ACCOUNT_SESSION.lock().await;
     let session = ensure_account_session(&mut guard).await?;
-    let seen = lan_devices_seen(db, session, &crate::services::mdns::get_local_peers()).await?;
+    let seen = lan_devices_seen(db, session, &crate::services::mdns::peers_on_network()).await?;
     let devices: Vec<_> = seen
         .iter()
         .map(|d| serde_json::json!({ "device_id": d.device_id, "name": d.name }))
@@ -1021,7 +1021,7 @@ pub async fn account_lan_sync_ffi(peer_device_id: String) -> Result<String, Stri
         lan_sync(
             db,
             session,
-            &crate::services::mdns::get_local_peers(),
+            &crate::services::mdns::peers_on_network(),
             covers_dir,
             &crypto,
             &|device| Ok(Box::new(HttpDeliver::new(&device.url)?) as Box<dyn Deliver>),
@@ -1070,7 +1070,7 @@ pub async fn account_lan_sync_both_ffi(peer_device_id: String) -> Result<String,
         lan_sync_both(
             db,
             &ACCOUNT_SESSION,
-            &crate::services::mdns::get_local_peers(),
+            &crate::services::mdns::peers_on_network(),
             covers_dir,
             &crypto,
             &|device| Ok(Box::new(HttpDeliver::new(&device.url)?) as Box<dyn Deliver>),
@@ -1340,7 +1340,16 @@ impl<N: crate::services::crypto_service::NonceStore> crate::services::account_la
         )
         .await
         {
-            Ok(LanSync::Synced(report)) => pull_answer(&report),
+            Ok(LanSync::Synced(report)) => {
+                // Nobody tapped here: tell the app, which shows the exchange and reloads.
+                crate::services::account_lan_events::bus().emit(
+                    crate::services::account_lan_events::AccountLanPulled::from_report(
+                        peer_device_id,
+                        &report,
+                    ),
+                );
+                pull_answer(&report)
+            }
             Ok(LanSync::NotSynced(reason)) => Err(reason.to_string()),
             Err(_) => Err("failed".to_string()),
         }
@@ -2374,6 +2383,41 @@ mod account_lan_serving_tests {
         server.engine.finalize().await.unwrap();
     }
 
+    /// The app sends what its own discovery found, as `FrbDiscoveredPeer`; the device must be
+    /// recognised through that conversion, keys included.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_device_the_app_saw_is_offered_by_its_keys() {
+        let server = fixture().await;
+        let me = requester_of(&server).await;
+        let seen = announced(&server.server, "192.168.1.20");
+        let from_the_app = super::FrbDiscoveredPeer {
+            name: seen.name,
+            host: seen.host,
+            port: seen.port,
+            addresses: seen.addresses,
+            library_id: seen.library_id,
+            ed25519_public_key: seen.ed25519_public_key,
+            x25519_public_key: seen.x25519_public_key,
+            discovered_at: seen.discovered_at,
+        };
+        let guard = me.lock.lock().await;
+        let session = guard.as_ref().unwrap();
+
+        let offered = super::lan_devices_seen(
+            me.engine.db(),
+            session,
+            &[DiscoveredPeer::from(from_the_app)],
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(offered.len(), 1);
+        assert_eq!(offered[0].device_id, "dev-server");
+        drop(guard);
+        me.engine.finalize().await.unwrap();
+        server.engine.finalize().await.unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_device_that_is_not_on_the_network_is_not_asked() {
         let server = fixture().await;
@@ -2560,6 +2604,8 @@ mod account_lan_serving_tests {
             }) as Box<dyn Deliver + '_>)
         };
 
+        let mut pulls = crate::services::account_lan_events::bus().subscribe();
+
         let out = lan_sync_both(
             me.engine.db(),
             &me.lock,
@@ -2577,6 +2623,12 @@ mod account_lan_serving_tests {
         assert_eq!(out["synced"], true);
         assert_eq!(out["peer"]["pulled"], true, "{out}");
         assert_eq!(out["all_up_to_date"], true);
+        // The server device pulled because it was asked: its app is told, with the counts.
+        let told = std::iter::from_fn(|| pulls.try_recv().ok())
+            .find(|event| event.peer_device_id == "dev-requester")
+            .expect("the device that was asked to pull announces it");
+        assert!(told.applied > 0, "{told:?}");
+        assert_eq!(told.failed, 0);
         // Both hold the three authors of the server and the two of this device: the peer
         // could pull because this device had let go of its session.
         assert_eq!(authors_of(&me).await, 5);

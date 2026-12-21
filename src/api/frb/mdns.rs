@@ -34,6 +34,38 @@ impl From<crate::services::mdns::DiscoveredPeer> for FrbDiscoveredPeer {
     }
 }
 
+impl From<FrbDiscoveredPeer> for crate::services::mdns::DiscoveredPeer {
+    fn from(peer: FrbDiscoveredPeer) -> Self {
+        crate::services::mdns::DiscoveredPeer {
+            name: peer.name,
+            host: peer.host,
+            port: peer.port,
+            addresses: peer.addresses,
+            library_id: peer.library_id,
+            ed25519_public_key: peer.ed25519_public_key,
+            x25519_public_key: peer.x25519_public_key,
+            discovered_at: peer.discovered_at,
+        }
+    }
+}
+
+/// Give the engine the peers the app sees on the local network now, all of them each time.
+///
+/// The app runs the system's discovery, not the engine's own service, so the engine learns
+/// who is on the network only from here. The exchange between the devices of an account reads
+/// this list, to offer them and to answer a device that asks it to pull (ADR-075).
+///
+/// Synchronous so that two lists sent one after the other are stored in that order.
+#[frb(sync)]
+pub fn set_peers_seen_by_app_ffi(peers: Vec<FrbDiscoveredPeer>) {
+    crate::services::mdns::set_peers_seen_by_app(
+        peers
+            .into_iter()
+            .map(crate::services::mdns::DiscoveredPeer::from)
+            .collect(),
+    );
+}
+
 /// Check if mDNS discovery service is currently active
 /// This is a sync function that can be called to check status
 #[frb(sync)]
