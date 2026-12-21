@@ -871,6 +871,20 @@ mod tests {
         }
     }
 
+    /// Take one from `counter` unless it is at zero, and say whether one was taken.
+    /// Written with `compare_exchange` so that it builds on every toolchain: the closure
+    /// helpers of the atomics changed name between Rust versions.
+    fn take_one(counter: &AtomicUsize) -> bool {
+        let mut seen = counter.load(Ordering::SeqCst);
+        while seen > 0 {
+            match counter.compare_exchange(seen, seen - 1, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return true,
+                Err(now) => seen = now,
+            }
+        }
+        false
+    }
+
     /// The serving side in the same process: the envelope goes through the real service.
     struct InProcess<'a> {
         server: LanServer<'a>,
@@ -888,11 +902,7 @@ mod tests {
             if call >= self.fail_after.load(Ordering::SeqCst) {
                 return Err(SyncError::Transport("the network dropped".to_string()));
             }
-            if self
-                .busy
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-                .is_ok()
-            {
+            if take_one(&self.busy) {
                 return Ok(Delivered::Busy);
             }
             match handle(
