@@ -290,6 +290,56 @@ pub(crate) async fn forget_catalogue_of_waiting_owner(
     }
 }
 
+/// A paired library asking for the relay credentials it deposits with: the
+/// public `/api/config` route serves them to this device only, a plaintext
+/// request cannot tell who asks.
+pub const RELAY_CREDENTIALS_REQUEST: &str = "relay_credentials_request";
+
+/// The sealed answer to [`RELAY_CREDENTIALS_REQUEST`], with the payload of a
+/// `relay_credential_update`: `relay_url`, `mailbox_id`, `write_token`.
+pub const RELAY_CREDENTIALS_RESPONSE: &str = "relay_credentials_response";
+
+/// Answers [`RELAY_CREDENTIALS_REQUEST`]. Only a library the owner accepted
+/// gets the credentials: one still waiting, when the owner validates
+/// connections, is refused in clear, it learns nothing from it. A library
+/// whose pairing ended never comes here (see [`dispatch_clear_message`]).
+/// The read token stays on this device.
+async fn handle_relay_credentials_request(
+    db: &DatabaseConnection,
+    crypto_service: &std::sync::Arc<
+        crate::services::crypto_service::CryptoService<
+            crate::infrastructure::nonce_store::SqliteNonceStore,
+        >,
+    >,
+    sender_peer_info: &PeerInfo,
+    sender_peer: &peer::Model,
+) -> axum::response::Response {
+    if !crate::api::peer::is_peer_approved(db, sender_peer).await {
+        tracing::info!(
+            "E2EE: relay credentials refused to peer {}, connection awaiting approval",
+            sender_peer.id
+        );
+        return connection_pending_response();
+    }
+    let Some(config) = crate::api::relay::get_my_relay_config(db).await else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "No relay configured" })),
+        )
+            .into_response();
+    };
+    seal_response(
+        crypto_service,
+        sender_peer_info,
+        RELAY_CREDENTIALS_RESPONSE,
+        json!({
+            "relay_url": config.relay_url,
+            "mailbox_id": config.mailbox_uuid,
+            "write_token": config.write_token,
+        }),
+    )
+}
+
 /// Dispatch a decrypted ClearMessage to the appropriate handler.
 /// Shared by both the HTTP endpoint and the relay poller.
 pub async fn dispatch_clear_message(
@@ -455,6 +505,16 @@ pub async fn dispatch_clear_message(
                 "avatar_sync_response",
                 response_payload,
             )
+        }
+
+        RELAY_CREDENTIALS_REQUEST => {
+            handle_relay_credentials_request(
+                db,
+                crypto_service,
+                &known_peers[peer_index],
+                sender_peer,
+            )
+            .await
         }
 
         // Response message types - these are handled by correlation matching

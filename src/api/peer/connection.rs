@@ -57,6 +57,19 @@ pub(crate) struct RemoteConfigData {
     pub(crate) avatar_config: Option<String>,
 }
 
+/// The relay address, mailbox and write token of a peer, only when the three
+/// are there and none is empty.
+fn whole_relay_credentials(
+    (relay_url, mailbox_id, relay_write_token): (Option<String>, Option<String>, Option<String>),
+) -> Option<(String, String, String)> {
+    let given = |value: Option<String>| value.filter(|v| !v.is_empty());
+    Some((
+        given(relay_url)?,
+        given(mailbox_id)?,
+        given(relay_write_token)?,
+    ))
+}
+
 /// Stores or refreshes the peer named by an outbound pairing (QR code or
 /// invitation link). Returns the row id and the URL the catalog sync uses,
 /// `None` when no catalog may be pulled from the address.
@@ -215,10 +228,17 @@ pub(crate) async fn register_outbound_peer(
     };
     let peer_url_for_sync = docker_url.clone(); // Clone before moving into ActiveModel
 
-    // Relay info: prefer payload, fall back to remote config
-    let relay_url = payload.relay_url.or(remote_data.relay_url);
-    let mailbox_id = payload.mailbox_id.or(remote_data.mailbox_id);
-    let relay_write_token = payload.relay_write_token.or(remote_data.relay_write_token);
+    // Relay credentials: the scan's, else the address's answer, each taken
+    // whole. A mailbox is of no use without its own token, and an answer
+    // from the network carries none (only older versions still serve them).
+    let scan_relay = whole_relay_credentials(scan_relay);
+    let relay = scan_relay.clone().or_else(|| {
+        whole_relay_credentials((
+            remote_data.relay_url,
+            remote_data.mailbox_id,
+            remote_data.relay_write_token,
+        ))
+    });
 
     // Set when the address answered with an identity that contradicts the
     // row the scan matched: that address is not the peer's.
@@ -236,28 +256,21 @@ pub(crate) async fn register_outbound_peer(
                 answer_ed25519.as_deref(),
             );
             answer_contradicts_row = !answer_concords;
-            let (peer_library_uuid, relay_url, mailbox_id, relay_write_token, name) =
-                if answer_concords {
-                    (
-                        peer_library_uuid,
-                        relay_url,
-                        mailbox_id,
-                        relay_write_token,
-                        name,
-                    )
-                } else {
-                    tracing::warn!(
-                        "connect: the address of peer {} answered with another identity, \
+            let (peer_library_uuid, relay, name) = if answer_concords {
+                (peer_library_uuid, relay, name)
+            } else {
+                tracing::warn!(
+                    "connect: the address of peer {} answered with another identity, \
                          using the scan only",
-                        peer_id
-                    );
-                    let name = if payload_name_given {
-                        name
-                    } else {
-                        existing_peer.name.clone()
-                    };
-                    (scan_uuid, scan_relay.0, scan_relay.1, scan_relay.2, name)
+                    peer_id
+                );
+                let name = if payload_name_given {
+                    name
+                } else {
+                    existing_peer.name.clone()
                 };
+                (scan_uuid, scan_relay, name)
+            };
             let (latitude, longitude, avatar_config) = if answer_concords {
                 (
                     remote_data.latitude,
@@ -295,15 +308,11 @@ pub(crate) async fn register_outbound_peer(
             if avatar_config.is_some() {
                 active.avatar_config = Set(avatar_config);
             }
-            // Store relay info if provided
-            if relay_url.is_some() {
-                active.relay_url = Set(relay_url);
-            }
-            if mailbox_id.is_some() {
-                active.mailbox_id = Set(mailbox_id);
-            }
-            if relay_write_token.is_some() {
-                active.relay_write_token = Set(relay_write_token);
+            // Store relay credentials if provided, the three together.
+            if let Some((relay_url, mailbox_id, relay_write_token)) = relay {
+                active.relay_url = Set(Some(relay_url));
+                active.mailbox_id = Set(Some(mailbox_id));
+                active.relay_write_token = Set(Some(relay_write_token));
                 // ADR-032: fresh invitation clears any stale-token gate.
                 active.relay_write_token_invalid_at = Set(None);
             }
@@ -332,6 +341,12 @@ pub(crate) async fn register_outbound_peer(
         }
         _ => {
             // Insert new peer
+            let (relay_url, mailbox_id, relay_write_token) = match relay {
+                Some((relay_url, mailbox_id, token)) => {
+                    (Some(relay_url), Some(mailbox_id), Some(token))
+                }
+                None => (None, None, None),
+            };
             let peer = peer::ActiveModel {
                 name: Set(name),
                 url: Set(docker_url),

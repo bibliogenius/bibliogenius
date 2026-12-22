@@ -248,7 +248,7 @@ pub async fn setup(
         .into_response()
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ConfigResponse {
     pub id: i32,
     pub library_name: String,
@@ -289,7 +289,10 @@ pub struct ConfigResponse {
     pub avatar_config: Option<serde_json::Value>,
 }
 
-pub async fn get_config(State(state): State<crate::infrastructure::AppState>) -> impl IntoResponse {
+pub async fn get_config(
+    State(state): State<crate::infrastructure::AppState>,
+    this_device: Option<crate::infrastructure::auth::LoopbackNoBrowser>,
+) -> impl IntoResponse {
     use crate::models::{installation_profile, library_config};
 
     let db = state.db();
@@ -335,8 +338,17 @@ pub async fn get_config(State(state): State<crate::infrastructure::AppState>) ->
     // Load E2EE public keys from crypto_keys table (if identity has been initialized)
     let (ed25519_public_key, x25519_public_key) = load_public_keys_from_db(db).await;
 
-    // Load relay config (if configured)
-    let relay_config = crate::api::relay::get_my_relay_config(db).await;
+    // This route is public (ADR-051) and a plaintext request carries no
+    // identity, so the relay address, the mailbox and its write token are
+    // served to this device only: its app builds the invitation and the
+    // handshake from them. They go together, a mailbox without its token is
+    // of no use to a peer. A caller without a known address counts as the
+    // network.
+    let relay_config = if this_device.is_some() {
+        crate::api::relay::get_my_relay_config(db).await
+    } else {
+        None
+    };
 
     // Get our library UUID from the identity service (stable P2P identifier)
     let library_uuid = state.identity_service.library_uuid().map(|s| s.to_string());

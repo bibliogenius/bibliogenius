@@ -68,6 +68,8 @@ mod relay_cancel_tests;
 #[cfg(test)]
 mod relay_catalog_size_tests;
 #[cfg(test)]
+mod relay_credentials_request_tests;
+#[cfg(test)]
 mod relay_empty_poll_tests;
 #[cfg(test)]
 mod relay_late_delivery_tests;

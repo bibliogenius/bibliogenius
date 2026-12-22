@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use base64::Engine;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
-    Set,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait,
+    PaginatorTrait, QueryFilter, Set,
 };
 use wiremock::matchers::path_regex;
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
@@ -212,7 +212,7 @@ pub(crate) struct Device {
     x_hex: String,
     pub(crate) uuid: String,
     pub(crate) mailbox: String,
-    hub_url: String,
+    pub(crate) hub_url: String,
 }
 
 impl Device {
@@ -557,4 +557,98 @@ pub(crate) async fn paired() -> Pair {
         bruno_on_alice,
         alice_on_bruno,
     }
+}
+
+pub(crate) async fn set_connection_validation(device: &Device, on: bool) {
+    let modules = if on {
+        r#"["connection_validation"]"#
+    } else {
+        "[]"
+    };
+    device
+        .db
+        .execute_unprepared(&format!(
+            "INSERT OR REPLACE INTO installation_profile
+                (id, profile_type, enabled_modules, created_at, updated_at)
+             VALUES (1, 'individual', '{modules}', '2026-01-01', '2026-01-01')"
+        ))
+        .await
+        .expect("profile");
+}
+
+/// Set the status of Alice's row on Bruno's device.
+pub(crate) async fn set_alice_status(p: &Pair, status: &str) {
+    let row = p.bruno.peer_row(p.alice_on_bruno).await.expect("alice row");
+    let mut active: peer::ActiveModel = row.into();
+    active.connection_status = Set(status.to_string());
+    active.auto_approve = Set(status == "accepted");
+    active.update(&p.bruno.db).await.expect("update alice row");
+}
+
+/// Alice sends `message_type` to Bruno over the relay, Bruno's poller answers,
+/// and the answer Bruno left in Alice's mailbox is returned (if any).
+pub(crate) async fn ask_bruno_by_relay(
+    p: &Pair,
+    message_type: &str,
+    payload: serde_json::Value,
+) -> Option<ClearMessage> {
+    let before = p.hub.envelopes(&p.alice).len();
+    let request = p.alice.request(message_type, payload, 0);
+    p.alice.deposit(&p.bruno, &request).await;
+    p.bruno.poll().await;
+    let answers = p.alice.read_from(&p.hub, &p.bruno, before);
+    assert!(answers.len() <= 1, "one answer per request");
+    answers.into_iter().next()
+}
+
+/// Alice sends `message_type` to Bruno on the direct path. Returns the HTTP
+/// status and, when Bruno sealed an answer, that answer opened by Alice.
+pub(crate) async fn ask_bruno_directly(
+    p: &Pair,
+    message_type: &str,
+    payload: serde_json::Value,
+) -> (axum::http::StatusCode, Option<ClearMessage>) {
+    let alice_row = p.bruno.peer_row(p.alice_on_bruno).await.expect("alice row");
+    let (known_peers, peer_models) = crate::api::e2ee::build_known_peers(&[alice_row]);
+    let bruno_crypto = p.bruno.state.crypto_service().expect("crypto").clone();
+    let response = crate::api::e2ee::dispatch_clear_message(
+        &p.bruno.state,
+        &bruno_crypto,
+        &message(message_type, payload, 0),
+        &known_peers,
+        0,
+        &peer_models[0],
+        Some(p.bruno.uuid.as_str()),
+    )
+    .await;
+    let status = response.status();
+    (status, open_direct_answer(p, response).await)
+}
+
+pub(crate) async fn open_direct_answer(
+    p: &Pair,
+    response: axum::response::Response,
+) -> Option<ClearMessage> {
+    let sealed = response
+        .headers()
+        .get("x-e2ee")
+        .and_then(|v| v.to_str().ok())
+        == Some("true");
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    if !sealed {
+        return None;
+    }
+    let envelope: EncryptedEnvelope = serde_json::from_slice(&body).expect("envelope");
+    let bruno_row = p.alice.peer_row(p.bruno_on_alice).await.expect("bruno row");
+    let (bruno, _) = crate::api::e2ee::build_known_peers(&[bruno_row]);
+    let (answer, _) = p
+        .alice
+        .state
+        .crypto_service()
+        .expect("crypto")
+        .open(&envelope, &bruno)
+        .expect("Alice opens Bruno's answer");
+    Some(answer)
 }

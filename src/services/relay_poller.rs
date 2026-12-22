@@ -1015,7 +1015,8 @@ fn oversized_book_sync_fallback(full_payload: &serde_json::Value) -> serde_json:
 /// Recreate a relay mailbox on the hub when the existing one has expired or been deleted.
 ///
 /// Creates a new mailbox via the hub API and updates `my_relay_config` in the local database.
-/// Peers will learn the new credentials on their next sync (via `/api/config`).
+/// Peers will learn the new credentials on their next sync: they ask for them
+/// over the encrypted endpoint (older versions still serve them on `/api/config`).
 pub async fn recreate_mailbox(
     db: &sea_orm::DatabaseConnection,
     relay_url: &str,

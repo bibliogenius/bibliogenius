@@ -768,6 +768,59 @@ async fn scanning_the_same_library_again_refreshes_its_address_and_relay() {
     assert!(stored.relay_write_token_invalid_at.is_none());
 }
 
+/// A scan that names a mailbox without its write token, the address giving
+/// nothing more (`/api/config` serves no relay credentials to the network).
+fn outbound_without_token(url: &str) -> ConnectRequest {
+    ConnectRequest {
+        relay_write_token: None,
+        ..outbound(
+            "Store app",
+            url,
+            Some(UUID_A),
+            (KEY_A_ED, KEY_A_X),
+            ("mailbox-new", "unused"),
+        )
+    }
+}
+
+#[tokio::test]
+async fn an_incomplete_scan_leaves_the_stored_relay_credentials_whole() {
+    // A new mailbox next to the token of the old one would send every
+    // relayed message to a mailbox that refuses it.
+    let db = setup_db().await;
+    let a = insert_peer(
+        &db,
+        StoredPeer {
+            name: "Store app",
+            url: "http://192.168.1.25:8000",
+            library_uuid: Some(UUID_A),
+            keys: Some((KEY_A_ED, KEY_A_X)),
+            mailbox: Some(("mailbox-old", "token-old")),
+            stale_since: None,
+        },
+    )
+    .await;
+
+    let again = pair_outbound(&db, outbound_without_token("http://192.168.1.25:8000")).await;
+
+    assert_eq!(again, a, "same identity, same row");
+    let stored = peer_by_id(&db, a).await;
+    assert_eq!(stored.mailbox_id.as_deref(), Some("mailbox-old"));
+    assert_eq!(stored.relay_write_token.as_deref(), Some("token-old"));
+}
+
+#[tokio::test]
+async fn an_incomplete_scan_stores_no_relay_credentials_for_a_new_peer() {
+    let db = setup_db().await;
+
+    let id = pair_outbound(&db, outbound_without_token("http://192.168.1.25:8000")).await;
+
+    let stored = peer_by_id(&db, id).await;
+    assert_eq!(stored.relay_url, None);
+    assert_eq!(stored.mailbox_id, None);
+    assert_eq!(stored.relay_write_token, None);
+}
+
 #[tokio::test]
 async fn scanning_adopts_a_row_without_identity_on_a_url_match() {
     // A row from before the key exchange: nothing contradicts, it is adopted.

@@ -273,7 +273,7 @@ pub async fn try_send_e2ee_with_timeout(
                             peer.name,
                         );
                         if let Some(refreshed) =
-                            refresh_peer_relay_credentials(state.db(), peer).await
+                            refresh_peer_relay_credentials_sealed_first(state, peer).await
                         {
                             match relay
                                 .send(
@@ -521,6 +521,7 @@ pub(crate) async fn try_pull_avatar_via_relay(
 ///
 /// Strategy:
 ///   1. LAN peers: fetch `/api/config` directly (fast, no hub dependency).
+///      Only older versions still serve their credentials there.
 ///   2. Relay-only peers: query the hub directory for updated credentials.
 ///      The hub only returns relay fields to authenticated requesters, and
 ///      the caller verifies the x25519 key matches before trusting them.
@@ -531,12 +532,43 @@ pub async fn refresh_peer_relay_credentials(
     db: &DatabaseConnection,
     peer_model: &peer::Model,
 ) -> Option<(String, String, String)> {
+    refresh_relay_credentials(db, None, peer_model).await
+}
+
+/// [`refresh_peer_relay_credentials`], asking a LAN peer over the encrypted
+/// endpoint first: a peer that knows the request no longer serves its
+/// credentials on `/api/config`, which is still read for older versions.
+pub async fn refresh_peer_relay_credentials_sealed_first(
+    state: &crate::infrastructure::AppState,
+    peer_model: &peer::Model,
+) -> Option<(String, String, String)> {
+    refresh_relay_credentials(state.db(), state.crypto_service(), peer_model).await
+}
+
+async fn refresh_relay_credentials(
+    db: &DatabaseConnection,
+    crypto_service: Option<&SharedCryptoService>,
+    peer_model: &peer::Model,
+) -> Option<(String, String, String)> {
     let (relay_url, mailbox_id, write_token) = if peer_model.url.starts_with("relay://") {
         // Relay-only: query hub directory for updated credentials
         refresh_via_hub(db, peer_model).await?
     } else {
-        // LAN peer: try direct HTTP fetch first (fast, no hub dependency)
-        let lan_result = refresh_via_lan(peer_model).await;
+        // LAN peer: ask it directly first (fast, no hub dependency)
+        let asked = match crypto_service {
+            Some(crypto_service) => {
+                ask_relay_credentials(crypto_service, peer_model, &peer_model.url).await
+            }
+            None => Ok(None),
+        };
+        let lan_result = match asked {
+            Ok(Some(credentials)) => Some(credentials),
+            // It answered without credentials: an older version still
+            // serves them in plaintext.
+            Ok(None) => refresh_via_lan(peer_model).await,
+            // Nothing answers there: no second wait on the same address.
+            Err(PeerSilent) => None,
+        };
         if lan_result.is_some() {
             lan_result?
         } else if peer_model.library_uuid.is_some() {
@@ -604,6 +636,86 @@ pub(crate) async fn mark_peer_invite_stale(db: &DatabaseConnection, peer_id: i32
             );
         }
     }
+}
+
+pub(crate) type SharedCryptoService = std::sync::Arc<
+    crate::services::crypto_service::CryptoService<
+        crate::infrastructure::nonce_store::SqliteNonceStore,
+    >,
+>;
+
+/// Nothing answered at a peer's address.
+struct PeerSilent;
+
+/// Asks the peer at `address` on the LAN for its relay credentials, over the
+/// encrypted endpoint and never through the relay: the relay is what failed.
+/// Only the peer's pinned keys can seal this answer. `None` when the peer
+/// does not answer, refuses, or runs a version that does not know the
+/// request; the callers then read what an older version serves in
+/// plaintext, which any host at that address could also serve.
+pub(crate) async fn request_relay_credentials(
+    crypto_service: &SharedCryptoService,
+    peer_model: &peer::Model,
+    address: &str,
+) -> Option<(String, String, String)> {
+    ask_relay_credentials(crypto_service, peer_model, address)
+        .await
+        .unwrap_or(None)
+}
+
+/// [`request_relay_credentials`], telling a silent address apart from an
+/// answer without credentials.
+async fn ask_relay_credentials(
+    crypto_service: &SharedCryptoService,
+    peer_model: &peer::Model,
+    address: &str,
+) -> Result<Option<(String, String, String)>, PeerSilent> {
+    let (known_peers, _) = crate::api::e2ee::build_known_peers(std::slice::from_ref(peer_model));
+    let Some(peer_info) = known_peers.first() else {
+        return Ok(None);
+    };
+    let transport = crate::services::e2ee_transport::DirectTransport::new(crypto_service.clone());
+    let request = crate::services::e2ee_transport::DirectTransport::build_message(
+        crate::api::e2ee::RELAY_CREDENTIALS_REQUEST,
+        json!({}),
+    );
+    let answer = match transport
+        .send(
+            address.trim_end_matches('/'),
+            &peer_info.x25519_public,
+            peer_info,
+            &request,
+        )
+        .await
+    {
+        Ok(Some(answer)) => answer,
+        Ok(None) => return Ok(None),
+        Err(e) => {
+            tracing::debug!(
+                "Relay: encrypted credential request to peer {} failed: {e}",
+                peer_model.id
+            );
+            return match e {
+                crate::services::e2ee_transport::E2eeTransportError::Network(_) => Err(PeerSilent),
+                _ => Ok(None),
+            };
+        }
+    };
+    if answer.message_type != crate::api::e2ee::RELAY_CREDENTIALS_RESPONSE {
+        return Ok(None);
+    }
+    let field = |name: &str| {
+        answer
+            .payload
+            .get(name)
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.is_empty())
+            .map(String::from)
+    };
+    Ok(field("relay_url")
+        .zip(field("mailbox_id"))
+        .zip(field("write_token"))
+        .map(|((relay_url, mailbox_id), write_token)| (relay_url, mailbox_id, write_token)))
 }
 
 /// Refresh relay credentials via direct HTTP to the peer's LAN URL.

@@ -907,6 +907,75 @@ pub async fn sync_peer(
     }
 }
 
+/// Keeps the peer's relay credentials current at each sync, so that a
+/// mailbox it recreated is known before a relayed message fails on it.
+/// `config` is what the peer just answered at `address`: an older version
+/// still serves its credentials there, the others are asked over the
+/// encrypted endpoint.
+pub(crate) async fn refresh_relay_credentials_at_sync(
+    state: &crate::infrastructure::AppState,
+    peer: &peer::Model,
+    config: &crate::api::setup::ConfigResponse,
+    address: &str,
+) {
+    let db = state.db();
+    let served = (
+        config.relay_url.clone(),
+        config.mailbox_id.clone(),
+        config.relay_write_token.clone(),
+    );
+    let asked = match (&served, state.crypto_service()) {
+        ((Some(_), Some(_), Some(_)), _) | (_, None) => None,
+        (_, Some(crypto_service)) => {
+            super::messaging::request_relay_credentials(crypto_service, peer, address).await
+        }
+    };
+    let new_relay = match &asked {
+        Some((relay_url, mailbox_id, write_token)) => (
+            Some(relay_url.as_str()),
+            Some(mailbox_id.as_str()),
+            Some(write_token.as_str()),
+        ),
+        None => (
+            served.0.as_deref(),
+            served.1.as_deref(),
+            served.2.as_deref(),
+        ),
+    };
+    let old_relay = (
+        peer.relay_url.as_deref(),
+        peer.mailbox_id.as_deref(),
+        peer.relay_write_token.as_deref(),
+    );
+    if new_relay != old_relay
+        && let (Some(r_url), Some(m_id), Some(w_tok)) = new_relay
+        && !r_url.is_empty()
+        && !m_id.is_empty()
+        && !w_tok.is_empty()
+        && let Ok(Some(existing)) = peer::Entity::find_by_id(peer.id).one(db).await
+    {
+        let mut active: peer::ActiveModel = existing.into();
+        active.relay_url = Set(Some(r_url.to_string()));
+        active.mailbox_id = Set(Some(m_id.to_string()));
+        active.relay_write_token = Set(Some(w_tok.to_string()));
+        // ADR-032: fresh credentials from the peer clear any stale-token
+        // gate.
+        active.relay_write_token_invalid_at = Set(None);
+        active.updated_at = Set(chrono::Utc::now().to_rfc3339());
+        match active.update(db).await {
+            Ok(_) => tracing::info!(
+                "Sync: Updated relay credentials for peer {} (mailbox: {})",
+                peer.name,
+                m_id
+            ),
+            Err(e) => tracing::warn!(
+                "Sync: could not update relay credentials of peer {}: {e}",
+                peer.id
+            ),
+        }
+    }
+}
+
 /// Where a `/api/config` answer came from, for [`config_may_refresh_peer`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ConfigSource {
@@ -1237,44 +1306,25 @@ pub async fn sync_peer_by_url(
         }
     });
 
-    // Refresh relay credentials from peer config if they changed
+    // Refresh relay credentials if they changed
     if let Some(ref config) = peer_config {
-        let new_relay = (
-            config.relay_url.as_deref(),
-            config.mailbox_id.as_deref(),
-            config.relay_write_token.as_deref(),
-        );
-        let old_relay = (
-            peer.relay_url.as_deref(),
-            peer.mailbox_id.as_deref(),
-            peer.relay_write_token.as_deref(),
-        );
-        if new_relay != old_relay
-            && let (Some(r_url), Some(m_id), Some(w_tok)) = new_relay
-            && !r_url.is_empty()
-            && !m_id.is_empty()
-            && !w_tok.is_empty()
-            && let Ok(Some(existing)) = peer::Entity::find_by_id(peer.id).one(&db).await
-        {
-            let mut active: peer::ActiveModel = existing.into();
-            active.relay_url = Set(Some(r_url.to_string()));
-            active.mailbox_id = Set(Some(m_id.to_string()));
-            active.relay_write_token = Set(Some(w_tok.to_string()));
-            // ADR-032: fresh credentials from the peer's /api/config clear
-            // any stale-token gate.
-            active.relay_write_token_invalid_at = Set(None);
-            active.updated_at = Set(chrono::Utc::now().to_rfc3339());
-            match active.update(&db).await {
-                Ok(_) => tracing::info!(
-                    "Sync: Updated relay credentials for peer {} (mailbox: {})",
-                    peer.name,
-                    m_id
-                ),
-                Err(e) => tracing::warn!(
-                    "Sync: could not update relay credentials of peer {}: {e}",
-                    peer.id
-                ),
-            }
+        let served_in_config = config.relay_url.is_some()
+            && config.mailbox_id.is_some()
+            && config.relay_write_token.is_some();
+        if served_in_config {
+            refresh_relay_credentials_at_sync(&state, &peer, config, &effective_url).await;
+        } else {
+            // The peer has to be asked: not on the path of this sync, whose
+            // answer the app awaits and which does not need the result.
+            let (state, peer, config, address) = (
+                state.clone(),
+                peer.clone(),
+                config.clone(),
+                effective_url.clone(),
+            );
+            tokio::spawn(async move {
+                refresh_relay_credentials_at_sync(&state, &peer, &config, &address).await;
+            });
         }
     }
 
