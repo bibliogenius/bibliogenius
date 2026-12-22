@@ -51,6 +51,15 @@ type PeerCoverFailures = Arc<dashmap::DashMap<i32, std::time::Instant>>;
 /// How long a peer that did not answer a cover request is left alone.
 const PEER_COVER_UNREACHABLE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// Peers our relay credentials were sent to after a pairing request, with the
+/// time of the sending.
+type CredentialResends = Arc<dashmap::DashMap<i32, std::time::Instant>>;
+
+/// How long a peer that was just sent our relay credentials is not sent them
+/// again: the request that triggers it is unauthenticated, and its repetition
+/// would push the peer's other messages out of its mailbox.
+const CREDENTIAL_RESEND_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Guard against concurrent `poll_once()` executions.
 /// Multiple callers (timer, WS nudge, poll_now endpoint, peer.rs) could overlap
 /// and fetch the same relay messages before acks go through, causing double processing.
@@ -104,6 +113,8 @@ pub struct AppState {
     peer_relay_failures: PeerRelayFailures,
     /// Peers that recently did not answer a cover request (ADR-077 D6).
     peer_cover_failures: PeerCoverFailures,
+    /// Peers recently sent our relay credentials after a pairing request.
+    credential_resends: CredentialResends,
     /// Peers that must be paired again: a sync answers so at once, instead
     /// of waiting on a relay the peer cannot answer under its new keys.
     peers_with_new_keys: PeersWithNewKeys,
@@ -156,6 +167,7 @@ impl AppState {
             peer_direct_failures: Arc::new(dashmap::DashMap::new()),
             peer_relay_failures: Arc::new(dashmap::DashMap::new()),
             peer_cover_failures: Arc::new(dashmap::DashMap::new()),
+            credential_resends: Arc::new(dashmap::DashMap::new()),
             peers_with_new_keys: Arc::new(dashmap::DashMap::new()),
             relay_poll_lock: Arc::new(tokio::sync::Mutex::new(())),
             leaderboard_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -253,6 +265,30 @@ impl AppState {
             self.peer_direct_failures.remove(&peer_id);
         }
         false
+    }
+
+    /// Whether our relay credentials may be sent to this peer after a pairing
+    /// request, at most once per [`CREDENTIAL_RESEND_INTERVAL`]. Answering
+    /// yes takes the turn: of two simultaneous requests, one sends.
+    pub fn claim_credential_resend(&self, peer_id: i32) -> bool {
+        use dashmap::mapref::entry::Entry;
+        let now = std::time::Instant::now();
+        match self.credential_resends.entry(peer_id) {
+            Entry::Occupied(last) if last.get().elapsed() < CREDENTIAL_RESEND_INTERVAL => false,
+            Entry::Occupied(mut last) => {
+                last.insert(now);
+                true
+            }
+            Entry::Vacant(first) => {
+                first.insert(now);
+                true
+            }
+        }
+    }
+
+    /// Gives back the turn of [`Self::claim_credential_resend`]: nothing left.
+    pub fn release_credential_resend(&self, peer_id: i32) {
+        self.credential_resends.remove(&peer_id);
     }
 
     /// Remembers that a peer did not answer a cover request, so the other

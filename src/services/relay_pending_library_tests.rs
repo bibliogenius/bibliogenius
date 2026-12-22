@@ -195,7 +195,7 @@ async fn a_pending_library_keeps_its_name_and_loan_follow_up() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn accepting_a_pending_library_tells_it_the_catalogue_changed() {
+async fn accepting_a_pending_library_sends_it_the_credentials_and_the_notice() {
     let p = alice_waits_for_bruno().await;
     let before = p.hub.envelopes(&p.alice).len();
 
@@ -210,12 +210,12 @@ async fn accepting_a_pending_library_tells_it_the_catalogue_changed() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         notices_to_alice_since(&p, before).await,
-        vec!["catalog_changed"]
+        vec!["relay_credential_update", "catalog_changed"]
     );
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn turning_validation_off_tells_waiting_libraries_the_catalogue_changed() {
+async fn turning_validation_off_sends_waiting_libraries_the_credentials_and_the_notice() {
     let p = alice_waits_for_bruno().await;
     let before = p.hub.envelopes(&p.alice).len();
     set_connection_validation(&p.bruno, false).await;
@@ -227,15 +227,15 @@ async fn turning_validation_off_tells_waiting_libraries_the_catalogue_changed() 
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         notices_to_alice_since(&p, before).await,
-        vec!["catalog_changed"]
+        vec!["relay_credential_update", "catalog_changed"]
     );
 }
 
 /// The messages Bruno left for Alice after the first `before` ones. Notices
-/// leave in the background: waits up to five seconds for the first one.
+/// leave in the background: waits up to five seconds for the two of them.
 async fn notices_to_alice_since(p: &Pair, before: usize) -> Vec<String> {
     let mut waited = 0;
-    while p.hub.envelopes(&p.alice).len() == before && waited < 50 {
+    while p.hub.envelopes(&p.alice).len() < before + 2 && waited < 50 {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         waited += 1;
     }

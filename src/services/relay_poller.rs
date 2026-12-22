@@ -1532,7 +1532,10 @@ async fn handle_connection_request(
     Ok(())
 }
 
-/// After recreating our mailbox (or switching hubs), notify all E2EE peers of the new credentials.
+/// After recreating our mailbox (or switching hubs), notify our E2EE peers of the new credentials.
+///
+/// A library still waiting for the owner, or whose pairing the owner ended,
+/// is left out: the first gets the credentials once accepted.
 ///
 /// Deposits a `relay_credential_update` message in each peer's relay mailbox.
 /// If a peer's mailbox is also expired (404), the notification silently fails
@@ -1561,70 +1564,99 @@ pub async fn notify_peers_of_new_credentials(state: &AppState, relay_url: &str, 
         Err(_) => return,
     };
 
-    let credential_payload = serde_json::json!({
-        "relay_url": relay_url,
-        "mailbox_id": new_mailbox,
-        "write_token": my_config.write_token,
-    });
+    let message = credential_update_message(relay_url, new_mailbox, &my_config.write_token);
+    let relay = RelayTransport::new(Some(crypto_service));
 
-    let message = ClearMessage {
+    for p in &peers {
+        if crate::api::peer::may_receive_relay_credentials(db, p).await {
+            deposit_credential_update(&relay, &message, p).await;
+        }
+    }
+}
+
+/// Send our current relay credentials to one peer, sealed, in its own
+/// mailbox. The caller has checked that the owner accepted this library.
+/// Returns whether they were deposited.
+pub(crate) async fn send_credentials_to_peer(state: &AppState, p: &peer::Model) -> bool {
+    let Some(crypto_service) = state.crypto_service().cloned() else {
+        return false;
+    };
+    let Some(config) = get_my_relay_config(state.db()).await else {
+        return false;
+    };
+    let message =
+        credential_update_message(&config.relay_url, &config.mailbox_uuid, &config.write_token);
+    deposit_credential_update(&RelayTransport::new(Some(crypto_service)), &message, p).await
+}
+
+/// A `relay_credential_update` message. The read token never goes in it.
+fn credential_update_message(relay_url: &str, mailbox_id: &str, write_token: &str) -> ClearMessage {
+    ClearMessage {
         message_type: "relay_credential_update".to_string(),
-        payload: credential_payload,
+        payload: serde_json::json!({
+            "relay_url": relay_url,
+            "mailbox_id": mailbox_id,
+            "write_token": write_token,
+        }),
         timestamp: chrono::Utc::now().timestamp(),
         message_id: uuid::Uuid::new_v4().to_string(),
         correlation_id: None,
         reply_to_mailbox: None,
         reply_to_write_token: None,
+    }
+}
+
+/// Deposit `message` in the relay mailbox of `p`, sealed for the key pinned
+/// on its row. Returns whether it was: a peer without a mailbox or a usable
+/// key gets nothing.
+async fn deposit_credential_update(
+    relay: &RelayTransport,
+    message: &ClearMessage,
+    p: &peer::Model,
+) -> bool {
+    let (Some(peer_relay_url), Some(peer_mailbox), Some(peer_write_token)) =
+        (&p.relay_url, &p.mailbox_id, &p.relay_write_token)
+    else {
+        return false;
     };
+    let Some(x_arr) = p
+        .x25519_public_key
+        .as_deref()
+        .and_then(|x25519_hex| hex::decode(x25519_hex).ok())
+        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+    else {
+        return false;
+    };
+    let peer_x25519 = x25519_dalek::PublicKey::from(x_arr);
 
-    let relay = RelayTransport::new(Some(crypto_service));
-
-    for p in &peers {
-        let (Some(peer_relay_url), Some(peer_mailbox), Some(peer_write_token)) =
-            (&p.relay_url, &p.mailbox_id, &p.relay_write_token)
-        else {
-            continue;
-        };
-
-        // Parse peer's X25519 key for encryption
-        let Some(x25519_hex) = &p.x25519_public_key else {
-            continue;
-        };
-        let Ok(x_bytes) = hex::decode(x25519_hex) else {
-            continue;
-        };
-        if x_bytes.len() != 32 {
-            continue;
+    match relay
+        .send(
+            peer_relay_url,
+            peer_mailbox,
+            peer_write_token,
+            &peer_x25519,
+            message,
+        )
+        .await
+    {
+        Ok(()) => {
+            tracing::info!("Relay: Sent our relay credentials to peer {}", p.id);
+            true
         }
-        let x_arr: [u8; 32] = x_bytes.try_into().unwrap();
-        let peer_x25519 = x25519_dalek::PublicKey::from(x_arr);
-
-        match relay
-            .send(
-                peer_relay_url,
-                peer_mailbox,
-                peer_write_token,
-                &peer_x25519,
-                &message,
-            )
-            .await
-        {
-            Ok(()) => {
-                tracing::info!("Relay: Notified peer {} of new relay credentials", p.name);
-            }
-            Err(E2eeTransportError::PeerError(404, _)) => {
-                // Peer's mailbox also expired - credentials will sync later via WiFi
-                tracing::info!(
-                    "Relay: Peer {} mailbox also expired, credential sync deferred",
-                    p.name
-                );
-            }
-            Err(e) => {
-                tracing::warn!(
-                    "Relay: Failed to notify peer {} of new credentials: {e}",
-                    p.name
-                );
-            }
+        Err(E2eeTransportError::PeerError(404, _)) => {
+            // Peer's mailbox also expired - credentials will sync later via WiFi
+            tracing::info!(
+                "Relay: Peer {} mailbox also expired, credential sync deferred",
+                p.id
+            );
+            false
+        }
+        Err(e) => {
+            tracing::warn!(
+                "Relay: Failed to send our relay credentials to peer {}: {e}",
+                p.id
+            );
+            false
         }
     }
 }

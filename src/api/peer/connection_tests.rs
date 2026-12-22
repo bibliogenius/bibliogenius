@@ -89,7 +89,8 @@ async fn receive_with(
     served_key: Option<&str>,
 ) -> StatusCode {
     let served = served_key.map(str::to_string);
-    register_connection_request(db.clone(), payload, move |_url| {
+    let state = crate::infrastructure::AppState::new(db.clone());
+    register_connection_request(state, payload, move |_url| {
         let served = served.clone();
         async move { served }
     })
@@ -1561,7 +1562,7 @@ async fn a_known_peer_moves_to_the_origin_of_its_new_address() {
     let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let recorder = asked.clone();
     let status = register_connection_request(
-        db.clone(),
+        crate::infrastructure::AppState::new(db.clone()),
         request(
             "Store app",
             "http://192.168.1.40:8000/a/b?c=d#e",

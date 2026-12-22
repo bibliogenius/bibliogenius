@@ -224,12 +224,20 @@ pub(crate) fn translate_url_for_docker(url: &str) -> String {
 
 /// Check if the `connection_validation` module is enabled in installation profile
 pub(crate) async fn is_connection_validation_enabled(db: &DatabaseConnection) -> bool {
+    read_connection_validation(db).await.unwrap_or(false)
+}
+
+/// [`is_connection_validation_enabled`] for a caller that must not take a
+/// setting it could not read for a setting that is off.
+pub(crate) async fn read_connection_validation(
+    db: &DatabaseConnection,
+) -> Result<bool, sea_orm::DbErr> {
     use crate::models::installation_profile;
 
-    if let Ok(Some(profile)) = installation_profile::Entity::find().one(db).await {
-        return profile.enabled_modules.contains("connection_validation");
-    }
-    false
+    Ok(installation_profile::Entity::find()
+        .one(db)
+        .await?
+        .is_some_and(|profile| profile.enabled_modules.contains("connection_validation")))
 }
 
 /// Check if `auto_approve_loans` module is enabled in installation profile
@@ -249,6 +257,36 @@ pub(crate) async fn is_peer_approved(db: &DatabaseConnection, peer: &peer::Model
         return true;
     }
     peer.connection_status == "accepted"
+}
+
+/// Whether our relay credentials may be sent to `peer`: the owner accepted it,
+/// or does not validate connections, and did not end the pairing. What cannot
+/// be read counts as a refusal.
+pub(crate) async fn may_receive_relay_credentials(
+    db: &DatabaseConnection,
+    peer: &peer::Model,
+) -> bool {
+    let approved = peer.connection_status == "accepted"
+        || !read_connection_validation(db).await.unwrap_or(true);
+    approved
+        && !crate::services::hub_catalog_readers::held_back(db, peer)
+            .await
+            .unwrap_or(true)
+}
+
+#[cfg(test)]
+mod connection_validation_tests {
+    use super::read_connection_validation;
+
+    #[tokio::test]
+    async fn a_setting_that_cannot_be_read_is_not_a_setting_that_is_off() {
+        // A database without its schema: the profile cannot be read.
+        let db = sea_orm::Database::connect("sqlite::memory:")
+            .await
+            .expect("connect");
+
+        assert!(read_connection_validation(&db).await.is_err());
+    }
 }
 
 #[cfg(test)]

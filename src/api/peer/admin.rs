@@ -40,10 +40,10 @@ pub async fn auto_approve_all_peers(
         active.connection_status = Set("accepted".to_string());
         active.auto_approve = Set(true);
         active.updated_at = Set(chrono::Utc::now().to_rfc3339());
-        // Like accepting one library: it waited without any book, tell it
-        // the catalogue is open now.
+        // Like accepting one library: it waited without any book nor our
+        // relay credentials.
         if let Ok(accepted) = active.update(&db).await {
-            crate::services::catalog_notification::schedule_catalog_changed_for_peer(
+            crate::services::catalog_notification::schedule_acceptance_notices(
                 state.clone(),
                 accepted,
             );
@@ -247,9 +247,9 @@ pub async fn update_peer_status(
                     },
                 )
                 .await;
-                // The library waited without any book: tell it the
-                // catalogue is open now.
-                crate::services::catalog_notification::schedule_catalog_changed_for_peer(
+                // The library waited without any book nor our relay
+                // credentials.
+                crate::services::catalog_notification::schedule_acceptance_notices(
                     state.clone(),
                     updated.clone(),
                 );

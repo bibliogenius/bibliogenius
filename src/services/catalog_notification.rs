@@ -98,19 +98,26 @@ pub fn schedule_if_peer_visibility_changed(
     true
 }
 
-/// Tell one peer, newly accepted, that our catalogue is now open to it.
+/// Send one peer, newly accepted, what it was refused while it waited: our
+/// relay credentials, then the notice that our catalogue is open to it.
+///
+/// The pairing answer gave it no credentials, and it may have left the local
+/// network since: without them here, it could not reach us remotely until
+/// its next sync on the same network, or a new pairing if its version does
+/// not ask for them then.
 ///
 /// A library that asked to pair while connection validation was on got no
-/// book until the owner accepted it. This notice lets an open screen of our
+/// book until the owner accepted it. The notice lets an open screen of our
 /// library reload at once; otherwise the next opening of that screen does.
-/// Like the broadcast, it only travels through the relay, and it is not
+/// Like the broadcast, both only travel through the relay, and they are not
 /// subject to the broadcast's debounce.
-pub fn schedule_catalog_changed_for_peer(state: AppState, peer: peer::Model) {
+pub fn schedule_acceptance_notices(state: AppState, peer: peer::Model) {
     if !crate::services::hub_gate::is_open() {
         tracing::debug!("Catalog notify: skipped, hub gate closed");
         return;
     }
     tokio::spawn(async move {
+        crate::services::relay_poller::send_credentials_to_peer(&state, &peer).await;
         if let Some((relay, message)) = prepare_catalog_changed(&state) {
             send_catalog_changed(&state, &relay, &message, &peer).await;
         }

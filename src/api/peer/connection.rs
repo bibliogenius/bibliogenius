@@ -772,17 +772,17 @@ fn declares_same_identity(existing: &peer::Model, payload: &IncomingConnectionRe
 /// Receive an incoming connection request from a remote peer.
 /// Always creates/updates the peer in local SQLite and returns our E2EE keys.
 pub async fn receive_connection_request(
-    State(db): State<DatabaseConnection>,
+    State(state): State<crate::infrastructure::AppState>,
     Json(payload): Json<IncomingConnectionRequest>,
 ) -> impl IntoResponse {
-    register_connection_request(db, payload, probe_ed25519_at).await
+    register_connection_request(state, payload, probe_ed25519_at).await
 }
 
 /// Body of [`receive_connection_request`]. `probe` answers with the ed25519 key
 /// served at a URL's `/api/config`, or `None` when nothing trustworthy answers;
 /// it is injected so the tests run without a network.
 pub(crate) async fn register_connection_request<F, Fut>(
-    db: DatabaseConnection,
+    state: crate::infrastructure::AppState,
     mut payload: IncomingConnectionRequest,
     probe: F,
 ) -> axum::response::Response
@@ -790,6 +790,7 @@ where
     F: Fn(String) -> Fut,
     Fut: std::future::Future<Output = Option<String>>,
 {
+    let db = state.db().clone();
     // Only the origin of the address is kept, for the lookups, the identity
     // probe and the stored row alike (ADR-026).
     payload.url = match peer_origin(&payload.url) {
@@ -817,6 +818,31 @@ where
     // Determine if peer sent E2EE keys
     let key_exchange_done =
         payload.ed25519_public_key.is_some() && payload.x25519_public_key.is_some();
+
+    // This answer is plaintext, to a caller nothing identifies: it carries our
+    // relay credentials only when any library of the network may have them,
+    // that is when the owner does not validate connections and did not end
+    // the pairing with this one.
+    // A setting that cannot be read counts as on.
+    let validation = read_connection_validation(&db).await.unwrap_or(true);
+    let mut pairing_ended = crate::services::hub_catalog_readers::pairing_ended(
+        &db,
+        payload.library_uuid.as_deref(),
+        payload.ed25519_public_key.as_deref(),
+    )
+    .await
+    .unwrap_or(true);
+    if let Ok(Some(known)) = &existing {
+        pairing_ended = pairing_ended
+            || crate::services::hub_catalog_readers::held_back(&db, known)
+                .await
+                .unwrap_or(true);
+    }
+    let my_relay = if validation || pairing_ended {
+        None
+    } else {
+        crate::api::relay::get_my_relay_config(&db).await
+    };
 
     match existing {
         Ok(Some(existing_peer)) => {
@@ -984,8 +1010,12 @@ where
                 );
             }
 
-            // Load our relay config to include in response
-            let my_relay = crate::api::relay::get_my_relay_config(&db).await;
+            // An accepted library pairing again may have lost our credentials.
+            // They leave sealed for its pinned key, not in this answer: its
+            // uuid and keys are public, so anyone can name it.
+            if validation && !pairing_ended && proven && !first_exchange {
+                schedule_credential_resend(&state, peer_id);
+            }
 
             (
                 StatusCode::OK,
@@ -1017,15 +1047,7 @@ where
             // on, and always when the owner ended a pairing with this
             // library, known by its uuid or its signing key: an ex-peer must
             // not pair itself back in (ADR-072 D4).
-            let pairing_ended = crate::services::hub_catalog_readers::pairing_ended(
-                &db,
-                payload.library_uuid.as_deref(),
-                payload.ed25519_public_key.as_deref(),
-            )
-            .await
-            .unwrap_or(true);
-            let connection_status = if pairing_ended || is_connection_validation_enabled(&db).await
-            {
+            let connection_status = if pairing_ended || validation {
                 "pending"
             } else {
                 "accepted"
@@ -1049,13 +1071,10 @@ where
                 ..Default::default()
             };
 
-            // Load our relay config to include in response
-            let my_relay = crate::api::relay::get_my_relay_config(&db).await;
-
             match new_peer.insert(&db).await {
                 Ok(ref inserted) => {
                     tracing::info!(
-                        "Peer: Created new peer '{}' (id={}, e2ee={}, relay={}, status={})",
+                        "Peer: Created new peer '{}' (id={}, e2ee={}, relay_given={}, status={})",
                         peer_name_for_notif,
                         inserted.id,
                         key_exchange_done,
@@ -1128,6 +1147,60 @@ where
         )
             .into_response(),
     }
+}
+
+/// How long after its pairing request an accepted peer is sent our relay
+/// credentials. It may only store our keys once it has read our answer, and
+/// its poller drops an envelope it cannot open yet.
+#[cfg(not(test))]
+const CREDENTIAL_RESEND_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
+#[cfg(test)]
+const CREDENTIAL_RESEND_DELAY: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Sends our relay credentials to an accepted peer that paired again, sealed
+/// in its own mailbox, in the background. One sending at a time per peer, and
+/// none again soon after one that went through.
+fn schedule_credential_resend(state: &crate::infrastructure::AppState, peer_id: i32) {
+    if !state.claim_credential_resend(peer_id) {
+        return;
+    }
+    let state = state.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(CREDENTIAL_RESEND_DELAY).await;
+        if !resend_relay_credentials(&state, peer_id).await {
+            state.release_credential_resend(peer_id);
+        }
+    });
+}
+
+/// Body of [`schedule_credential_resend`]: whether the credentials left.
+///
+/// An unauthenticated request triggers this, and may just have rewritten the
+/// mailbox on the row: nothing is sent to another relay than ours. A peer
+/// registered elsewhere asks for them over the encrypted endpoint at its next
+/// sync on the local network, or needs an invitation if its version does not
+/// know that request.
+async fn resend_relay_credentials(state: &crate::infrastructure::AppState, peer_id: i32) -> bool {
+    let db = state.db();
+    // Read again: the owner may have removed the peer in the meantime.
+    let Ok(Some(peer)) = peer::Entity::find_by_id(peer_id).one(db).await else {
+        return false;
+    };
+    let Some(ours) = crate::api::relay::get_my_relay_config(db).await else {
+        return false;
+    };
+    let on_our_relay = peer
+        .relay_url
+        .as_deref()
+        .is_some_and(|url| url.trim_end_matches('/') == ours.relay_url.trim_end_matches('/'));
+    let has_mailbox = peer
+        .mailbox_id
+        .as_deref()
+        .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok());
+    on_our_relay
+        && has_mailbox
+        && may_receive_relay_credentials(db, &peer).await
+        && crate::services::relay_poller::send_credentials_to_peer(state, &peer).await
 }
 
 /// Notify a remote peer that we are disconnecting.
