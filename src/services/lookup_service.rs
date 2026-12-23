@@ -6,6 +6,9 @@
 use futures::future::Either;
 use sea_orm::DatabaseConnection;
 
+use crate::modules::integrations::national_catalogs::{
+    CATALOGS as NATIONAL_CATALOGS, NationalCatalog,
+};
 use crate::openlibrary::BookMetadata;
 
 /// True when `isbn` holds nothing to look up once separators are stripped.
@@ -22,6 +25,8 @@ fn is_blank_isbn(isbn: &str) -> bool {
 ///
 /// Source priority depends on ISBN origin and user language:
 /// - French ISBNs (978-2…): BNF SPARQL → SUDOC → BNF SRU → Inventaire → OpenLibrary → Google
+/// - German, Spanish and Swedish ISBNs (978-3, 978-84, 978-91): the national
+///   catalogue of the registration group → Inventaire → OpenLibrary → Google
 /// - Others: Inventaire → OpenLibrary → BNF (if user lang is French) → Google
 ///
 /// Returns `Ok(None)` when no source has data for this ISBN, and without
@@ -66,11 +71,13 @@ async fn lookup(
     }
 
     // Load profile config to check enabled providers and API keys
+    let mut disabled_national_catalogs: Vec<&'static str> = Vec::new();
     let (enable_openlibrary, enable_google, enable_inventaire, enable_bnf, google_api_key) =
         match ProfileEntity::find_by_id(1).one(db).await {
             Ok(Some(profile_model)) => {
                 let modules: Vec<String> =
                     serde_json::from_str(&profile_model.enabled_modules).unwrap_or_default();
+                disabled_national_catalogs = national_catalogs_turned_off(&modules);
                 let api_keys: std::collections::HashMap<String, String> = profile_model
                     .api_keys
                     .as_deref()
@@ -105,6 +112,8 @@ async fn lookup(
 
     let plan = Plan {
         french_catalogs: enable_bnf && is_french_isbn,
+        national_catalog: national_catalog_for(&clean_isbn, &disabled_national_catalogs),
+        national_catalog_budget: openlibrary_budget.map(|_| NATIONAL_CATALOG_BUDGET),
         bnf_for_french_reader: enable_bnf && user_lang_is_french && !is_french_isbn,
         inventaire: enable_inventaire,
         openlibrary: enable_openlibrary,
@@ -116,11 +125,37 @@ async fn lookup(
     Ok(assemble(answers, isbn, &user_langs))
 }
 
+/// The national catalogues the profile turned off, by key: a
+/// `disable_fallback:<key>` module, as for the other sources.
+fn national_catalogs_turned_off(modules: &[String]) -> Vec<&'static str> {
+    NATIONAL_CATALOGS
+        .iter()
+        .map(|c| c.key)
+        .filter(|key| modules.contains(&format!("disable_fallback:{}", key)))
+        .collect()
+}
+
+/// The national catalogue to ask about this ISBN: the one of its registration
+/// group, unless it is turned off.
+fn national_catalog_for(
+    clean_isbn: &str,
+    turned_off: &[&'static str],
+) -> Option<&'static NationalCatalog> {
+    crate::modules::integrations::national_catalogs::catalog_for_isbn(clean_isbn)
+        .filter(|c| !turned_off.contains(&c.key))
+}
+
 /// Which sources one lookup may query, from the profile's toggles, the ISBN's
 /// registration group and the reader's languages.
 struct Plan {
     /// BnF SPARQL, then SUDOC, then BnF SRU: French ISBNs only.
     french_catalogs: bool,
+    /// The national catalogue of the ISBN's registration group, outside
+    /// France, unless the profile turned it off.
+    national_catalog: Option<&'static NationalCatalog>,
+    /// How long, from the start, the national catalogue is waited for once
+    /// Inventaire or OpenLibrary has the book; `None` waits for it.
+    national_catalog_budget: Option<std::time::Duration>,
     /// BnF for a non-French ISBN asked by a French reader, as a last resort
     /// before Google.
     bnf_for_french_reader: bool,
@@ -128,16 +163,18 @@ struct Plan {
     openlibrary: bool,
     google: bool,
     /// How long, from the start, the OpenLibrary record is waited for once a
-    /// French catalog or Inventaire has the book; `None` waits for it.
+    /// catalog (French or national) or Inventaire has the book; `None` waits
+    /// for it.
     openlibrary_budget: Option<std::time::Duration>,
 }
 
 /// What each source answered for one ISBN.
 #[derive(Default)]
 struct Answers {
-    /// The catalog record: the first French catalog that has the book, or BnF
-    /// for a French reader's non-French ISBN. Its cover is the one the record
-    /// carried, if any (only BnF SPARQL gives one).
+    /// The catalog record: the first French catalog that has the book, the
+    /// national catalogue of another registration group, or BnF for a French
+    /// reader's non-French ISBN. Its cover is the one the record carried, if
+    /// any (only BnF SPARQL gives one).
     catalog: Option<BookMetadata>,
     inventaire: Option<crate::inventaire_client::InventaireMetadata>,
     openlibrary: Option<BookMetadata>,
@@ -166,6 +203,11 @@ trait LookupSources {
     async fn bnf_sparql(&self, clean_isbn: &str) -> Option<BookMetadata>;
     async fn sudoc(&self, clean_isbn: &str) -> Option<BookMetadata>;
     async fn bnf_sru(&self, clean_isbn: &str) -> Option<BookMetadata>;
+    async fn national_catalog(
+        &self,
+        catalog: &'static NationalCatalog,
+        clean_isbn: &str,
+    ) -> Option<BookMetadata>;
     async fn inventaire(&self, isbn: &str) -> Option<crate::inventaire_client::InventaireMetadata>;
     async fn openlibrary(&self, isbn: &str) -> Option<BookMetadata>;
     async fn google(&self, isbn: &str) -> Option<BookMetadata>;
@@ -177,6 +219,50 @@ trait LookupSources {
 /// record is waited for once a French catalog or Inventaire has the book. See
 /// [`gather_answers`].
 const OPENLIBRARY_BUDGET: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// How long, from the start of a lookup someone waits for, a national
+/// catalogue is waited for once Inventaire or OpenLibrary has the book. See
+/// [`national_catalog_within_budget`].
+///
+/// The DNB answered in 0.6 to 0.9 s on 30 lookups (2026-12-23), and in 1.6 to
+/// 1.8 s on the 6 of them it first refused with a 429 and was asked again a
+/// second later: the budget covers that second request, not a third.
+const NATIONAL_CATALOG_BUDGET: std::time::Duration = std::time::Duration::from_millis(2500);
+
+/// Wait for a national catalogue's answer, but past `budget` only as long as
+/// no other source has the book.
+///
+/// Without a bound a scan could wait for three requests of five seconds each
+/// to a busy catalogue, 17 s with the pauses between them, while Inventaire
+/// had answered in the first second. The catalogue is still the one source
+/// that has most of its country's books, so when nobody else has the book its
+/// answer is waited for to the end.
+async fn national_catalog_within_budget<F>(
+    lookup: F,
+    budget: Option<std::time::Duration>,
+    found_elsewhere: &std::sync::atomic::AtomicBool,
+    found_signal: &tokio::sync::Notify,
+) -> Option<BookMetadata>
+where
+    F: std::future::Future<Output = Option<BookMetadata>>,
+{
+    let Some(budget) = budget else {
+        return lookup.await;
+    };
+    tokio::pin!(lookup);
+    if let Ok(answer) = tokio::time::timeout(budget, &mut lookup).await {
+        return answer;
+    }
+    if found_elsewhere.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    let found = found_signal.notified();
+    tokio::pin!(found);
+    match futures::future::select(lookup, found).await {
+        Either::Left((answer, _)) => answer,
+        Either::Right(_) => None,
+    }
+}
 
 /// Ask every source at once, so a lookup waits for its slowest source rather
 /// than for the sum of them all.
@@ -217,23 +303,46 @@ async fn gather_answers<S: LookupSources>(
     isbn: &str,
     clean_isbn: &str,
 ) -> Answers {
+    // Lets the national catalogue's wait end once another source has the book.
+    let found_elsewhere = std::sync::atomic::AtomicBool::new(false);
+    let found_signal = tokio::sync::Notify::new();
+    let tell_found_elsewhere = || {
+        found_elsewhere.store(true, std::sync::atomic::Ordering::Relaxed);
+        found_signal.notify_waiters();
+    };
     let catalog = async {
         if plan.french_catalogs {
             first_french_catalog(sources, clean_isbn).await
+        } else if let Some(national) = plan.national_catalog {
+            national_catalog_within_budget(
+                sources.national_catalog(national, clean_isbn),
+                plan.national_catalog_budget,
+                &found_elsewhere,
+                &found_signal,
+            )
+            .await
         } else {
             None
         }
     };
     let inventaire = async {
         if plan.inventaire {
-            sources.inventaire(isbn).await
+            let answer = sources.inventaire(isbn).await;
+            if answer.is_some() {
+                tell_found_elsewhere();
+            }
+            answer
         } else {
             None
         }
     };
     let openlibrary = async {
         if plan.openlibrary {
-            sources.openlibrary(isbn).await
+            let answer = sources.openlibrary(isbn).await;
+            if answer.is_some() {
+                tell_found_elsewhere();
+            }
+            answer
         } else {
             None
         }
@@ -310,7 +419,11 @@ async fn gather_answers<S: LookupSources>(
     };
     // Only once Inventaire and OpenLibrary have both missed, as in the
     // sequential chain: a rare path, not worth a request on every lookup.
-    if plan.bnf_for_french_reader && answers.inventaire.is_none() && answers.openlibrary.is_none() {
+    if plan.bnf_for_french_reader
+        && answers.catalog.is_none()
+        && answers.inventaire.is_none()
+        && answers.openlibrary.is_none()
+    {
         answers.catalog = sources.bnf_sparql(clean_isbn).await;
     }
     answers
@@ -334,11 +447,13 @@ async fn first_french_catalog<S: LookupSources>(
 /// Build the result from the sources' answers, whatever order they came in.
 ///
 /// The primary record is the first present in this order: the catalog record,
-/// Inventaire, OpenLibrary, Google. (The catalog record for a non-French ISBN
-/// only exists when Inventaire and OpenLibrary both missed, which puts it after
-/// them, see [`gather_answers`].) A primary without a cover takes the first
-/// cover found among the sources not yet tried for it. Then the fields it left
-/// empty are filled from the other records, see [`fill_empty_fields`].
+/// Inventaire, OpenLibrary, Google. (The BnF record for a French reader's
+/// non-French ISBN only exists when Inventaire and OpenLibrary both missed,
+/// which puts it after them, see [`gather_answers`].) A primary without a
+/// cover takes the first cover found among the sources not yet tried for it.
+/// Then the fields it left empty are filled from the other records, see
+/// [`fill_empty_fields`], and a primary that names no author takes the
+/// authors of the first other record that names some.
 fn assemble(answers: Answers, isbn: &str, user_langs: &[String]) -> Option<BookMetadata> {
     let Answers {
         catalog,
@@ -374,6 +489,23 @@ fn assemble(answers: Answers, isbn: &str, user_langs: &[String]) -> Option<BookM
     // registration group → title language → first reading language. Used below to
     // reject a wrong-language summary recovered during gap-fill.
     let target_lang = crate::utils::lang::target_summary_language(isbn, &primary.title, user_langs);
+
+    // A catalogue record may name nobody: a national catalogue gives no
+    // author rather than a contributor it cannot tell from the illustrator.
+    // Same order as the primary's: Inventaire, OpenLibrary, Google.
+    if primary.authors.is_empty() {
+        let named_elsewhere = [
+            inventaire.as_ref().map(|m| &m.authors),
+            openlibrary.as_ref().map(|m| &m.authors),
+            google.as_ref().map(|m| &m.authors),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|authors| !authors.is_empty());
+        if let Some(authors) = named_elsewhere {
+            primary.authors = authors.clone();
+        }
+    }
 
     // Language gate: reject an OpenLibrary/Google summary that is not in the target
     // language before it can fill the gap (Inventaire carries no summary here).
@@ -543,6 +675,22 @@ fn metadata_from_bnf_book(
     }
 }
 
+/// Map a national catalogue record onto the lookup result. These catalogues
+/// give no cover: the other sources' covers are used.
+fn metadata_from_catalog_book(
+    book: crate::modules::integrations::marc21::CatalogBook,
+) -> BookMetadata {
+    BookMetadata {
+        title: book.title,
+        authors: make_authors_from_name(book.author),
+        publisher: book.publisher,
+        publication_year: book.publication_year.map(|y| y.to_string()),
+        cover_url: None,
+        summary: book.summary.filter(|s| !s.trim().is_empty()),
+        page_count: book.page_count,
+    }
+}
+
 /// Map an Inventaire record onto the lookup result when Inventaire is the
 /// primary source.
 ///
@@ -629,6 +777,35 @@ impl LookupSources for LiveSources {
             }
             Err(e) => {
                 tracing::debug!("BNF SRU lookup failed for {}: {}", clean_isbn, e);
+                None
+            }
+        }
+    }
+
+    async fn national_catalog(
+        &self,
+        catalog: &'static NationalCatalog,
+        clean_isbn: &str,
+    ) -> Option<BookMetadata> {
+        tracing::debug!("Trying {} for ISBN {}", catalog.name, clean_isbn);
+        match crate::modules::integrations::national_catalogs::lookup_isbn(catalog, clean_isbn)
+            .await
+        {
+            Ok(Some(book)) => {
+                tracing::info!(
+                    "{} found book for ISBN {}: {}",
+                    catalog.name,
+                    clean_isbn,
+                    book.title
+                );
+                Some(metadata_from_catalog_book(book))
+            }
+            Ok(None) => {
+                tracing::debug!("{} has no record for ISBN {}", catalog.name, clean_isbn);
+                None
+            }
+            Err(e) => {
+                tracing::debug!("{} lookup failed for {}: {}", catalog.name, clean_isbn, e);
                 None
             }
         }
@@ -1072,9 +1249,12 @@ mod tests {
         bnf: Option<&'static str>,
         sudoc: Option<&'static str>,
         bnf_sru: Option<&'static str>,
+        national: Option<&'static str>,
         inventaire: Option<&'static str>,
         openlibrary: Option<&'static str>,
         google: Option<&'static str>,
+        /// The national catalogue's own delay, when it differs from the others'.
+        national_delay: Option<Duration>,
         /// OpenLibrary's own delay, when it differs from the others'.
         openlibrary_delay: Option<Duration>,
         calls: Mutex<Vec<String>>,
@@ -1111,6 +1291,14 @@ mod tests {
         async fn bnf_sru(&self, _: &str) -> Option<BookMetadata> {
             self.answer("bnf_sru", self.bnf_sru).await
         }
+        async fn national_catalog(
+            &self,
+            catalog: &'static NationalCatalog,
+            _: &str,
+        ) -> Option<BookMetadata> {
+            let delay = self.national_delay.unwrap_or(self.delay);
+            self.answer_after(delay, catalog.key, self.national).await
+        }
         async fn inventaire(
             &self,
             _: &str,
@@ -1136,6 +1324,8 @@ mod tests {
     fn every_source() -> Plan {
         Plan {
             french_catalogs: true,
+            national_catalog: None,
+            national_catalog_budget: Some(NATIONAL_CATALOG_BUDGET),
             bnf_for_french_reader: false,
             inventaire: true,
             openlibrary: true,
@@ -1277,6 +1467,8 @@ mod tests {
         let sources = FakeSources::default();
         let plan = Plan {
             french_catalogs: false,
+            national_catalog: None,
+            national_catalog_budget: Some(NATIONAL_CATALOG_BUDGET),
             bnf_for_french_reader: false,
             inventaire: false,
             openlibrary: true,
@@ -1327,6 +1519,234 @@ mod tests {
         let langs = vec!["fr".to_string()];
         let book = assemble(answers, ENGLISH_ISBN, &langs).unwrap();
         assert_eq!(book.title, "BnF");
+    }
+
+    const GERMAN_ISBN: &str = "9783551518415";
+
+    /// What `lookup` plans for a German ISBN asked by a French reader.
+    fn german_isbn_plan() -> Plan {
+        Plan {
+            french_catalogs: false,
+            national_catalog: crate::modules::integrations::national_catalogs::catalog_for_isbn(
+                GERMAN_ISBN,
+            ),
+            bnf_for_french_reader: true,
+            ..every_source()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_german_isbn_is_asked_to_the_german_catalogue_whatever_the_reader_reads() {
+        let sources = FakeSources {
+            national: Some("DNB"),
+            openlibrary: Some("OpenLibrary"),
+            ..Default::default()
+        };
+        let answers = gather_answers(&sources, &german_isbn_plan(), GERMAN_ISBN, GERMAN_ISBN).await;
+        assert!(sources.asked("dnb"));
+        let langs = vec!["fr".to_string()];
+        let book = assemble(answers, GERMAN_ISBN, &langs).unwrap();
+        assert_eq!(book.title, "DNB");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_national_catalogue_record_is_not_replaced_by_the_bnf_last_resort() {
+        let sources = FakeSources {
+            national: Some("DNB"),
+            bnf: Some("BnF"),
+            ..Default::default()
+        };
+        let answers = gather_answers(&sources, &german_isbn_plan(), GERMAN_ISBN, GERMAN_ISBN).await;
+        assert!(!sources.asked("bnf"));
+        assert_eq!(answers.catalog.map(|m| m.title).as_deref(), Some("DNB"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_national_catalogue_is_asked_alongside_the_other_sources_not_before() {
+        let sources = FakeSources {
+            delay: Duration::from_secs(1),
+            national: Some("DNB"),
+            inventaire: Some("Inventaire"),
+            ..Default::default()
+        };
+        let start = tokio::time::Instant::now();
+        gather_answers(&sources, &german_isbn_plan(), GERMAN_ISBN, GERMAN_ISBN).await;
+        // Two seconds as without the catalogue: a cover nobody has is asked
+        // under both forms of the ISBN.
+        assert_eq!(start.elapsed(), Duration::from_secs(2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_national_catalogue_is_asked_about_a_french_or_an_english_isbn() {
+        for isbn in [FRENCH_ISBN, ENGLISH_ISBN] {
+            let sources = FakeSources::default();
+            let plan = Plan {
+                french_catalogs: isbn == FRENCH_ISBN,
+                national_catalog: crate::modules::integrations::national_catalogs::catalog_for_isbn(
+                    isbn,
+                ),
+                ..every_source()
+            };
+            gather_answers(&sources, &plan, isbn, isbn).await;
+            for catalog in NATIONAL_CATALOGS.iter() {
+                assert!(!sources.asked(catalog.key), "{} for {isbn}", catalog.key);
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_national_catalogue_is_dropped_when_only_openlibrary_finds_the_book_later() {
+        let sources = FakeSources {
+            openlibrary: Some("OpenLibrary"),
+            openlibrary_delay: Some(Duration::from_secs(4)),
+            ..slow_german_catalogue()
+        };
+        let start = tokio::time::Instant::now();
+        let answers = gather_answers(&sources, &german_isbn_plan(), GERMAN_ISBN, GERMAN_ISBN).await;
+        assert_eq!(start.elapsed(), Duration::from_secs(4));
+        assert!(answers.catalog.is_none());
+        assert!(answers.openlibrary.is_some());
+    }
+
+    fn named(title: &str, author: &str) -> BookMetadata {
+        BookMetadata {
+            authors: make_authors_from_name(Some(author.to_string())),
+            ..record(title)
+        }
+    }
+
+    #[test]
+    fn a_catalogue_record_naming_nobody_takes_its_authors_from_another_source() {
+        let book = assemble(
+            Answers {
+                catalog: Some(record("Der Grüffelo")),
+                openlibrary: Some(named("The Gruffalo", "Julia Donaldson")),
+                google: Some(named("Gruffalo", "Somebody Else")),
+                ..Default::default()
+            },
+            GERMAN_ISBN,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(book.title, "Der Grüffelo");
+        assert_eq!(book.authors.len(), 1);
+        assert_eq!(book.authors[0].name, "Julia Donaldson");
+    }
+
+    #[test]
+    fn a_catalogue_record_keeps_the_author_it_names() {
+        let book = assemble(
+            Answers {
+                catalog: Some(named("Das Neinhorn", "Marc-Uwe Kling")),
+                inventaire: Some(inventaire_titled("Inventaire")),
+                ..Default::default()
+            },
+            GERMAN_ISBN,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(book.authors.len(), 1);
+        assert_eq!(book.authors[0].name, "Marc-Uwe Kling");
+    }
+
+    fn slow_german_catalogue() -> FakeSources {
+        FakeSources {
+            national: Some("DNB"),
+            national_delay: Some(Duration::from_secs(17)),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_national_catalogue_is_not_waited_for_when_another_source_has_the_book() {
+        let sources = FakeSources {
+            inventaire: Some("Inventaire"),
+            ..slow_german_catalogue()
+        };
+        let start = tokio::time::Instant::now();
+        let answers = gather_answers(&sources, &german_isbn_plan(), GERMAN_ISBN, GERMAN_ISBN).await;
+        assert_eq!(start.elapsed(), NATIONAL_CATALOG_BUDGET);
+        assert!(answers.catalog.is_none());
+        assert!(answers.inventaire.is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_national_catalogue_is_waited_for_when_no_other_source_has_the_book() {
+        let sources = slow_german_catalogue();
+        let start = tokio::time::Instant::now();
+        let answers = gather_answers(&sources, &german_isbn_plan(), GERMAN_ISBN, GERMAN_ISBN).await;
+        assert_eq!(start.elapsed(), Duration::from_secs(17));
+        assert_eq!(answers.catalog.map(|m| m.title).as_deref(), Some("DNB"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_national_catalogue_is_dropped_when_another_source_finds_the_book_later() {
+        let sources = FakeSources {
+            delay: Duration::from_secs(4),
+            inventaire: Some("Inventaire"),
+            ..slow_german_catalogue()
+        };
+        let start = tokio::time::Instant::now();
+        let answers = gather_answers(&sources, &german_isbn_plan(), GERMAN_ISBN, GERMAN_ISBN).await;
+        // Inventaire's four seconds, then a cover nobody has asked under the
+        // other form of the ISBN: not the catalogue's seventeen.
+        assert_eq!(start.elapsed(), Duration::from_secs(8));
+        assert!(answers.catalog.is_none());
+        assert!(answers.inventaire.is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn without_a_budget_a_slow_national_catalogue_is_waited_for() {
+        let sources = FakeSources {
+            inventaire: Some("Inventaire"),
+            ..slow_german_catalogue()
+        };
+        let plan = Plan {
+            national_catalog_budget: None,
+            openlibrary_budget: None,
+            ..german_isbn_plan()
+        };
+        let answers = gather_answers(&sources, &plan, GERMAN_ISBN, GERMAN_ISBN).await;
+        assert_eq!(answers.catalog.map(|m| m.title).as_deref(), Some("DNB"));
+    }
+
+    #[test]
+    fn a_national_catalogue_turned_off_in_the_profile_is_not_planned() {
+        let modules = vec![
+            "enable_google_books".to_string(),
+            "disable_fallback:dnb".to_string(),
+        ];
+        let turned_off = national_catalogs_turned_off(&modules);
+        assert_eq!(turned_off, vec!["dnb"]);
+        assert!(national_catalog_for(GERMAN_ISBN, &turned_off).is_none());
+        // The others stay on, and an untouched profile asks the German one.
+        assert_eq!(
+            national_catalog_for("9789129721591", &turned_off).map(|c| c.key),
+            Some("libris")
+        );
+        assert_eq!(
+            national_catalog_for(GERMAN_ISBN, &national_catalogs_turned_off(&[])).map(|c| c.key),
+            Some("dnb")
+        );
+    }
+
+    #[test]
+    fn a_national_catalogue_record_carries_every_field_but_a_cover() {
+        let meta = metadata_from_catalog_book(crate::modules::integrations::marc21::CatalogBook {
+            title: "Das Neinhorn".to_string(),
+            author: Some("Marc-Uwe Kling".to_string()),
+            publisher: Some("Carlsen".to_string()),
+            publication_year: Some(2019),
+            page_count: Some(44),
+            summary: Some("  ".to_string()),
+        });
+        assert_eq!(meta.title, "Das Neinhorn");
+        assert_eq!(meta.authors[0].name, "Marc-Uwe Kling");
+        assert_eq!(meta.publisher.as_deref(), Some("Carlsen"));
+        assert_eq!(meta.publication_year.as_deref(), Some("2019"));
+        assert_eq!(meta.page_count, Some(44));
+        assert_eq!(meta.summary, None);
+        assert_eq!(meta.cover_url, None);
     }
 
     fn answers(

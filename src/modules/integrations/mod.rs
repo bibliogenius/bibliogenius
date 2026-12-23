@@ -1,6 +1,8 @@
 pub mod bnf;
 pub mod google_books;
 pub mod inventaire;
+pub mod marc21;
+pub mod national_catalogs;
 pub mod openlibrary;
 pub mod publisher_sites;
 pub mod sudoc;

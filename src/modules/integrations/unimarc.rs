@@ -42,6 +42,16 @@ fn join_name(parts: AuthorParts) -> Option<String> {
 /// roman-numeral front matter, dimensions) is ignored. Returns `None` when no
 /// such pair exists ("non paginé", "pagination multiple").
 pub fn page_count_from_extent(extent: &str) -> Option<u32> {
+    page_count_before_unit(extent, |word| word.starts_with('p'))
+}
+
+/// The number that directly precedes a pages word in an extent statement.
+/// `is_pages_word` receives the lowercased word and says whether it names
+/// pages in the cataloguing languages of the caller ("p.", "S.", "sidor").
+pub(crate) fn page_count_before_unit(
+    extent: &str,
+    is_pages_word: impl Fn(&str) -> bool,
+) -> Option<u32> {
     let mut last_number: Option<u32> = None;
     let separators =
         |c: char| c.is_whitespace() || matches!(c, '(' | ')' | ',' | ';' | ':' | '-' | '[' | ']');
@@ -52,7 +62,7 @@ pub fn page_count_from_extent(extent: &str) -> Option<u32> {
         }
         let digits_len = token.chars().take_while(|c| c.is_ascii_digit()).count();
         let (digits, rest) = token.split_at(digits_len);
-        let is_pages_word = rest.to_ascii_lowercase().starts_with('p');
+        let is_pages_word = is_pages_word(&rest.to_lowercase());
         if digits.is_empty() {
             if is_pages_word && let Some(n) = last_number {
                 return Some(n);
