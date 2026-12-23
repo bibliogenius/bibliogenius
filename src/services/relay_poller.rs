@@ -467,8 +467,9 @@ async fn process_relay_message(
     }
 
     // An ex-peer still holds our write token: until the owner restores the
-    // pairing it may only leave or move its own mailbox (ADR-072 D4). The
-    // message is acked, so it is not fetched again.
+    // pairing it may only leave or move its own mailbox (ADR-072 D4), and be
+    // told that it waits once it asked to pair again. The message is acked,
+    // so it is not fetched again.
     if !matches!(
         clear_message.message_type.as_str(),
         "peer_disconnect" | "relay_credential_update"
@@ -479,6 +480,39 @@ async fn process_relay_message(
             false
         })
     {
+        let reply_to = clear_message
+            .reply_to_mailbox
+            .as_deref()
+            .zip(clear_message.reply_to_write_token.as_deref());
+        let waiting = if REQUEST_RESPONSE_TYPES.contains(&message_type) {
+            crate::api::e2ee::waiting_ex_peer_answer(sender_peer, message_type)
+        } else {
+            None
+        };
+        if let (Some((response_type, payload)), Some((mailbox, write_token))) = (waiting, reply_to)
+        {
+            // Told that it waits, where its request asks. What is stored of
+            // its mailbox does not follow a library not let back in.
+            let answer = ClearMessage {
+                message_type: response_type.to_string(),
+                payload,
+                timestamp: chrono::Utc::now().timestamp(),
+                message_id: uuid::Uuid::new_v4().to_string(),
+                correlation_id: clear_message.correlation_id.clone(),
+                reply_to_mailbox: None,
+                reply_to_write_token: None,
+            };
+            return RelayTransport::new(Some(crypto_service.clone()))
+                .deposit_response(
+                    relay_url,
+                    mailbox,
+                    write_token,
+                    &known_peers[peer_index].x25519_public,
+                    &answer,
+                )
+                .await
+                .map_err(|e| format!("failed to deposit the answer to a waiting ex-peer: {e}"));
+        }
         tracing::warn!(
             "Relay poller: dropped '{}' from peer {} whose pairing was ended",
             clear_message.message_type,

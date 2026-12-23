@@ -116,6 +116,26 @@ impl FakeHub {
         Self { server, mailboxes }
     }
 
+    /// Publish a directory profile under `node_id` with this X25519 key.
+    pub(crate) async fn publish_profile(&self, node_id: &str, x25519_hex: &str) {
+        Mock::given(wiremock::matchers::path(format!(
+            "/api/directory/{node_id}"
+        )))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "node_id": node_id,
+            "display_name": "Library",
+            "description": null,
+            "book_count": 1,
+            "location_country": null,
+            "requires_approval": false,
+            "last_seen_at": null,
+            "write_token": null,
+            "x25519_public_key": x25519_hex,
+        })))
+        .mount(&self.server)
+        .await;
+    }
+
     pub(crate) fn set_acks_failing(&self, failing: bool) {
         self.mailboxes.0.lock().expect("hub lock").acks_failing = failing;
     }

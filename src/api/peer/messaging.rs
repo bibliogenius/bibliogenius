@@ -855,8 +855,9 @@ async fn fetch_hub_profile(
     response.json().await.ok()
 }
 
-/// How long [`hub_confirms_new_keys`] waits for the hub: the whole sync
-/// must answer within the app's 10 s receive timeout.
+/// How long [`hub_confirms_new_keys`] and [`hub_confirms_pinned_key`] wait
+/// for the hub: the whole sync must answer within the app's 10 s receive
+/// timeout.
 const HUB_KEY_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Whether the hub confirms that `peer_model` now has other keys: the
@@ -886,6 +887,32 @@ pub async fn hub_confirms_new_keys(db: &DatabaseConnection, peer_model: &peer::M
     matches!(
         profile.x25519_public_key.as_deref(),
         Some(published) if !published.eq_ignore_ascii_case(pinned)
+    )
+}
+
+/// Whether the hub vouches for the library uuid `peer_model` declares: the
+/// profile it publishes under that uuid carries the X25519 key pinned at
+/// pairing.
+///
+/// A uuid is only what a peer declared, and it is public. A profile belongs
+/// to its first registrant, so nobody else can publish its own key under
+/// that uuid. False when the hub cannot be asked in time, publishes no key
+/// or another one, or no key was pinned.
+pub(crate) async fn hub_confirms_pinned_key(
+    db: &DatabaseConnection,
+    peer_model: &peer::Model,
+) -> bool {
+    let Some(pinned) = peer_model.x25519_public_key.as_deref() else {
+        return false;
+    };
+    let Ok(Some(profile)) =
+        tokio::time::timeout(HUB_KEY_CHECK_TIMEOUT, fetch_hub_profile(db, peer_model)).await
+    else {
+        return false;
+    };
+    matches!(
+        profile.x25519_public_key.as_deref(),
+        Some(published) if published.eq_ignore_ascii_case(pinned)
     )
 }
 

@@ -247,7 +247,34 @@ pub(crate) async fn connection_pending_answer(
         "E2EE: {request_type} from peer {} refused, connection awaiting approval",
         sender_peer.id
     );
-    Some((response_type, json!({ "error": CONNECTION_PENDING })))
+    Some((response_type, connection_pending_payload()))
+}
+
+fn connection_pending_payload() -> serde_json::Value {
+    json!({ "error": CONNECTION_PENDING })
+}
+
+/// What to answer a catalogue request from a library the owner ended the
+/// pairing with, once it has asked to pair again and waits: the same sealed
+/// [`CONNECTION_PENDING`] as any waiting library, so that it empties its copy
+/// of the catalogue. `None` for anything else it sends, and for a row that
+/// does not wait: the caller refuses those (ADR-072 D4).
+///
+/// Whether the owner validates connections does not count here: only the
+/// owner lets this library back in.
+pub(crate) fn waiting_ex_peer_answer(
+    sender_peer: &peer::Model,
+    request_type: &str,
+) -> Option<(&'static str, serde_json::Value)> {
+    if sender_peer.connection_status != "pending" {
+        return None;
+    }
+    let response_type = catalogue_response_type(request_type)?;
+    tracing::info!(
+        "E2EE: {request_type} from peer {} refused, pairing ended and awaiting approval",
+        sender_peer.id
+    );
+    Some((response_type, connection_pending_payload()))
 }
 
 /// Whether `answer` tells us its sender has not accepted our library yet.
@@ -269,7 +296,8 @@ pub(crate) fn connection_pending_response() -> axum::response::Response {
 /// that our library waits for its approval has its catalogue removed from
 /// our cache (copied before it validated connections), delta cursor
 /// included. Only an answer opened with the owner's pinned keys may come
-/// here, so nobody else can empty the cache.
+/// here, so nobody else can empty that cache. The copy of its hub catalogue
+/// goes too, once the hub confirms that the library uuid is the owner's.
 pub(crate) async fn forget_catalogue_of_waiting_owner(
     db: &DatabaseConnection,
     owner: &peer::Model,
@@ -287,6 +315,21 @@ pub(crate) async fn forget_catalogue_of_waiting_owner(
             "E2EE: peer {} awaits approval of our library, cache not removed: {e}",
             owner.id
         ),
+    }
+    // The uuid is what the owner declared: the hub copy filed under it goes
+    // only once the hub publishes the owner's pinned key there. Without it
+    // a peer could name another library and have that copy removed.
+    if let Some(library_uuid) = owner.library_uuid.as_deref()
+        && crate::api::peer::holds_hub_catalog_cache(db, library_uuid).await
+    {
+        if crate::api::peer::hub_confirms_pinned_key(db, owner).await {
+            crate::api::peer::purge_hub_catalog_cache(db, library_uuid).await;
+        } else {
+            tracing::info!(
+                "E2EE: hub catalogue copy kept for peer {}, the hub does not confirm its key",
+                owner.id
+            );
+        }
     }
 }
 
@@ -357,8 +400,9 @@ pub async fn dispatch_clear_message(
 ) -> axum::response::Response {
     let db = state.db();
     // An ex-peer still holds our write token: until the owner restores the
-    // pairing it gets nothing but the right to leave (ADR-072 D4). A failed
-    // lookup lets the message through, as before the mark existed.
+    // pairing it gets nothing but the right to leave (ADR-072 D4), and, once
+    // it asked to pair again, the news that it waits. A failed lookup lets
+    // the message through, as before the mark existed.
     if !matches!(
         clear_message.message_type.as_str(),
         "peer_disconnect" | "relay_credential_update"
@@ -369,6 +413,16 @@ pub async fn dispatch_clear_message(
             false
         })
     {
+        if let Some((response_type, payload)) =
+            waiting_ex_peer_answer(sender_peer, &clear_message.message_type)
+        {
+            return seal_response(
+                crypto_service,
+                &known_peers[peer_index],
+                response_type,
+                payload,
+            );
+        }
         tracing::warn!(
             "E2EE: refused {} from peer {} whose pairing was ended",
             clear_message.message_type,

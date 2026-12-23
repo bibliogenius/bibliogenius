@@ -372,3 +372,202 @@ async fn a_late_refusal_nobody_waits_for_leaves_the_cache_alone() {
 
     assert_eq!(alice_cached_books_of_bruno(&p).await, 1);
 }
+
+/// Bruno ended the pairing with Alice, Alice asked again, and Bruno has not
+/// answered: her row is back, waiting, under the mark of the ended pairing.
+/// Bruno has one public book.
+async fn alice_asks_again_after_bruno_ended_the_pairing(validation: bool) -> Pair {
+    let p = paired().await;
+    set_connection_validation(&p.bruno, validation).await;
+    set_alice_status(&p, "pending").await;
+    crate::services::hub_catalog_readers::record_pairing_end(
+        &p.bruno.db,
+        Some(p.alice.uuid.as_str()),
+        Some(p.alice.ed_hex.as_str()),
+    )
+    .await
+    .expect("pairing end");
+    p.bruno.add_book("available").await;
+    p
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_library_asking_again_after_an_ended_pairing_is_told_it_waits_directly() {
+    // With or without connection validation: the owner ended this pairing,
+    // only the owner lets the library back in.
+    for validation in [true, false] {
+        let p = alice_asks_again_after_bruno_ended_the_pairing(validation).await;
+
+        for request in CATALOGUE_REQUESTS {
+            let (status, answer) = ask_bruno_directly(&p, request, catalogue_payload()).await;
+            assert_eq!(status, StatusCode::OK, "{request}, validation {validation}");
+            let answer = answer.unwrap_or_else(|| panic!("{request}: the answer must be sealed"));
+            assert_eq!(answer.message_type, response_type(request), "{request}");
+            assert_eq!(answer.payload, pending_answer(), "{request}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_library_asking_again_after_an_ended_pairing_is_told_it_waits_through_the_relay() {
+    for validation in [true, false] {
+        let p = alice_asks_again_after_bruno_ended_the_pairing(validation).await;
+
+        for request in RELAYED_CATALOGUE_REQUESTS {
+            let answer = ask_bruno_by_relay(&p, request, catalogue_payload())
+                .await
+                .unwrap_or_else(|| panic!("{request}, validation {validation}: no answer"));
+            assert_eq!(answer.message_type, response_type(request), "{request}");
+            assert_eq!(answer.payload, pending_answer(), "{request}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn after_an_ended_pairing_nothing_but_the_catalogue_is_answered() {
+    for validation in [true, false] {
+        let p = alice_asks_again_after_bruno_ended_the_pairing(validation).await;
+
+        for request in [
+            "loan_request",
+            "avatar_sync_request",
+            "request_status_query",
+            "relay_credentials_request",
+        ] {
+            let (status, answer) = ask_bruno_directly(&p, request, json!({})).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{request}");
+            assert!(answer.is_none(), "{request}: got {answer:?}");
+        }
+        let relayed = ask_bruno_by_relay(&p, "avatar_sync_request", json!({})).await;
+        assert!(relayed.is_none(), "got {relayed:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ex_peer_whose_row_reads_accepted_stays_refused() {
+    // The mark still stands on an accepted row: the owner did not accept it.
+    let p = alice_asks_again_after_bruno_ended_the_pairing(true).await;
+    set_alice_status(&p, "accepted").await;
+
+    let (status, answer) = ask_bruno_directly(&p, "book_sync_request", json!({})).await;
+    let relayed = ask_bruno_by_relay(&p, "book_sync_request", json!({})).await;
+
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(answer.is_none(), "got {answer:?}");
+    assert!(relayed.is_none(), "got {relayed:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn answering_an_ex_peer_through_the_relay_keeps_its_stored_mailbox() {
+    // The answer goes where the request asks; what Bruno stores of a library
+    // he has not let back in does not follow it.
+    let p = alice_asks_again_after_bruno_ended_the_pairing(true).await;
+    let row = p.bruno.peer_row(p.alice_on_bruno).await.expect("alice row");
+    let mut active: crate::models::peer::ActiveModel = row.into();
+    active.mailbox_id = Set(Some("stored-before".to_string()));
+    active.update(&p.bruno.db).await.expect("update alice row");
+
+    let answer = ask_bruno_by_relay(&p, "book_sync_request", json!({})).await;
+
+    assert_eq!(answer.expect("answer").payload, pending_answer());
+    let row = p.bruno.peer_row(p.alice_on_bruno).await.expect("alice row");
+    assert_eq!(row.mailbox_id.as_deref(), Some("stored-before"));
+}
+
+/// A book of the library `node_id` in Alice's copy of the hub catalogues.
+/// Those rows belong to no peer: they are written with the foreign key off,
+/// as the hub catalogue cache does.
+async fn alice_caches_a_hub_book_of(p: &Pair, node_id: &str) {
+    use sea_orm::ConnectionTrait;
+    p.alice
+        .db
+        .execute_unprepared("PRAGMA foreign_keys = OFF")
+        .await
+        .expect("foreign keys off");
+    crate::models::peer_book::ActiveModel {
+        peer_id: Set(0),
+        node_id: Set(Some(node_id.to_string())),
+        remote_book_id: Set(format!("hub-copy-{node_id}")),
+        title: Set(TITLE.to_string()),
+        synced_at: Set(chrono::Utc::now().to_rfc3339()),
+        owned: Set(true),
+        ..Default::default()
+    }
+    .insert(&p.alice.db)
+    .await
+    .expect("cache hub book");
+    p.alice
+        .db
+        .execute_unprepared("PRAGMA foreign_keys = ON")
+        .await
+        .expect("foreign keys on");
+}
+
+async fn alice_hub_books_of(p: &Pair, node_id: &str) -> u64 {
+    use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter};
+    crate::models::peer_book::Entity::find()
+        .filter(crate::models::peer_book::Column::PeerId.eq(0))
+        .filter(crate::models::peer_book::Column::NodeId.eq(node_id))
+        .count(&p.alice.db)
+        .await
+        .expect("count hub copy")
+}
+
+/// Alice is registered on the hub of the pair, so she can ask it who
+/// publishes what. The hub address is process-wide, hence `#[serial]` on
+/// every test that calls this.
+async fn alice_can_ask_the_hub(p: &Pair) {
+    use sea_orm::ConnectionTrait;
+    p.alice
+        .db
+        .execute_unprepared(
+            "INSERT INTO hub_directory_config (id, node_id, write_token, created_at, updated_at)
+             VALUES (1, 'alice-node', 'alice-token', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .await
+        .expect("register alice on the hub");
+    unsafe { std::env::set_var("HUB_URL", &p.alice.hub_url) };
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial]
+async fn a_waiting_library_forgets_the_hub_copy_of_that_catalogue_only() {
+    const OTHER: &str = "26e4b4d9-acff-42cb-8b25-0bf32457a232";
+    let p = alice_waits_for_bruno().await;
+    alice_can_ask_the_hub(&p).await;
+    p.hub.publish_profile(&p.bruno.uuid, &p.bruno.x_hex).await;
+    alice_caches_a_hub_book_of(&p, &p.bruno.uuid).await;
+    alice_caches_a_hub_book_of(&p, OTHER).await;
+
+    alice_syncs_bruno_by_relay(&p).await;
+
+    assert_eq!(alice_hub_books_of(&p, &p.bruno.uuid).await, 0);
+    assert_eq!(alice_hub_books_of(&p, OTHER).await, 1);
+}
+
+/// The library uuid of a peer is only what it declared: the hub copy filed
+/// under it goes only when the hub publishes that peer's pinned key there.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial]
+async fn a_hub_copy_published_under_another_key_is_kept() {
+    let p = alice_waits_for_bruno().await;
+    alice_can_ask_the_hub(&p).await;
+    p.hub.publish_profile(&p.bruno.uuid, &p.alice.x_hex).await;
+    alice_caches_a_hub_book_of(&p, &p.bruno.uuid).await;
+
+    alice_syncs_bruno_by_relay(&p).await;
+
+    assert_eq!(alice_hub_books_of(&p, &p.bruno.uuid).await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial]
+async fn a_hub_copy_the_hub_does_not_vouch_for_is_kept() {
+    let p = alice_waits_for_bruno().await;
+    alice_can_ask_the_hub(&p).await;
+    alice_caches_a_hub_book_of(&p, &p.bruno.uuid).await;
+
+    alice_syncs_bruno_by_relay(&p).await;
+
+    assert_eq!(alice_hub_books_of(&p, &p.bruno.uuid).await, 1);
+}

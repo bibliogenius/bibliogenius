@@ -270,12 +270,31 @@ async fn an_ended_pairing_holds_the_ex_peer_back_until_the_owner_accepts_it_agai
         "the mark survives the new request"
     );
 
-    // Its messages are refused on the LAN (403, no relay fallback)...
+    // Asking for the catalogue, it is told that it waits, in a sealed
+    // answer without a book...
     let owner_on_reader = reader.peer_row(owner.node_id()).await.expect("owner row");
-    let direct = reader
+    let waiting = reader
         .send_e2ee(
             &owner_on_reader,
             "book_sync_request",
+            serde_json::json!({}),
+            RELAY_WAIT,
+        )
+        .await
+        .expect("send")
+        .expect("E2EE path taken")
+        .expect("answered directly");
+    assert_eq!(
+        waiting.payload,
+        serde_json::json!({ "error": "connection_pending" }),
+        "{:?}",
+        waiting.payload
+    );
+    // ...its other messages are refused on the LAN (403, no relay fallback)...
+    let direct = reader
+        .send_e2ee(
+            &owner_on_reader,
+            "avatar_sync_request",
             serde_json::json!({}),
             RELAY_WAIT,
         )
@@ -283,7 +302,7 @@ async fn an_ended_pairing_holds_the_ex_peer_back_until_the_owner_accepts_it_agai
     assert!(direct.is_err(), "refused: {direct:?}");
     logs.wait_for(
         &format!(
-            "E2EE: refused book_sync_request from peer {} whose pairing was ended",
+            "E2EE: refused avatar_sync_request from peer {} whose pairing was ended",
             reader_on_owner.id
         ),
         Duration::from_secs(1),
@@ -294,7 +313,7 @@ async fn an_ended_pairing_holds_the_ex_peer_back_until_the_owner_accepts_it_agai
     let relayed = reader
         .send_e2ee(
             &owner_on_reader,
-            "book_sync_request",
+            "avatar_sync_request",
             serde_json::json!({}),
             RELAY_WAIT,
         )
@@ -304,7 +323,7 @@ async fn an_ended_pairing_holds_the_ex_peer_back_until_the_owner_accepts_it_agai
     owner.poll_relay().await;
     logs.wait_for(
         &format!(
-            "Relay poller: dropped 'book_sync_request' from peer {} whose pairing was ended",
+            "Relay poller: dropped 'avatar_sync_request' from peer {} whose pairing was ended",
             reader_on_owner.id
         ),
         Duration::from_secs(1),

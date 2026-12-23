@@ -497,7 +497,19 @@ pub(crate) fn revoke_hub_follow_for_peer(
     });
 }
 
-async fn purge_hub_catalog_cache(db: &DatabaseConnection, library_uuid: &str) {
+/// Whether this device keeps a copy of the hub catalogue of `library_uuid`.
+/// An unreadable table counts as none.
+pub(crate) async fn holds_hub_catalog_cache(db: &DatabaseConnection, library_uuid: &str) -> bool {
+    use crate::models::peer_book;
+    peer_book::Entity::find()
+        .filter(peer_book::Column::NodeId.eq(library_uuid))
+        .filter(peer_book::Column::PeerId.eq(0))
+        .one(db)
+        .await
+        .is_ok_and(|row| row.is_some())
+}
+
+pub(crate) async fn purge_hub_catalog_cache(db: &DatabaseConnection, library_uuid: &str) {
     use crate::models::peer_book;
     match peer_book::Entity::delete_many()
         .filter(peer_book::Column::NodeId.eq(library_uuid))
