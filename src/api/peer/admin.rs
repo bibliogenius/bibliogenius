@@ -463,9 +463,6 @@ pub(crate) fn withdraw_catalog_key_for_peer(
     });
 }
 
-/// Removes cached hub directory catalog entries (peer_id = 0 sentinel) for a
-/// given library_uuid. See ADR-024: the cache is owned by the peer relationship,
-/// so deletion must invalidate it to prevent stale reads on re-add.
 /// ADR-053 follow-up: the hub follow that materialised the pairing is revoked
 /// once the local `peers` row is gone, on every path that removes it (own
 /// deletion here, and both disconnect receivers). Fire-and-forget, like the
@@ -534,6 +531,9 @@ pub(crate) async fn forget_hub_catalog_of_peer(db: &DatabaseConnection, peer_mod
     }
 }
 
+/// Removes cached hub directory catalog entries (peer_id = 0 sentinel) for a
+/// given library_uuid. See ADR-024: the cache is owned by the peer relationship,
+/// so deletion must invalidate it to prevent stale reads on re-add.
 pub(crate) async fn purge_hub_catalog_cache(db: &DatabaseConnection, library_uuid: &str) {
     use crate::models::peer_book;
     match peer_book::Entity::delete_many()

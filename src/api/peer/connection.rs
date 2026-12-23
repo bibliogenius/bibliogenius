@@ -1205,8 +1205,9 @@ async fn resend_relay_credentials(state: &crate::infrastructure::AppState, peer_
 
 /// Notify a remote peer that we are disconnecting.
 ///
-/// Tries E2EE first (encrypted, with relay fallback for offline peers),
-/// then falls back to a plaintext HTTP POST for peers without E2EE keys.
+/// Tries E2EE first (encrypted, with relay fallback for offline peers). When
+/// that fails, falls back to a plaintext HTTP POST authenticated by an HMAC
+/// (ADR-016). A peer we share no key with is not notified at all.
 /// Errors are logged but never propagated - disconnection is always local-first.
 pub(crate) async fn notify_peer_of_disconnect(
     state: &crate::infrastructure::AppState,
