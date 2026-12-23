@@ -327,6 +327,21 @@ pub trait MergeEngine: Send + Sync {
         })
     }
 
+    /// The entities holding at least one row another device wrote, among those
+    /// `keep` lets through, each with the FULL changeset of its current state, a
+    /// deleted entity included. [`Self::changes_since`] never returns them: a device
+    /// pushes what it wrote. This is for the one case where it must push what it
+    /// received: taking over the lanes of a device leaving the account
+    /// ([`take_over_lanes`]).
+    ///
+    /// Default: none, for an engine that does not record who wrote a row.
+    async fn received_changes(
+        &self,
+        _keep: &(dyn for<'e> Fn(&'e EntityRef) -> bool + Send + Sync),
+    ) -> std::result::Result<Vec<OutboundChange>, MergeEngineError> {
+        Ok(Vec::new())
+    }
+
     /// Apply a remote changeset; the engine merges (field-level LWW, OR-Set, tombstones).
     ///
     /// Borrowed, not consumed: a lane the engine refuses is queued for retry with
@@ -542,6 +557,13 @@ pub trait SyncStateStore: Send + Sync {
         device_id: &str,
         hlc: i64,
     ) -> std::result::Result<(), SyncError>;
+    /// The lanes this device applied from any of `device_ids`, as their opaque ids:
+    /// those it holds a floor for under one of these devices.
+    async fn lanes_applied_from(
+        &self,
+        account_id: &str,
+        device_ids: &[String],
+    ) -> std::result::Result<std::collections::HashSet<String>, SyncError>;
     /// The freshest lane seen for an entity across every device of the account, as
     /// `(hlc, device_id)`; `None` when no device has a floor for it. For a cover,
     /// whose lane is the same for all devices, this is the cover this device holds
@@ -589,6 +611,22 @@ pub trait SyncStateStore: Send + Sync {
 #[async_trait]
 pub trait CoverSource: Send + Sync {
     async fn pending_covers(&self) -> std::result::Result<Vec<OutboundCover>, SyncError>;
+
+    /// The books whose cover this device holds because another device sent it.
+    /// [`Self::pending_covers`] never offers those; [`take_over_lanes`] asks for
+    /// them when their author leaves the account.
+    async fn received_cover_books(&self) -> std::result::Result<Vec<String>, SyncError> {
+        Ok(Vec::new())
+    }
+
+    /// The bytes of the cover of `book_uuid`, fit for a lane blob, `None` when
+    /// there is no file or it cannot be encoded.
+    async fn received_cover(
+        &self,
+        _book_uuid: &str,
+    ) -> std::result::Result<Option<Vec<u8>>, SyncError> {
+        Ok(None)
+    }
 }
 
 /// Persists a custom cover received from another device (ADR-046). The bytes are
@@ -1361,9 +1399,9 @@ pub async fn sync_once_with_covers(
 
     if !lanes.is_empty() {
         stats.pushed = lanes.len();
-        // The hub caps each push at MAX_LANES_PER_PUSH; a first sync of an existing
-        // library easily exceeds it, so push in batches.
-        for batch in lanes.chunks(MAX_LANES_PER_PUSH) {
+        // The hub caps each push at MAX_LANES_PER_PUSH and in body size; a first sync
+        // of an existing library easily exceeds both, so push in batches.
+        for batch in push_batches(&lanes) {
             transport.push(&ctx.device_id, batch).await?;
         }
     }
@@ -1670,6 +1708,212 @@ pub async fn remove_device(
     )
     .await?;
     Ok(updated)
+}
+
+/// Push again, under this device's id, what the devices in `leaving` sent to the
+/// account and this device received: rows, deletions and covers. Returns how many
+/// lanes were pushed.
+///
+/// A device only ever pushes what it wrote, so an entity written on a device and
+/// never edited elsewhere exists on the hub in that device's lanes alone. Once the
+/// device is out of the signed registry those lanes are ignored (H3), and a device
+/// that has not read them yet never gets the entity. Run before the registry is
+/// republished, this puts the same content in the lanes of a device that stays.
+///
+/// What to take over is read from the anti-rollback floors: this device holds one
+/// for every lane it applied, under the device that pushed it. Only what this device
+/// actually applied can be taken over; the caller syncs first.
+///
+/// A row lane carries the entity's current state at this device's clock, exactly
+/// as a lane it pushes for its own edit. A cover is pushed one tick below the clock
+/// of the lane it came from, with the bytes as received: it reaches a device that
+/// holds no cover for the book, and a device that has the original keeps it. A
+/// build older than the latest-cover-wins rule writes the copy over the original,
+/// which changes nothing since the bytes are the same.
+pub async fn take_over_lanes(
+    transport: &dyn LaneTransport,
+    engine: &dyn MergeEngine,
+    bundle: &AccountKeyBundle,
+    state: &dyn SyncStateStore,
+    ctx: &SyncContext,
+    leaving: &[String],
+    cover_source: &dyn CoverSource,
+) -> std::result::Result<usize, SyncError> {
+    let taken = state.lanes_applied_from(&ctx.account_id, leaving).await?;
+    if taken.is_empty() {
+        return Ok(0);
+    }
+    let account_aad = ctx.account_id.as_bytes();
+    let device_id_bytes = ctx.device_id.as_bytes();
+
+    let keep = |entity: &EntityRef| {
+        taken.contains(&bundle.opaque_id_b64(&entity.entity_type, &entity.entity_uuid))
+    };
+    let changes = engine
+        .received_changes(&keep)
+        .await
+        .map_err(|e| SyncError::Merge(e.0))?;
+    let mut lanes = Vec::with_capacity(changes.len());
+    for change in changes {
+        lanes.push(seal_lane(
+            bundle,
+            account_aad,
+            device_id_bytes,
+            change.entity.entity_type,
+            change.entity.entity_uuid,
+            change.deleted,
+            change.changeset,
+            change.hlc,
+        )?);
+    }
+
+    for book_uuid in cover_source.received_cover_books().await? {
+        let opaque_id = bundle.opaque_id_b64(COVER_ENTITY_TYPE, &book_uuid);
+        if !taken.contains(&opaque_id) {
+            continue;
+        }
+        // The cover held is the freshest lane seen for the book: take it over when
+        // no device staying in the account pushes that lane. Its author is leaving,
+        // or left earlier and the cover reached this device through the copy a
+        // leaving device had taken over.
+        let Some((hlc, author)) = state.highest_lane_hlc(&ctx.account_id, &opaque_id).await? else {
+            continue;
+        };
+        let author_stays = !leaving.contains(&author)
+            && ctx
+                .authorized_devices
+                .as_ref()
+                .is_none_or(|registry| registry.is_authorized(&author));
+        if author_stays {
+            continue;
+        }
+        let Some(bytes) = cover_source.received_cover(&book_uuid).await? else {
+            continue;
+        };
+        lanes.push(seal_lane(
+            bundle,
+            account_aad,
+            device_id_bytes,
+            COVER_ENTITY_TYPE.to_string(),
+            book_uuid,
+            false,
+            bytes,
+            hlc - 1,
+        )?);
+    }
+
+    for batch in push_batches(&lanes) {
+        transport.push(&ctx.device_id, batch).await?;
+    }
+    Ok(lanes.len())
+}
+
+/// Ciphertext a push carries at most: the lane cap alone does not bound a push of
+/// covers. The hub accepts a body of 16 MiB (`AccountSyncController::MAX_PUSH_BODY_BYTES`),
+/// but PHP's own default body limit is 8 MB and the request adds its envelope to
+/// the blobs, so the budget stays well under both.
+const MAX_PUSH_BLOB_BYTES: usize = 4 * 1024 * 1024;
+
+/// `lanes` cut into pushes the hub accepts: at most [`MAX_LANES_PER_PUSH`] lanes
+/// and [`MAX_PUSH_BLOB_BYTES`] of ciphertext each. A lane larger than the budget
+/// goes alone.
+fn push_batches(lanes: &[LanePush]) -> Vec<&[LanePush]> {
+    let mut batches = Vec::new();
+    let (mut start, mut bytes) = (0, 0);
+    for (i, lane) in lanes.iter().enumerate() {
+        let size = lane.blob.as_ref().map_or(0, String::len);
+        if i > start && (i - start == MAX_LANES_PER_PUSH || bytes + size > MAX_PUSH_BLOB_BYTES) {
+            batches.push(&lanes[start..i]);
+            (start, bytes) = (i, 0);
+        }
+        bytes += size;
+    }
+    if start < lanes.len() {
+        batches.push(&lanes[start..]);
+    }
+    batches
+}
+
+/// What [`remove_device_keeping_its_data`] did.
+pub struct DeviceRemoval {
+    /// The registry published, without the device.
+    pub registry: DeviceRegistry,
+    /// The sync cycle run before the removal. The caller records its
+    /// `pushed_covers` as it does after any cycle.
+    pub sync: SyncStats,
+}
+
+/// [`remove_device`] that first keeps what the device brought to the account: a
+/// full sync cycle, so this device holds everything the leaving one pushed; then
+/// [`take_over_lanes`]; and only then the registry without the device. Any failure
+/// before the last step leaves the device in the account, and the call can be made
+/// again.
+///
+/// What the leaving device pushes after the cycle read its lanes is not taken over,
+/// and is ignored like anything it pushes once removed.
+#[allow(clippy::too_many_arguments)]
+pub async fn remove_device_keeping_its_data(
+    transport: &dyn LaneTransport,
+    engine: &dyn MergeEngine,
+    bundle: &AccountKeyBundle,
+    state: &dyn SyncStateStore,
+    account_id: &str,
+    device_id: &str,
+    self_device_id: &str,
+    cover_source: &dyn CoverSource,
+    cover_sink: &dyn CoverSink,
+) -> std::result::Result<DeviceRemoval, SyncError> {
+    let registry = refresh_authorized_devices(transport, state, account_id, bundle)
+        .await?
+        .ok_or_else(|| SyncError::Registry("no registry to remove from".to_string()))?;
+    // Same guard as `remove_device`, before anything is pushed.
+    let leaving = registry.device_group_ids(device_id);
+    if leaving.iter().any(|id| id == self_device_id) {
+        return Err(SyncError::Registry(
+            "cannot remove the current device; use sign out instead".to_string(),
+        ));
+    }
+    let ctx = SyncContext {
+        account_id: account_id.to_string(),
+        device_id: self_device_id.to_string(),
+        authorized_devices: Some(registry),
+    };
+    let sync = sync_once_with_covers(
+        transport,
+        engine,
+        bundle,
+        state,
+        &ctx,
+        cover_source,
+        cover_sink,
+    )
+    .await?;
+    let taken_over = take_over_lanes(
+        transport,
+        engine,
+        bundle,
+        state,
+        &ctx,
+        &leaving,
+        cover_source,
+    )
+    .await?;
+    // Lanes this device could not merge have no floor: they are not taken over.
+    tracing::info!(
+        lanes = taken_over,
+        not_merged = sync.failed,
+        "took over the lanes of the device being removed"
+    );
+    let registry = remove_device(
+        transport,
+        state,
+        bundle,
+        account_id,
+        device_id,
+        self_device_id,
+    )
+    .await?;
+    Ok(DeviceRemoval { registry, sync })
 }
 
 // ---------------------------------------------------------------------------
@@ -2031,6 +2275,37 @@ impl SyncStateStore for DbSyncStateStore {
         Ok(())
     }
 
+    async fn lanes_applied_from(
+        &self,
+        account_id: &str,
+        device_ids: &[String],
+    ) -> std::result::Result<std::collections::HashSet<String>, SyncError> {
+        if device_ids.is_empty() {
+            return Ok(Default::default());
+        }
+        let placeholders = vec!["?"; device_ids.len()].join(", ");
+        let mut values: Vec<sea_orm::Value> = vec![account_id.into()];
+        values.extend(device_ids.iter().map(|id| id.as_str().into()));
+        let rows = self
+            .db
+            .query_all(Statement::from_sql_and_values(
+                self.db.get_database_backend(),
+                format!(
+                    "SELECT DISTINCT opaque_id FROM account_lane_hlc \
+                     WHERE account_id = ? AND device_id IN ({placeholders})"
+                ),
+                values,
+            ))
+            .await
+            .map_err(|e| SyncError::State(e.to_string()))?;
+        rows.iter()
+            .map(|r| {
+                r.try_get::<String>("", "opaque_id")
+                    .map_err(|e| SyncError::State(e.to_string()))
+            })
+            .collect()
+    }
+
     async fn highest_lane_hlc(
         &self,
         account_id: &str,
@@ -2358,6 +2633,20 @@ mod tests {
             );
             self.lane.lock().unwrap().insert(key, hlc);
             Ok(())
+        }
+        async fn lanes_applied_from(
+            &self,
+            account_id: &str,
+            device_ids: &[String],
+        ) -> std::result::Result<std::collections::HashSet<String>, SyncError> {
+            Ok(self
+                .lane
+                .lock()
+                .unwrap()
+                .keys()
+                .filter(|(acct, _, device)| acct == account_id && device_ids.contains(device))
+                .map(|(_, oid, _)| oid.clone())
+                .collect())
         }
         async fn highest_lane_hlc(
             &self,
@@ -2720,12 +3009,23 @@ mod tests {
         written: Mutex<Vec<(String, Vec<u8>, i64)>>,
         // The covers this device put there itself, by book uuid, with their clock.
         own: Mutex<HashMap<String, i64>>,
+        // The covers this device holds from another device, by book uuid.
+        received: Mutex<HashMap<String, Vec<u8>>>,
     }
 
     #[async_trait]
     impl CoverSource for CollectingCovers {
         async fn pending_covers(&self) -> std::result::Result<Vec<OutboundCover>, SyncError> {
             Ok(self.to_push.lock().unwrap().clone())
+        }
+        async fn received_cover_books(&self) -> std::result::Result<Vec<String>, SyncError> {
+            Ok(self.received.lock().unwrap().keys().cloned().collect())
+        }
+        async fn received_cover(
+            &self,
+            book_uuid: &str,
+        ) -> std::result::Result<Option<Vec<u8>>, SyncError> {
+            Ok(self.received.lock().unwrap().get(book_uuid).cloned())
         }
     }
 
@@ -4872,6 +5172,462 @@ mod tests {
         // Honour the cr-sqlite teardown contract.
         eng_a.finalize().await.unwrap();
         eng_b.finalize().await.unwrap();
+    }
+
+    // What a device brought to the account must outlive its removal: a device that
+    // had not read its lanes yet gets its books and its deletions from the device
+    // that removed it, and nothing of what it writes once removed.
+    // `joins_after` enrolls the third device after the removal; otherwise it was a
+    // member all along and had not synced since.
+    #[cfg(feature = "crsqlite")]
+    async fn data_of_a_removed_device_reaches_a_late_device(joins_after: bool) {
+        use crate::services::crsqlite_engine::CrSqliteMergeEngine;
+        use sea_orm::{ActiveModelTrait, ConnectionTrait, EntityTrait, Set, Statement};
+
+        async fn title(eng: &CrSqliteMergeEngine, uuid: &str) -> Option<String> {
+            eng.db()
+                .query_one(Statement::from_sql_and_values(
+                    eng.db().get_database_backend(),
+                    "SELECT title FROM books WHERE uuid = ?",
+                    [uuid.into()],
+                ))
+                .await
+                .unwrap()
+                .map(|r| r.try_get("", "title").unwrap())
+        }
+        async fn add_book(eng: &CrSqliteMergeEngine, uuid: &str, title: &str) {
+            crate::models::book::ActiveModel {
+                id: Set(uuid.to_owned()),
+                title: Set(title.to_owned()),
+                created_at: Set("2026-06-29T00:00:00Z".to_owned()),
+                updated_at: Set("2026-06-29T00:00:00Z".to_owned()),
+                ..Default::default()
+            }
+            .insert(eng.db())
+            .await
+            .unwrap();
+        }
+
+        let bundle = AccountKeyBundle::generate();
+        let hub = MemHub::default();
+        let members: &[&str] = if joins_after {
+            &["devA", "devB"]
+        } else {
+            &["devA", "devB", "devC"]
+        };
+        seed_registry(&hub, &registry_for(members), &bundle).await;
+        let eng_a = CrSqliteMergeEngine::open_real_schema_in_memory()
+            .await
+            .unwrap();
+        let eng_b = CrSqliteMergeEngine::open_real_schema_in_memory()
+            .await
+            .unwrap();
+        let eng_c = CrSqliteMergeEngine::open_real_schema_in_memory()
+            .await
+            .unwrap();
+        let state_a = MemState::default();
+        let state_b = MemState::default();
+        let state_c = MemState::default();
+
+        // A creates a book every device present receives.
+        add_book(&eng_a, "book-gone", "deleted later on the removed device").await;
+        refresh_then_sync(&hub, &eng_a, &bundle, &state_a, "acct-1", "devA")
+            .await
+            .unwrap();
+        refresh_then_sync(&hub, &eng_b, &bundle, &state_b, "acct-1", "devB")
+            .await
+            .unwrap();
+        if !joins_after {
+            refresh_then_sync(&hub, &eng_c, &bundle, &state_c, "acct-1", "devC")
+                .await
+                .unwrap();
+            assert!(title(&eng_c, "book-gone").await.is_some());
+        }
+
+        // A deletes it and creates another; neither B nor C has synced since.
+        crate::models::book::Entity::delete_by_id("book-gone".to_owned())
+            .exec(eng_a.db())
+            .await
+            .unwrap();
+        add_book(&eng_a, "book-a", "created on the removed device").await;
+        refresh_then_sync(&hub, &eng_a, &bundle, &state_a, "acct-1", "devA")
+            .await
+            .unwrap();
+
+        // B removes A.
+        remove_device_keeping_its_data(
+            &hub,
+            &eng_b,
+            &bundle,
+            &state_b,
+            "acct-1",
+            "devA",
+            "devB",
+            &NoopCovers {},
+            &NoopCovers {},
+        )
+        .await
+        .unwrap();
+
+        // A, removed, keeps writing and pushing.
+        add_book(&eng_a, "book-late", "created after the removal").await;
+        let mut edited: crate::models::book::ActiveModel =
+            crate::models::book::Entity::find_by_id("book-a".to_owned())
+                .one(eng_a.db())
+                .await
+                .unwrap()
+                .unwrap()
+                .into();
+        edited.title = Set("edited after the removal".to_owned());
+        edited.update(eng_a.db()).await.unwrap();
+        sync_once(&hub, &eng_a, &bundle, &state_a, &ctx("devA"))
+            .await
+            .unwrap();
+
+        if joins_after {
+            enroll_device(
+                &hub,
+                &state_b,
+                &bundle,
+                "acct-1",
+                crate::crypto::device_registry::DeviceEntry {
+                    device_id: "devC".to_owned(),
+                    ed25519_pk: [0u8; 32],
+                    x25519_pk: [0u8; 32],
+                    name: "devC".to_owned(),
+                },
+            )
+            .await
+            .unwrap();
+        }
+        for _ in 0..2 {
+            refresh_then_sync(&hub, &eng_b, &bundle, &state_b, "acct-1", "devB")
+                .await
+                .unwrap();
+            refresh_then_sync(&hub, &eng_c, &bundle, &state_c, "acct-1", "devC")
+                .await
+                .unwrap();
+        }
+
+        for (device, eng) in [("B", &eng_b), ("C", &eng_c)] {
+            assert_eq!(
+                title(eng, "book-a").await.as_deref(),
+                Some("created on the removed device"),
+                "{device}: the removed device's book, as it was when the device was removed"
+            );
+            assert_eq!(
+                title(eng, "book-gone").await,
+                None,
+                "{device}: the removed device's deletion"
+            );
+            assert_eq!(
+                title(eng, "book-late").await,
+                None,
+                "{device}: nothing written after the removal"
+            );
+        }
+
+        eng_a.finalize().await.unwrap();
+        eng_b.finalize().await.unwrap();
+        eng_c.finalize().await.unwrap();
+    }
+
+    #[cfg(feature = "crsqlite")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn real_crsqlite_data_of_a_removed_device_reaches_a_device_joining_later() {
+        data_of_a_removed_device_reaches_a_late_device(true).await;
+    }
+
+    #[cfg(feature = "crsqlite")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn real_crsqlite_data_of_a_removed_device_reaches_a_member_that_had_not_synced() {
+        data_of_a_removed_device_reaches_a_late_device(false).await;
+    }
+
+    // The cover a removed device had sent reaches a device that never read its
+    // lanes, and does not replace the original on a device that holds it.
+    #[tokio::test]
+    async fn removal_takes_over_the_covers_of_the_removed_device() {
+        async fn cycle(
+            hub: &MemHub,
+            bundle: &AccountKeyBundle,
+            state: &MemState,
+            device: &str,
+            covers: &CollectingCovers,
+        ) {
+            refresh_then_sync_with_covers(
+                hub,
+                &FakeEngine::new(device),
+                bundle,
+                state,
+                "acct-1",
+                device,
+                covers,
+                covers,
+            )
+            .await
+            .unwrap();
+        }
+
+        let bundle = AccountKeyBundle::generate();
+        let hub = MemHub::default();
+        seed_registry(
+            &hub,
+            &registry_for(&["devA", "devB", "devC", "devD"]),
+            &bundle,
+        )
+        .await;
+        let (state_a, state_b, state_c, state_d) = (
+            MemState::default(),
+            MemState::default(),
+            MemState::default(),
+            MemState::default(),
+        );
+        let covers_a = CollectingCovers::default();
+        let covers_b = CollectingCovers::default();
+        let covers_c = CollectingCovers::default();
+        let covers_d = CollectingCovers::default();
+
+        // A pushes a cover; D receives it. B has not synced yet, C never does
+        // before the removal.
+        covers_a.to_push.lock().unwrap().push(OutboundCover {
+            book_uuid: "book-1".to_string(),
+            bytes: b"photo".to_vec(),
+            hlc: 100,
+        });
+        cycle(&hub, &bundle, &state_a, "devA", &covers_a).await;
+        cycle(&hub, &bundle, &state_d, "devD", &covers_d).await;
+        assert_eq!(covers_d.written.lock().unwrap().len(), 1);
+
+        // B removes A: the cycle inside brings the cover to B, which then holds it
+        // as received (what the production sink records when it writes the file).
+        let eng_b = FakeEngine::new("devB");
+        let registry = refresh_authorized_devices(&hub, &state_b, "acct-1", &bundle)
+            .await
+            .unwrap();
+        let ctx_b = SyncContext {
+            account_id: "acct-1".to_string(),
+            device_id: "devB".to_string(),
+            authorized_devices: registry,
+        };
+        sync_once_with_covers(
+            &hub, &eng_b, &bundle, &state_b, &ctx_b, &covers_b, &covers_b,
+        )
+        .await
+        .unwrap();
+        let (book, bytes, _) = covers_b.written.lock().unwrap()[0].clone();
+        covers_b.received.lock().unwrap().insert(book, bytes);
+        remove_device_keeping_its_data(
+            &hub, &eng_b, &bundle, &state_b, "acct-1", "devA", "devB", &covers_b, &covers_b,
+        )
+        .await
+        .unwrap();
+
+        // C gets the cover from B's lane; D keeps the original.
+        cycle(&hub, &bundle, &state_c, "devC", &covers_c).await;
+        cycle(&hub, &bundle, &state_d, "devD", &covers_d).await;
+        assert_eq!(
+            *covers_c.written.lock().unwrap(),
+            vec![("book-1".to_string(), b"photo".to_vec(), 99)],
+            "the device that never read the removed device's lane gets its cover"
+        );
+        assert_eq!(
+            covers_d.written.lock().unwrap().len(),
+            1,
+            "the original is not replaced by the copy taken over"
+        );
+    }
+
+    // The device that took a cover over is removed in its turn: the cover it had
+    // taken over is still held under the first device's lane, which is long gone.
+    #[tokio::test]
+    async fn removal_takes_over_a_cover_already_taken_over_once() {
+        async fn cycle(
+            hub: &MemHub,
+            bundle: &AccountKeyBundle,
+            state: &MemState,
+            device: &str,
+            covers: &CollectingCovers,
+        ) {
+            refresh_then_sync_with_covers(
+                hub,
+                &FakeEngine::new(device),
+                bundle,
+                state,
+                "acct-1",
+                device,
+                covers,
+                covers,
+            )
+            .await
+            .unwrap();
+        }
+        // What the production sink records when it writes a received cover.
+        fn hold_as_received(covers: &CollectingCovers) {
+            let (book, bytes, _) = covers.written.lock().unwrap()[0].clone();
+            covers.received.lock().unwrap().insert(book, bytes);
+        }
+
+        let bundle = AccountKeyBundle::generate();
+        let hub = MemHub::default();
+        seed_registry(
+            &hub,
+            &registry_for(&["devA", "devB", "devD", "devF"]),
+            &bundle,
+        )
+        .await;
+        let (state_a, state_b, state_d, state_f) = (
+            MemState::default(),
+            MemState::default(),
+            MemState::default(),
+            MemState::default(),
+        );
+        let covers_a = CollectingCovers::default();
+        let covers_b = CollectingCovers::default();
+        let covers_d = CollectingCovers::default();
+        let covers_f = CollectingCovers::default();
+
+        covers_a.to_push.lock().unwrap().push(OutboundCover {
+            book_uuid: "book-1".to_string(),
+            bytes: b"photo".to_vec(),
+            hlc: 100,
+        });
+        cycle(&hub, &bundle, &state_a, "devA", &covers_a).await;
+        cycle(&hub, &bundle, &state_b, "devB", &covers_b).await;
+        cycle(&hub, &bundle, &state_d, "devD", &covers_d).await;
+        hold_as_received(&covers_b);
+        hold_as_received(&covers_d);
+
+        // B removes A, D reads B's copy, then D removes B.
+        remove_device_keeping_its_data(
+            &hub,
+            &FakeEngine::new("devB"),
+            &bundle,
+            &state_b,
+            "acct-1",
+            "devA",
+            "devB",
+            &covers_b,
+            &covers_b,
+        )
+        .await
+        .unwrap();
+        remove_device_keeping_its_data(
+            &hub,
+            &FakeEngine::new("devD"),
+            &bundle,
+            &state_d,
+            "acct-1",
+            "devB",
+            "devD",
+            &covers_d,
+            &covers_d,
+        )
+        .await
+        .unwrap();
+
+        cycle(&hub, &bundle, &state_f, "devF", &covers_f).await;
+        assert_eq!(
+            *covers_f.written.lock().unwrap(),
+            vec![("book-1".to_string(), b"photo".to_vec(), 99)],
+            "the cover outlives the removal of the device that had taken it over"
+        );
+    }
+
+    // A lane that does not open fails every cycle while its device is in the
+    // registry. Removing that device must stay possible: the removal that keeps its
+    // data fails and changes nothing, the bare one goes through.
+    #[tokio::test]
+    async fn a_device_whose_lane_does_not_open_can_still_be_removed() {
+        let bundle = AccountKeyBundle::generate();
+        let hub = MemHub::default();
+        let state = MemState::default();
+        seed_registry(&hub, &registry_for(&["devA", "devB"]), &bundle).await;
+        hub.push(
+            "devA",
+            &[LanePush {
+                opaque_id: bundle.opaque_id_b64("book", "book-x"),
+                deleted: false,
+                size_bucket: 8,
+                blob: Some(encode_blob_standard(b"not a sealed lane")),
+            }],
+        )
+        .await
+        .unwrap();
+
+        let eng_b = FakeEngine::new("devB");
+        let kept = remove_device_keeping_its_data(
+            &hub,
+            &eng_b,
+            &bundle,
+            &state,
+            "acct-1",
+            "devA",
+            "devB",
+            &NoopCovers {},
+            &NoopCovers {},
+        )
+        .await;
+        assert!(matches!(kept, Err(SyncError::Crypto(_))));
+        let published = refresh_authorized_devices(&hub, &state, "acct-1", &bundle)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(published.is_authorized("devA"), "the device stays");
+
+        let updated = remove_device(&hub, &state, &bundle, "acct-1", "devA", "devB")
+            .await
+            .unwrap();
+        assert!(!updated.is_authorized("devA"));
+        // And the account syncs again.
+        refresh_then_sync(&hub, &eng_b, &bundle, &state, "acct-1", "devB")
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn push_batches_bound_lanes_and_bytes() {
+        // Lanes of the given blob sizes, each with an id of its own.
+        let lanes = |sizes: &[usize]| -> Vec<LanePush> {
+            sizes
+                .iter()
+                .enumerate()
+                .map(|(i, &bytes)| LanePush {
+                    opaque_id: format!("lane-{i}"),
+                    deleted: false,
+                    size_bucket: bytes as i64,
+                    blob: Some("x".repeat(bytes)),
+                })
+                .collect()
+        };
+        // The size of each push, once checked that the pushes put end to end are
+        // the lanes given, in their order: none dropped, none sent twice.
+        let sizes = |lanes: &[LanePush]| -> Vec<usize> {
+            let batches = push_batches(lanes);
+            let sent: Vec<&str> = batches
+                .iter()
+                .flat_map(|batch| batch.iter().map(|lane| lane.opaque_id.as_str()))
+                .collect();
+            let given: Vec<&str> = lanes.iter().map(|lane| lane.opaque_id.as_str()).collect();
+            assert_eq!(sent, given);
+            batches.iter().map(|batch| batch.len()).collect()
+        };
+        assert_eq!(sizes(&[]), Vec::<usize>::new());
+        // The lane cap alone.
+        assert_eq!(
+            sizes(&lanes(&vec![1; MAX_LANES_PER_PUSH + 1])),
+            vec![MAX_LANES_PER_PUSH, 1]
+        );
+        // The byte budget: two lanes fill it, the third opens another push.
+        let half = MAX_PUSH_BLOB_BYTES / 2;
+        assert_eq!(sizes(&lanes(&[half, half, half])), vec![2, 1]);
+        // A lane over the budget goes alone.
+        assert_eq!(
+            sizes(&lanes(&[1, MAX_PUSH_BLOB_BYTES + 1, 1])),
+            vec![1, 1, 1]
+        );
+        // First in line, it opens no empty push.
+        assert_eq!(sizes(&lanes(&[MAX_PUSH_BLOB_BYTES + 1, 1])), vec![1, 1]);
     }
 
     // Two people, one library: the book replicates, each keeps their own reading

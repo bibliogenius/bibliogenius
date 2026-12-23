@@ -479,12 +479,16 @@ fn wire__crate__api__frb__account_remove_device_ffi_impl(
             let mut deserializer =
                 flutter_rust_bridge::for_generated::SseDeserializer::new(message);
             let api_device_id = <String>::sse_decode(&mut deserializer);
+            let api_keep_its_data = <bool>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| async move {
                 transform_result_sse::<_, String>(
                     (move || async move {
-                        let output_ok =
-                            crate::api::frb::account_remove_device_ffi(api_device_id).await?;
+                        let output_ok = crate::api::frb::account_remove_device_ffi(
+                            api_device_id,
+                            api_keep_its_data,
+                        )
+                        .await?;
                         Ok(output_ok)
                     })()
                     .await,

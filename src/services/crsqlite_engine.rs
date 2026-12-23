@@ -417,6 +417,45 @@ impl MergeEngine for CrSqliteMergeEngine {
         Ok(out)
     }
 
+    async fn received_changes(
+        &self,
+        keep: &(dyn for<'e> Fn(&'e EntityRef) -> bool + Send + Sync),
+    ) -> Result<Vec<OutboundChange>, MergeEngineError> {
+        let pool = self.db.get_sqlite_connection_pool();
+        // WHICH entities: those with a row another device wrote. An entity whose
+        // every row is this device's is already whole in a lane of its own.
+        let received = sqlx::query(
+            "SELECT DISTINCT \"table\" AS tbl, pk FROM crsql_changes \
+             WHERE site_id IS NOT crsql_site_id()",
+        )
+        .fetch_all(pool)
+        .await
+        .map_err(err)?;
+        let mut wanted: HashSet<(String, Vec<u8>)> = HashSet::new();
+        for row in received {
+            let table: String = row.try_get("tbl").map_err(err)?;
+            let pk: Vec<u8> = row.try_get("pk").map_err(err)?;
+            let entity = EntityRef {
+                entity_uuid: entity_uuid_of(&pk),
+                entity_type: table,
+            };
+            if keep(&entity) {
+                wanted.insert((entity.entity_type, pk));
+            }
+        }
+        if wanted.is_empty() {
+            return Ok(Vec::new());
+        }
+        let grouped = self.full_rows_by_clock(&wanted).await?;
+        // Sealed at this device's clock, as in `changes_since`.
+        let hlc = self.local_version().await?;
+        let mut out = Vec::with_capacity(grouped.len());
+        for ((table, pk), change_rows) in grouped {
+            out.push(outbound_change(table, &pk, &change_rows, hlc)?);
+        }
+        Ok(out)
+    }
+
     async fn changes_page(
         &self,
         after: &ChangeCursor,
@@ -622,6 +661,16 @@ impl MergeEngine for CrSqliteMergeEngine {
     }
 }
 
+/// The uuid an entity's lane is keyed by, from its packed primary key.
+///
+/// The entity uuid is the table's single TEXT primary key (our entities);
+/// for a composite/non-text PK (the junctions) fall back to an opaque hex
+/// key — stable per entity, which is all the lane needs there. `repair`
+/// only acts on the single-uuid entity tables, where the decode succeeds.
+fn entity_uuid_of(pk: &[u8]) -> String {
+    decode_single_text_pk(pk).unwrap_or_else(|| hex::encode(pk))
+}
+
 /// One entity's lane: its full changeset under the entity's uuid.
 fn outbound_change(
     table: String,
@@ -629,11 +678,7 @@ fn outbound_change(
     change_rows: &[ChangeRow],
     hlc: i64,
 ) -> Result<OutboundChange, MergeEngineError> {
-    // The entity uuid is the table's single TEXT primary key (our entities);
-    // for a composite/non-text PK (the junctions) fall back to an opaque hex
-    // key — stable per entity, which is all the lane needs there. `repair`
-    // only acts on the single-uuid entity tables, where the decode succeeds.
-    let entity_uuid = decode_single_text_pk(pk).unwrap_or_else(|| hex::encode(pk));
+    let entity_uuid = entity_uuid_of(pk);
     let changeset = rmp_serde::to_vec(change_rows).map_err(err)?;
     // `deleted` stays false: a cr-sqlite delete is carried as tombstone rows
     // INSIDE the changeset (apply re-inserts them, and `repair_after_apply`

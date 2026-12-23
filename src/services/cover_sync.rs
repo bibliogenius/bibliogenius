@@ -185,6 +185,67 @@ impl CoverSource for DbCoverSource {
         .await
         .map_err(|e| SyncError::State(format!("cover scan task: {e}")))
     }
+
+    async fn received_cover_books(&self) -> Result<Vec<String>, SyncError> {
+        let rows = cover_rows(&self.db).await?;
+        let received = cover_sync_state::received_mtimes(&self.db)
+            .await
+            .map_err(|e| SyncError::State(format!("load received covers: {e}")))?;
+        let covers_dir = self.covers_dir.clone();
+        let files = tokio::task::spawn_blocking(move || local_covers(rows, &covers_dir))
+            .await
+            .map_err(|e| SyncError::State(format!("cover scan task: {e}")))?;
+        // Received, and untouched since: a file replaced here is the user's own.
+        Ok(files
+            .into_iter()
+            .filter(|c| received.get(&c.uuid) == Some(&c.mtime))
+            .map(|c| c.uuid)
+            .collect())
+    }
+
+    async fn received_cover(&self, book_uuid: &str) -> Result<Option<Vec<u8>>, SyncError> {
+        let Some(cover) = self.cover_file(book_uuid) else {
+            return Ok(None);
+        };
+        // A received file holds the bytes of the lane it came from, already fit for a
+        // lane: they are passed on untouched, so every device ends with the same file
+        // whichever lane brought it. They must still be a whole image: a file cut
+        // short by a stop would be written as is by its receivers, which never ask
+        // for it again. The decoder alone does not tell, it reads a JPEG cut anywhere
+        // after its headers, hence the end marker. Anything else goes through the
+        // encoder, which gives up on what it cannot read.
+        const JPEG_END: [u8; 2] = [0xFF, 0xD9];
+        tokio::task::spawn_blocking(move || match std::fs::read(&cover.path) {
+            Ok(bytes)
+                if bytes.len() <= cover_image::COVER_SYNC_CAP_BYTES
+                    && bytes.ends_with(&JPEG_END)
+                    && image::load_from_memory(&bytes).is_ok() =>
+            {
+                Some(bytes)
+            }
+            _ => encode_cover(&cover),
+        })
+        .await
+        .map_err(|e| SyncError::State(format!("cover read task: {e}")))
+    }
+}
+
+impl DbCoverSource {
+    /// The cover file of `book_uuid` as found on disk, whatever its origin.
+    fn cover_file(&self, book_uuid: &str) -> Option<LocalCover> {
+        if !is_safe_uuid(book_uuid) {
+            return None;
+        }
+        let path = self
+            .covers_dir
+            .join(cover_url::local_cover_filename(book_uuid));
+        let mtime = file_mtime(&path)?;
+        Some(LocalCover {
+            uuid: book_uuid.to_string(),
+            path,
+            mtime,
+        })
+    }
 }
 
 /// The covers this device serves to the other devices of its account over the local
@@ -909,6 +970,70 @@ mod tests {
         // And the cover it now offers is the one that beats the one received.
         let lan = DbLanCovers::new(db, dir.clone()).authored().await.unwrap();
         assert!(lan.contains(&("behind".to_string(), now + 501)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn source_hands_a_received_cover_over_byte_for_byte() {
+        let db = db().await;
+        let dir = std::env::temp_dir().join(format!("bg_cover_handover_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        add_book(&db, &dir, "received", "received.jpg", false).await;
+        add_book(&db, &dir, "cut-short", "cut-short.jpg", false).await;
+        add_book(&db, &dir, "cut-midway", "cut-midway.jpg", false).await;
+        add_book(&db, &dir, "own", "own.jpg", true).await;
+        let mut jpeg = Vec::new();
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            120,
+            180,
+            image::Rgb([10, 20, 30]),
+        ))
+        .write_to(
+            &mut std::io::Cursor::new(&mut jpeg),
+            image::ImageFormat::Jpeg,
+        )
+        .unwrap();
+        let sink = FsCoverSink::new(db.clone(), dir.clone());
+        sink.write_cover("received", &jpeg, 42).await.unwrap();
+        sink.write_cover("cut-short", &jpeg[..20], 42)
+            .await
+            .unwrap();
+        let cut_midway = &jpeg[..jpeg.len() * 3 / 4];
+        sink.write_cover("cut-midway", cut_midway, 42)
+            .await
+            .unwrap();
+
+        let source = DbCoverSource::new(db, dir.clone());
+        let mut books = source.received_cover_books().await.unwrap();
+        books.sort();
+        assert_eq!(
+            books,
+            vec![
+                "cut-midway".to_string(),
+                "cut-short".to_string(),
+                "received".to_string()
+            ],
+            "a photo put on this device is not a received cover"
+        );
+        assert_eq!(
+            source.received_cover("received").await.unwrap(),
+            Some(jpeg.clone()),
+            "the bytes of the lane, not a re-encode of them"
+        );
+        // The decoder reads a file cut after its headers: such bytes are never passed
+        // on as they are. The encoder may still make a whole image of what is left.
+        let midway = source.received_cover("cut-midway").await.unwrap();
+        assert!(
+            midway.is_none_or(|bytes| bytes != cut_midway && bytes.ends_with(&[0xFF, 0xD9])),
+            "a file cut midway is not passed on as it is"
+        );
+        assert_eq!(
+            source.received_cover("cut-short").await.unwrap(),
+            None,
+            "bytes that do not decode are not passed on"
+        );
+        assert_eq!(source.received_cover("../received").await.unwrap(), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

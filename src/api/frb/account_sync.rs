@@ -507,7 +507,20 @@ fn account_devices_json(
 /// This is a soft, not cryptographic, removal — the removed device keeps the trousseau
 /// and can still read current content or re-add itself; a hard lockout needs key rotation
 /// (deferred, ADR-042 section 13.5).
-pub async fn account_remove_device_ffi(device_id: String) -> Result<String, String> {
+///
+/// With `keep_its_data`, on account-sync builds, the removal runs a sync cycle first,
+/// then pushes under this device's id what the removed device had sent
+/// ([`account_sync_engine::remove_device_keeping_its_data`]): a failed sync fails the
+/// removal, and the device stays in the account. Without it only the registry is
+/// republished. That is the way out when the cycle cannot succeed, which the device
+/// to remove can itself cause (a lane that does not open fails every cycle until its
+/// device is out of the registry): what it brought and the other devices have not
+/// read yet is then lost to them. A device that joined and has not restarted yet
+/// gets `restart_required` instead of a removal that keeps nothing.
+pub async fn account_remove_device_ffi(
+    device_id: String,
+    keep_its_data: bool,
+) -> Result<String, String> {
     let db = db().ok_or("Database not initialized")?;
     let mut guard = ACCOUNT_SESSION.lock().await;
     let session = ensure_account_session(&mut guard).await?;
@@ -517,6 +530,89 @@ pub async fn account_remove_device_ffi(device_id: String) -> Result<String, Stri
     }
 
     let state = crate::services::account_sync_engine::DbSyncStateStore::new(db.clone());
+
+    // With a merge engine, what the device brought to the account is first taken
+    // over by this one: once the device is out of the registry its lanes are
+    // ignored, and a device that had not read them yet would never get its books.
+    #[cfg(feature = "account_sync")]
+    if keep_its_data {
+        // Before the restart that makes the tables replicated, this device has read
+        // none of the account: removing a device now would lose it everything that
+        // device brought. Refused under the reason `account_sync_now_ffi` reports
+        // for the same state, so the screen can ask for the restart.
+        if !crate::infrastructure::crsqlite_crr::crrs_present(db)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            return Err("restart_required".to_string());
+        }
+        use crate::services::account_sync_engine::{NoopCovers, remove_device_keeping_its_data};
+        let engine = crate::services::crsqlite_engine::CrSqliteMergeEngine::new(db.clone());
+        let log_failure = |e: crate::services::account_sync_engine::SyncError| {
+            tracing::warn!(error = %e, "account_remove_device: the device stays in the account");
+            e.to_string()
+        };
+        let removal = if let Some(covers_dir) = covers_dir() {
+            date_own_covers(
+                db,
+                covers_dir,
+                &session.bundle,
+                &session.account_id,
+                &session.device_id,
+            )
+            .await;
+            let cover_source =
+                crate::services::cover_sync::DbCoverSource::new(db.clone(), covers_dir.clone());
+            let cover_sink =
+                crate::services::cover_sync::FsCoverSink::new(db.clone(), covers_dir.clone());
+            let removal = remove_device_keeping_its_data(
+                &session.client,
+                &engine,
+                &session.bundle,
+                &state,
+                &session.account_id,
+                &device_id,
+                &session.device_id,
+                &cover_source,
+                &cover_sink,
+            )
+            .await
+            .map_err(log_failure)?;
+            // As after any cycle: best-effort, the worst case is one more push.
+            if let Err(e) = cover_source.mark_pushed(&removal.sync.pushed_covers).await {
+                tracing::warn!(error = %e, "failed to record pushed covers in dedup state; they will re-push next cycle");
+            }
+            removal
+        } else {
+            remove_device_keeping_its_data(
+                &session.client,
+                &engine,
+                &session.bundle,
+                &state,
+                &session.account_id,
+                &device_id,
+                &session.device_id,
+                &NoopCovers {},
+                &NoopCovers {},
+            )
+            .await
+            .map_err(log_failure)?
+        };
+        // As after any cycle that applied lanes (ADR-064), best-effort.
+        if removal.sync.applied > 0
+            && let Err(e) =
+                crate::services::favorites_service::resolve_favorites_collection(db).await
+        {
+            tracing::warn!(error = ?e, "favorites merge after sync failed; next favorites access retries");
+        }
+        return Ok(account_devices_json(
+            &removal.registry.devices,
+            &session.device_id,
+        ));
+    }
+    #[cfg(not(feature = "account_sync"))]
+    let _ = keep_its_data;
+
     let updated = crate::services::account_sync_engine::remove_device(
         &session.client,
         &state,
