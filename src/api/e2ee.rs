@@ -316,21 +316,7 @@ pub(crate) async fn forget_catalogue_of_waiting_owner(
             owner.id
         ),
     }
-    // The uuid is what the owner declared: the hub copy filed under it goes
-    // only once the hub publishes the owner's pinned key there. Without it
-    // a peer could name another library and have that copy removed.
-    if let Some(library_uuid) = owner.library_uuid.as_deref()
-        && crate::api::peer::holds_hub_catalog_cache(db, library_uuid).await
-    {
-        if crate::api::peer::hub_confirms_pinned_key(db, owner).await {
-            crate::api::peer::purge_hub_catalog_cache(db, library_uuid).await;
-        } else {
-            tracing::info!(
-                "E2EE: hub catalogue copy kept for peer {}, the hub does not confirm its key",
-                owner.id
-            );
-        }
-    }
+    crate::api::peer::forget_hub_catalog_of_peer(db, owner).await;
 }
 
 /// A paired library asking for the relay credentials it deposits with: the
@@ -1689,6 +1675,8 @@ async fn handle_peer_disconnect(
                 peer_name,
                 peer_id
             );
+            // ADR-024: the copy of its hub catalogue goes with the pairing.
+            crate::api::peer::forget_hub_catalog_of_peer(db, sender_peer).await;
             crate::api::peer::revoke_hub_follow_for_peer(state, sender_peer);
             (
                 StatusCode::OK,

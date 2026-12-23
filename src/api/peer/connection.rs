@@ -1561,6 +1561,8 @@ pub async fn receive_disconnect_notification(
                 "Peer {} ({}) removed via authenticated disconnect (uuid={})",
                 peer_name, peer_id, library_uuid
             );
+            // ADR-024: the copy of its hub catalogue goes with the pairing.
+            forget_hub_catalog_of_peer(db, &peer_model).await;
             revoke_hub_follow_for_peer(&state, &peer_model);
             (
                 StatusCode::OK,

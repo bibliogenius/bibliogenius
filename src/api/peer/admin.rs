@@ -182,6 +182,9 @@ pub async fn update_peer_status(
                     )
                     .exec(&db)
                     .await;
+                // ADR-024: the copy of its hub catalogue goes with the row.
+                // A requester only declared its uuid, hence the hub check.
+                forget_hub_catalog_of_peer(&db, &peer).await;
                 // A rejected peer leaves the catalog readers like any ended
                 // pairing (ADR-072 D4); its wrap goes at once.
                 withdraw_catalog_key_for_peer(
@@ -507,6 +510,28 @@ pub(crate) async fn holds_hub_catalog_cache(db: &DatabaseConnection, library_uui
         .one(db)
         .await
         .is_ok_and(|row| row.is_some())
+}
+
+/// Removes the copy of the hub catalogue of a peer on that peer's word (it
+/// left, or it keeps our library waiting). The uuid is what the peer
+/// declared: the copy filed under it goes only once the hub publishes the
+/// peer's pinned key there. Without it a peer could name another library and
+/// have that copy removed. The hub is asked only when a copy is held.
+pub(crate) async fn forget_hub_catalog_of_peer(db: &DatabaseConnection, peer_model: &peer::Model) {
+    let Some(library_uuid) = peer_model.library_uuid.as_deref() else {
+        return;
+    };
+    if !holds_hub_catalog_cache(db, library_uuid).await {
+        return;
+    }
+    if super::hub_confirms_pinned_key(db, peer_model).await {
+        purge_hub_catalog_cache(db, library_uuid).await;
+    } else {
+        tracing::info!(
+            "Hub catalogue copy kept for peer {}, the hub does not confirm its key",
+            peer_model.id
+        );
+    }
 }
 
 pub(crate) async fn purge_hub_catalog_cache(db: &DatabaseConnection, library_uuid: &str) {

@@ -571,3 +571,127 @@ async fn a_hub_copy_the_hub_does_not_vouch_for_is_kept() {
 
     assert_eq!(alice_hub_books_of(&p, &p.bruno.uuid).await, 1);
 }
+
+/// Bruno ends the pairing: his notice reaches Alice through the relay.
+async fn bruno_leaves_alice(p: &Pair) {
+    let disconnect = message("peer_disconnect", json!({}), 0);
+    p.bruno.deposit(&p.alice, &disconnect).await;
+    p.alice.poll().await;
+    assert!(
+        p.alice.peer_row(p.bruno_on_alice).await.is_none(),
+        "the notice removes the peer"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial]
+async fn a_library_left_by_its_peer_forgets_the_hub_copy_of_that_catalogue_only() {
+    const OTHER: &str = "26e4b4d9-acff-42cb-8b25-0bf32457a232";
+    let p = paired().await;
+    alice_can_ask_the_hub(&p).await;
+    p.hub.publish_profile(&p.bruno.uuid, &p.bruno.x_hex).await;
+    alice_caches_a_hub_book_of(&p, &p.bruno.uuid).await;
+    alice_caches_a_hub_book_of(&p, OTHER).await;
+
+    bruno_leaves_alice(&p).await;
+
+    assert_eq!(alice_hub_books_of(&p, &p.bruno.uuid).await, 0);
+    assert_eq!(alice_hub_books_of(&p, OTHER).await, 1);
+}
+
+/// Same rule as for a waiting library: a peer that leaves cannot have the
+/// copy of a catalogue removed by naming a library that is not its own.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial]
+async fn a_peer_leaving_under_a_uuid_the_hub_gives_another_key_keeps_that_copy() {
+    let p = paired().await;
+    alice_can_ask_the_hub(&p).await;
+    p.hub.publish_profile(&p.bruno.uuid, &p.alice.x_hex).await;
+    alice_caches_a_hub_book_of(&p, &p.bruno.uuid).await;
+
+    bruno_leaves_alice(&p).await;
+
+    assert_eq!(alice_hub_books_of(&p, &p.bruno.uuid).await, 1);
+}
+
+async fn alice_refuses_bruno(p: &Pair) {
+    let status = crate::api::peer::update_peer_status(
+        State(p.alice.state.clone()),
+        Path(p.bruno_on_alice),
+        Json(serde_json::from_value(json!({ "status": "rejected" })).expect("payload")),
+    )
+    .await
+    .into_response()
+    .status();
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial]
+async fn refusing_a_library_forgets_the_hub_copy_of_its_catalogue() {
+    let p = paired().await;
+    alice_can_ask_the_hub(&p).await;
+    p.hub.publish_profile(&p.bruno.uuid, &p.bruno.x_hex).await;
+    alice_caches_a_hub_book_of(&p, &p.bruno.uuid).await;
+
+    alice_refuses_bruno(&p).await;
+
+    assert_eq!(alice_hub_books_of(&p, &p.bruno.uuid).await, 0);
+}
+
+/// A requester only declared its uuid: refusing one that named a library
+/// the hub gives another key leaves the copy of that library alone.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial]
+async fn refusing_a_library_under_a_uuid_the_hub_gives_another_key_keeps_that_copy() {
+    let p = paired().await;
+    alice_can_ask_the_hub(&p).await;
+    p.hub.publish_profile(&p.bruno.uuid, &p.alice.x_hex).await;
+    alice_caches_a_hub_book_of(&p, &p.bruno.uuid).await;
+
+    alice_refuses_bruno(&p).await;
+
+    assert_eq!(alice_hub_books_of(&p, &p.bruno.uuid).await, 1);
+}
+
+/// The same notice on the direct path, signed with the key the two libraries share.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial]
+async fn a_signed_notice_that_a_peer_left_forgets_the_hub_copy_of_its_catalogue() {
+    let p = paired().await;
+    alice_can_ask_the_hub(&p).await;
+    p.hub.publish_profile(&p.bruno.uuid, &p.bruno.x_hex).await;
+    alice_caches_a_hub_book_of(&p, &p.bruno.uuid).await;
+    let timestamp = chrono::Utc::now().to_rfc3339();
+    let hmac = crate::crypto::key_exchange::compute_disconnect_hmac(
+        p.bruno
+            .state
+            .crypto_service()
+            .expect("crypto")
+            .identity()
+            .x25519_static_secret(),
+        &p.alice.x25519,
+        &p.bruno.uuid,
+        &timestamp,
+    );
+
+    let status = crate::api::peer::receive_disconnect_notification(
+        State(p.alice.state.clone()),
+        Json(
+            serde_json::from_value(json!({
+                "peer_url": "",
+                "library_uuid": p.bruno.uuid,
+                "timestamp": timestamp,
+                "hmac": hex::encode(hmac),
+            }))
+            .expect("payload"),
+        ),
+    )
+    .await
+    .into_response()
+    .status();
+
+    assert_eq!(status, StatusCode::OK);
+    assert!(p.alice.peer_row(p.bruno_on_alice).await.is_none());
+    assert_eq!(alice_hub_books_of(&p, &p.bruno.uuid).await, 0);
+}
