@@ -23,6 +23,8 @@ static BNF_CACHE: Lazy<Mutex<HashMap<String, CacheEntry>>> =
 static BNF_SRU_CACHE: Lazy<Mutex<HashMap<String, CacheEntry>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
+const BNF_SRU_ENDPOINT: &str = "https://catalogue.bnf.fr/api/SRU";
+
 const CACHE_TTL: Duration = Duration::from_secs(3600); // 1 hour
 const MAX_CACHE_ENTRIES: usize = 100; // Limit memory usage
 
@@ -424,6 +426,16 @@ LIMIT 1
     }
 }
 
+/// HTTP client for the SRU API. It must name itself: catalogue.bnf.fr answers
+/// 403 to a request without a User-Agent.
+fn sru_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .user_agent(super::API_USER_AGENT)
+        .timeout(Duration::from_secs(8))
+        .build()
+        .map_err(|e| format!("Failed to create HTTP client: {}", e))
+}
+
 /// Search for a book by ISBN on catalogue.bnf.fr (SRU API)
 /// This has better coverage than the SPARQL endpoint for recent books
 pub async fn lookup_bnf_sru(isbn: &str) -> Result<Option<BnfBook>, String> {
@@ -438,10 +450,7 @@ pub async fn lookup_bnf_sru(isbn: &str) -> Result<Option<BnfBook>, String> {
         return Ok(entry.data.first().cloned());
     }
 
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(8))
-        .build()
-        .map_err(|e| format!("Failed to create HTTP client: {}", e))?;
+    let client = sru_client()?;
     let url = format!(
         "https://catalogue.bnf.fr/api/SRU?version=1.2&operation=searchRetrieve&query=bib.isbn%20adj%20%22{}%22&recordSchema=unimarcxchange",
         clean_isbn
@@ -646,7 +655,69 @@ fn parse_bnf_sru_record(
 
 /// Search books by title/author on catalogue.bnf.fr (SRU API)
 /// Returns up to 20 results for French books
+///
+/// The text is first searched as an exact phrase. When the catalogue answers
+/// that it holds no such phrase, the same words are searched once more in any
+/// order and any field (see [`sru_all_words_query`]).
 pub async fn search_bnf_sru(
+    query: &str,
+    title: Option<&str>,
+    author: Option<&str>,
+) -> Result<Vec<BnfBook>, String> {
+    search_bnf_sru_at(BNF_SRU_ENDPOINT, query, title, author).await
+}
+
+/// Query for text that is not a phrase of the catalogue: a title typed or
+/// pasted together with its author or publisher. The words may sit in different
+/// fields of the record, hence `bib.anywhere` even when the text came in as a
+/// title. `None` when there are fewer than two words: the phrase search already
+/// said all there is to say about a single one.
+fn sru_all_words_query(query: &str, title: Option<&str>, author: Option<&str>) -> Option<String> {
+    let fields = [title.unwrap_or(""), author.unwrap_or("")].join(" ");
+    let text = if fields.trim().is_empty() {
+        query
+    } else {
+        &fields
+    };
+    let text = text.replace('"', " ");
+    let words: Vec<&str> = text.split_whitespace().collect();
+    (words.len() >= 2).then(|| format!("bib.anywhere all \"{}\"", words.join(" ")))
+}
+
+/// Run one SRU search and return the raw XML, or `None` when the catalogue
+/// answered that it has no matching record.
+async fn fetch_sru_search(
+    client: &reqwest::Client,
+    endpoint: &str,
+    sru_query: &str,
+) -> Result<Option<String>, String> {
+    let url = format!(
+        "{}?version=1.2&operation=searchRetrieve&query={}&maximumRecords=20&recordSchema=unimarcxchange",
+        endpoint,
+        urlencoding::encode(sru_query)
+    );
+
+    let response = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("BNF SRU search failed: {}", e))?;
+
+    if !response.status().is_success() {
+        return Err(format!("BNF SRU returned error: {}", response.status()));
+    }
+
+    let xml = response
+        .text()
+        .await
+        .map_err(|e| format!("Failed to read BNF SRU response: {}", e))?;
+
+    let no_record = xml.contains("<srw:numberOfRecords>0</srw:numberOfRecords>");
+    Ok((!no_record).then_some(xml))
+}
+
+async fn search_bnf_sru_at(
+    endpoint: &str,
     query: &str,
     title: Option<&str>,
     author: Option<&str>,
@@ -689,37 +760,17 @@ pub async fn search_bnf_sru(
         return Ok(entry.data.clone());
     }
 
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(8))
-        .build()
-        .map_err(|e| format!("Failed to create HTTP client: {}", e))?;
+    let client = sru_client()?;
 
-    let encoded_query = urlencoding::encode(&sru_query);
-
-    let url = format!(
-        "https://catalogue.bnf.fr/api/SRU?version=1.2&operation=searchRetrieve&query={}&maximumRecords=20&recordSchema=unimarcxchange",
-        encoded_query
-    );
-
-    let response = client
-        .get(&url)
-        .send()
-        .await
-        .map_err(|e| format!("BNF SRU search failed: {}", e))?;
-
-    if !response.status().is_success() {
-        return Err(format!("BNF SRU returned error: {}", response.status()));
+    let mut xml = fetch_sru_search(&client, endpoint, &sru_query).await?;
+    if xml.is_none()
+        && let Some(all_words) = sru_all_words_query(query, title, author)
+    {
+        xml = fetch_sru_search(&client, endpoint, &all_words).await?;
     }
-
-    let xml = response
-        .text()
-        .await
-        .map_err(|e| format!("Failed to read BNF SRU response: {}", e))?;
-
-    // Check if any records found
-    if xml.contains("<srw:numberOfRecords>0</srw:numberOfRecords>") {
+    let Some(xml) = xml else {
         return Ok(Vec::new());
-    }
+    };
 
     // Parse multiple MARC records
     let mut books = Vec::new();
@@ -1085,6 +1136,144 @@ mod tests {
         };
         let (book, _) = builder.build().expect("build should succeed");
         assert_eq!(book.author.as_deref(), Some("anonymous"));
+    }
+
+    const SRU_NO_RECORD: &str = "<srw:searchRetrieveResponse>\
+        <srw:numberOfRecords>0</srw:numberOfRecords></srw:searchRetrieveResponse>";
+
+    /// Mount an answer for one exact SRU query, expected `times` times.
+    async fn mount_sru(
+        server: &wiremock::MockServer,
+        sru_query: &str,
+        response: wiremock::ResponseTemplate,
+        times: u64,
+    ) {
+        wiremock::Mock::given(wiremock::matchers::query_param("query", sru_query))
+            .respond_with(response)
+            .expect(times)
+            .mount(server)
+            .await;
+    }
+
+    fn sru_body(xml: &str) -> wiremock::ResponseTemplate {
+        wiremock::ResponseTemplate::new(200).set_body_string(xml)
+    }
+
+    // The SRU cache is shared by the whole process: each test below searches
+    // its own text, and they run one at a time because the cache is skipped
+    // while another search holds its lock.
+    static SRU_CACHE_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[tokio::test]
+    async fn sru_search_that_finds_the_phrase_sends_a_single_request() {
+        let _turn = SRU_CACHE_TURN.lock().await;
+        let server = wiremock::MockServer::start().await;
+        mount_sru(
+            &server,
+            "bib.title adj \"phrase connue\" and bib.author adj \"castro\"",
+            sru_body(BNF_SRU_PIGAFETTA_FIXTURE),
+            1,
+        )
+        .await;
+
+        let books = search_bnf_sru_at(&server.uri(), "", Some("phrase connue"), Some("castro"))
+            .await
+            .expect("search succeeds");
+
+        assert_eq!(books.len(), 1);
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        // The real catalogue refuses anonymous clients with a 403.
+        assert_eq!(
+            requests[0].headers.get("user-agent").unwrap(),
+            crate::modules::integrations::API_USER_AGENT
+        );
+    }
+
+    #[tokio::test]
+    async fn sru_search_without_phrase_match_retries_on_all_words_and_caches() {
+        let _turn = SRU_CACHE_TURN.lock().await;
+        let server = wiremock::MockServer::start().await;
+        mount_sru(
+            &server,
+            "bib.title adj \"Castro voyage de Magellan Chandeigne\"",
+            sru_body(SRU_NO_RECORD),
+            1,
+        )
+        .await;
+        mount_sru(
+            &server,
+            "bib.anywhere all \"Castro voyage de Magellan Chandeigne\"",
+            sru_body(BNF_SRU_PIGAFETTA_FIXTURE),
+            1,
+        )
+        .await;
+
+        // The second call must be served by the cache (each mock expects 1).
+        for _ in 0..2 {
+            let books = search_bnf_sru_at(
+                &server.uri(),
+                "",
+                Some("Castro voyage de Magellan Chandeigne"),
+                None,
+            )
+            .await
+            .expect("search succeeds");
+            assert_eq!(books.len(), 1);
+            assert_eq!(books[0].title, "Le voyage de Magellan, 1519-1522");
+        }
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn sru_search_does_not_retry_after_a_server_error() {
+        let _turn = SRU_CACHE_TURN.lock().await;
+        let server = wiremock::MockServer::start().await;
+        mount_sru(
+            &server,
+            "bib.anywhere adj \"serveur en panne\"",
+            wiremock::ResponseTemplate::new(500),
+            1,
+        )
+        .await;
+
+        let result = search_bnf_sru_at(&server.uri(), "serveur en panne", None, None).await;
+
+        assert!(result.is_err());
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[test]
+    fn sru_all_words_query_merges_fields_and_skips_single_words() {
+        assert_eq!(
+            sru_all_words_query("ignored", Some(" L'été \"grec\" "), Some("Lacarrière")).as_deref(),
+            Some("bib.anywhere all \"L'été grec Lacarrière\"")
+        );
+        assert_eq!(
+            sru_all_words_query("Lacarrière été", None, None).as_deref(),
+            Some("bib.anywhere all \"Lacarrière été\"")
+        );
+        assert_eq!(sru_all_words_query("Germinal", None, None), None);
+        assert_eq!(sru_all_words_query("", Some("Germinal"), None), None);
+    }
+
+    #[tokio::test]
+    #[ignore] // Flaky in CI due to external network request
+    async fn test_search_bnf_sru_title_mixed_with_author_and_publisher() {
+        let books = search_bnf_sru(
+            "",
+            Some("Jules Verne voyage au centre de la terre Hetzel"),
+            None,
+        )
+        .await
+        .expect("BNF SRU search failed");
+        assert!(
+            books
+                .iter()
+                .any(|b| b.title.to_lowercase().contains("centre de la terre")),
+            "got: {:?}",
+            books.iter().map(|b| &b.title).collect::<Vec<_>>()
+        );
     }
 
     #[tokio::test]
