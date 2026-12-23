@@ -429,19 +429,39 @@ async fn gather_answers<S: LookupSources>(
     answers
 }
 
+/// How long the BnF SPARQL service is asked alone. Past it, the next French
+/// catalogs are asked alongside: on 2026-12-23 the service accepted requests
+/// and never answered, and every French ISBN waited for its ten-second
+/// timeout before the Sudoc, which had the book in 0.2 s, was even asked.
+const BNF_SPARQL_HEAD_START: std::time::Duration = std::time::Duration::from_millis(1500);
+
 /// The French catalogs in their order of trust, each asked only when the one
-/// before has not got the book.
+/// before has not got the book, or, for the first, has not answered within
+/// [`BNF_SPARQL_HEAD_START`]. A slow first catalog keeps its rank if it
+/// answers before the others have found the book.
 async fn first_french_catalog<S: LookupSources>(
     sources: &S,
     clean_isbn: &str,
 ) -> Option<BookMetadata> {
-    if let Some(m) = sources.bnf_sparql(clean_isbn).await {
-        return Some(m);
+    let sparql = sources.bnf_sparql(clean_isbn);
+    let next = async {
+        if let Some(m) = sources.sudoc(clean_isbn).await {
+            return Some(m);
+        }
+        sources.bnf_sru(clean_isbn).await
+    };
+    // tokio's macro, see `gather_answers`.
+    tokio::pin!(sparql);
+    tokio::pin!(next);
+    match tokio::time::timeout(BNF_SPARQL_HEAD_START, &mut sparql).await {
+        Ok(Some(m)) => Some(m),
+        Ok(None) => next.await,
+        Err(_) => match futures::future::select(sparql, next).await {
+            Either::Left((Some(m), _)) | Either::Right((Some(m), _)) => Some(m),
+            Either::Left((None, next)) => next.await,
+            Either::Right((None, sparql)) => sparql.await,
+        },
     }
-    if let Some(m) = sources.sudoc(clean_isbn).await {
-        return Some(m);
-    }
-    sources.bnf_sru(clean_isbn).await
 }
 
 /// Build the result from the sources' answers, whatever order they came in.
@@ -1253,6 +1273,8 @@ mod tests {
         inventaire: Option<&'static str>,
         openlibrary: Option<&'static str>,
         google: Option<&'static str>,
+        /// The BnF SPARQL service's own delay, when it differs from the others'.
+        bnf_delay: Option<Duration>,
         /// The national catalogue's own delay, when it differs from the others'.
         national_delay: Option<Duration>,
         /// OpenLibrary's own delay, when it differs from the others'.
@@ -1283,7 +1305,8 @@ mod tests {
 
     impl LookupSources for FakeSources {
         async fn bnf_sparql(&self, _: &str) -> Option<BookMetadata> {
-            self.answer("bnf", self.bnf).await
+            self.answer_after(self.bnf_delay.unwrap_or(self.delay), "bnf", self.bnf)
+                .await
         }
         async fn sudoc(&self, _: &str) -> Option<BookMetadata> {
             self.answer("sudoc", self.sudoc).await
@@ -1647,6 +1670,50 @@ mod tests {
         .unwrap();
         assert_eq!(book.authors.len(), 1);
         assert_eq!(book.authors[0].name, "Marc-Uwe Kling");
+    }
+
+    const SPARQL_TIMEOUT: Duration = Duration::from_secs(10);
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_first_french_catalog_does_not_hold_back_the_next_ones() {
+        let sources = FakeSources {
+            bnf_delay: Some(SPARQL_TIMEOUT),
+            sudoc: Some("Sudoc"),
+            ..Default::default()
+        };
+        let start = tokio::time::Instant::now();
+        let book = first_french_catalog(&sources, FRENCH_ISBN).await;
+        assert_eq!(book.unwrap().title, "Sudoc");
+        assert_eq!(start.elapsed(), BNF_SPARQL_HEAD_START);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_first_french_catalog_that_answers_in_time_is_asked_alone() {
+        let sources = FakeSources {
+            bnf: Some("BnF"),
+            bnf_delay: Some(Duration::from_secs(1)),
+            sudoc: Some("Sudoc"),
+            ..Default::default()
+        };
+        let book = first_french_catalog(&sources, FRENCH_ISBN).await;
+        assert_eq!(book.unwrap().title, "BnF");
+        assert!(!sources.asked("sudoc"));
+        assert!(!sources.asked("bnf_sru"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_first_french_catalog_is_still_waited_for_when_the_others_miss() {
+        let sources = FakeSources {
+            bnf: Some("BnF"),
+            bnf_delay: Some(Duration::from_secs(4)),
+            ..Default::default()
+        };
+        let start = tokio::time::Instant::now();
+        let book = first_french_catalog(&sources, FRENCH_ISBN).await;
+        assert_eq!(book.unwrap().title, "BnF");
+        assert_eq!(start.elapsed(), Duration::from_secs(4));
+        assert!(sources.asked("sudoc"));
+        assert!(sources.asked("bnf_sru"));
     }
 
     fn slow_german_catalogue() -> FakeSources {
