@@ -1082,7 +1082,7 @@ mod tests {
                     account_id: ACCOUNT,
                     device_id: SERVER,
                     covers,
-                    pull_back: &NoPullBack,
+                    pull_back: &NoPullBack {},
                 },
                 crypto: CryptoService::new(copy_of(&self.server_id), InMemoryNonceStore::new()),
                 limiter: RateLimiter::new(1000, RATE_WINDOW),

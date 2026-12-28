@@ -289,11 +289,11 @@ pub trait PendingPull: Send + Sync {
 }
 
 /// A device with no road to its peers.
-pub struct NoPullBack;
+pub struct NoPullBack {}
 
 impl PullBack for NoPullBack {
     fn begin(&self) -> Option<Box<dyn PendingPull + '_>> {
-        Some(Box::new(NoPullBack))
+        Some(Box::new(NoPullBack {}))
     }
 }
 
@@ -1036,7 +1036,7 @@ mod tests {
                 account_id: ACCOUNT,
                 device_id: "dev-server",
                 covers,
-                pull_back: &NoPullBack,
+                pull_back: &NoPullBack {},
             }
         }
 

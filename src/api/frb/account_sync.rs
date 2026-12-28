@@ -1103,7 +1103,7 @@ async fn serve_account_lan_on<N: crate::services::crypto_service::NonceStore>(
         });
         let pull_back: &dyn PullBack = match &pull {
             Some(pull) => pull,
-            None => &NoPullBack,
+            None => &NoPullBack {},
         };
         let server = LanServer {
             engine: &engine,
