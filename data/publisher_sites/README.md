@@ -374,5 +374,12 @@ edition was, each time, the right cover for a wrong ISBN in the library.
   range file itself.
 - A recipe with a fixed section in its template (`/glenat-bd/{slug}-{isbn}/`)
   only serves that section's books.
+  A slug template needs the publisher's exact title too: a library's
+  "Parasite 7" never gives `parasite-edition-originale-tome-07`. A site map
+  with the ISBN in its addresses needs neither section nor title (Glénat).
+- A search rendered by JavaScript may call an API elsewhere: Glénat's posts
+  raw Elasticsearch queries to `api.hachette.fr`. We do not use it: it is
+  undocumented, nothing says scripts may call it, and its index name carries
+  a version number.
 - About ten sites split their site map in several files; the site map recipe
   knows one file only.
