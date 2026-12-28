@@ -37,6 +37,9 @@ pub struct CheckResult {
     pub product_works: Option<bool>,
     pub search_works: Option<bool>,
     pub sitemap_works: Option<bool>,
+    /// Whether the site map read was cut at the size cap, `None` when none
+    /// was read.
+    pub sitemap_cut: Option<bool>,
 }
 
 impl CheckResult {
@@ -59,8 +62,7 @@ impl CheckResult {
         self.failed().into_iter().any(|kind| match kind {
             RecipeKind::Product => correction.is_none_or(|o| o.product.is_none()),
             RecipeKind::Search => correction.is_none_or(|o| o.search.is_none()),
-            // Never written by hand.
-            RecipeKind::Sitemap => true,
+            RecipeKind::Sitemap => correction.is_none_or(|o| o.sitemap.is_none()),
         })
     }
 
@@ -215,12 +217,12 @@ async fn search_reaches(
 async fn sitemap_pages(
     fetcher: &dyn SiteFetcher,
     recipe: &SitemapRecipe,
-) -> Result<Option<Vec<Url>>, FetchError> {
+) -> Result<Option<(Vec<Url>, bool)>, FetchError> {
     let Ok(url) = Url::parse(&recipe.url) else {
         return Ok(None);
     };
-    match fetcher.get(&url).await {
-        Ok(map) => Ok(Some(sitemap_locs(&map.html, &url).1)),
+    match fetcher.get_sitemap(&url).await {
+        Ok(map) => Ok(Some((sitemap_locs(&map.html, &url).1, map.truncated))),
         Err(e) if site_down(&e) => Err(e),
         Err(_) => Ok(None),
     }
@@ -258,11 +260,13 @@ pub async fn check_recipes(
         product_works: recipes.product.as_ref().map(|_| false),
         search_works: recipes.search.as_ref().map(|_| false),
         sitemap_works: recipes.sitemap.as_ref().map(|_| false),
+        sitemap_cut: None,
     };
     let mapped = match &recipes.sitemap {
         Some(recipe) => sitemap_pages(fetcher, recipe).await?,
         None => None,
     };
+    result.sitemap_cut = mapped.as_ref().map(|(_, cut)| *cut);
     // Whether the site is up, for `gives_up`: its home page first (a
     // witness's page may hang as well as a recipe's), then any witness's.
     let mut answered = match Url::parse(&recipes.home) {
@@ -319,7 +323,7 @@ pub async fn check_recipes(
             result.search_works =
                 Some(search_reaches(fetcher, recipe, w, answered, follow_results).await?);
         }
-        if let (true, Some(pages)) = (sitemap_pending, &mapped) {
+        if let (true, Some((pages, _))) = (sitemap_pending, &mapped) {
             sitemap_tries += 1;
             result.sitemap_works = Some(sitemap_reaches(fetcher, pages, w, answered).await?);
         }
@@ -363,6 +367,7 @@ pub fn next_record(
     note: Option<String>,
     failed: Vec<RecipeKind>,
     tested: &SiteRecipes,
+    sitemap_cut: Option<bool>,
 ) -> RecipeCheck {
     // Counted once a day: several runs on one bad day are one failure.
     let unreachable_in_a_row = if matches!(status, CheckStatus::Blocked | CheckStatus::Offline) {
@@ -380,8 +385,13 @@ pub fn next_record(
         status,
         CheckStatus::Works | CheckStatus::Broken | CheckStatus::Reprobed
     );
-    let (failed, tested_product, tested_search) = if conclusive {
-        (failed, tested.product.clone(), tested.search.clone())
+    let (failed, tested_product, tested_search, tested_sitemap) = if conclusive {
+        (
+            failed,
+            tested.product.clone(),
+            tested.search.clone(),
+            tested.sitemap.clone(),
+        )
     } else {
         previous
             .map(|c| {
@@ -389,6 +399,7 @@ pub fn next_record(
                     c.failed.clone(),
                     c.tested_product.clone(),
                     c.tested_search.clone(),
+                    c.tested_sitemap.clone(),
                 )
             })
             .unwrap_or_default()
@@ -401,12 +412,16 @@ pub fn next_record(
         failed,
         tested_product,
         tested_search,
+        tested_sitemap,
+        // A check that read no map says nothing about its size.
+        sitemap_cut: sitemap_cut.unwrap_or_else(|| previous.is_some_and(|c| c.sitemap_cut)),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::modules::integrations::publisher_sites::fetch::{MAX_PAGE_BYTES, MAX_SITEMAP_BYTES};
     use crate::modules::integrations::publisher_sites::test_site::{FakeSite, book_page, padding};
     use crate::modules::integrations::publisher_sites::text::Apostrophe;
 
@@ -775,6 +790,7 @@ mod tests {
             product_works: Some(false),
             search_works: Some(true),
             sitemap_works: None,
+            sitemap_cut: None,
         };
         assert!(result.needs_reprobe(None));
         let by_hand = SiteOverride {
@@ -799,6 +815,7 @@ mod tests {
             None,
             vec![RecipeKind::Product],
             &tested,
+            None,
         );
         assert_eq!(broken.tested_product, Some(product()));
         assert_eq!(broken.unreachable_in_a_row, 0);
@@ -811,6 +828,7 @@ mod tests {
             None,
             Vec::new(),
             &tested,
+            None,
         );
         let off2 = next_record(
             Some(&off1),
@@ -819,6 +837,7 @@ mod tests {
             None,
             Vec::new(),
             &tested,
+            None,
         );
         assert_eq!(off2.unreachable_in_a_row, 2);
         assert_eq!(off2.failed, [RecipeKind::Product]);
@@ -832,6 +851,7 @@ mod tests {
             None,
             Vec::new(),
             &tested,
+            None,
         );
         assert_eq!(works.unreachable_in_a_row, 0);
         assert!(works.failed.is_empty());
@@ -840,7 +860,15 @@ mod tests {
     #[test]
     fn several_unreachable_runs_on_one_day_count_once() {
         let tested = recipes(Some(product()), None);
-        let first = next_record(None, "d1", CheckStatus::Offline, None, Vec::new(), &tested);
+        let first = next_record(
+            None,
+            "d1",
+            CheckStatus::Offline,
+            None,
+            Vec::new(),
+            &tested,
+            None,
+        );
         let again = next_record(
             Some(&first),
             "d1",
@@ -848,6 +876,7 @@ mod tests {
             None,
             Vec::new(),
             &tested,
+            None,
         );
         let third = next_record(
             Some(&again),
@@ -856,6 +885,7 @@ mod tests {
             None,
             Vec::new(),
             &tested,
+            None,
         );
         assert_eq!(third.unreachable_in_a_row, 1);
         let next_day = next_record(
@@ -865,6 +895,7 @@ mod tests {
             None,
             Vec::new(),
             &tested,
+            None,
         );
         assert_eq!(next_day.unreachable_in_a_row, 2);
     }
@@ -1030,5 +1061,49 @@ mod tests {
         ));
         assert!(!keeps_previous(Some(&blocked), &blocked));
         assert!(!keeps_previous(None, &blocked));
+    }
+
+    #[tokio::test]
+    async fn a_check_reads_a_site_map_past_the_page_cap_and_notes_a_cut_one() {
+        let map = "https://editions.example/sitemap.xml";
+        let book = "https://editions.example/livres/recits/le-grand-voyage/";
+        let checked = |filler: usize| async move {
+            let xml = format!(
+                "<urlset><!-- {} --><url><loc>{book}</loc></url></urlset>",
+                "x".repeat(filler)
+            );
+            let site = FakeSite::default()
+                .page(map, &xml)
+                .page(book, &book_page(ISBN, "Le Grand Voyage"));
+            check_recipes(&site, &with_sitemap(), &[witness(Some(book))])
+                .await
+                .unwrap()
+        };
+        let whole = checked(MAX_PAGE_BYTES).await;
+        assert_eq!(
+            (whole.sitemap_works, whole.sitemap_cut),
+            (Some(true), Some(false))
+        );
+        let cut = checked(MAX_SITEMAP_BYTES).await;
+        assert_eq!(
+            (cut.sitemap_works, cut.sitemap_cut),
+            (Some(false), Some(true))
+        );
+
+        let record = |previous: Option<&RecipeCheck>, cut| {
+            next_record(
+                previous,
+                "d",
+                CheckStatus::Works,
+                None,
+                Vec::new(),
+                &with_sitemap(),
+                cut,
+            )
+        };
+        let noted = record(None, Some(true));
+        assert!(noted.sitemap_cut);
+        assert!(record(Some(&noted), None).sitemap_cut);
+        assert!(!record(Some(&noted), Some(false)).sitemap_cut);
     }
 }

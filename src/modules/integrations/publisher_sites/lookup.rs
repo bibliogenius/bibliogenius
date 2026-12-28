@@ -93,7 +93,7 @@ impl SitemapCache {
             let Ok(u) = Url::parse(url) else {
                 return Ok(None);
             };
-            match fetcher.get(&u).await {
+            match fetcher.get_sitemap(&u).await {
                 Ok(map) => Ok(off_runtime(move || sitemap_locs(&map.html, &u).1)
                     .await
                     .map(Arc::new)),
@@ -376,7 +376,7 @@ pub fn is_product_page(page: &Page, recipe: &ProductRecipe, book: &BookQuery) ->
     product_page_matches(&page.html, &book.isbn, named)
 }
 
-/// Run `f`, which parses a page or a site map of up to 2 MB, on the blocking
+/// Run `f`, which parses a page or a site map of up to 8 MB, on the blocking
 /// pool: in the app, the engine's async workers serve every other call
 /// meanwhile. `None` when `f` panicked.
 pub(crate) async fn off_runtime<T: Send + 'static>(
@@ -614,6 +614,34 @@ mod tests {
         // Another author's book of the same title, or an unknown author.
         assert!(!found(recipes(true), by("Jean Autre")).await);
         assert!(!found(recipes(true), by("")).await);
+    }
+
+    #[tokio::test]
+    async fn a_book_listed_past_the_page_cap_of_a_site_map_is_found() {
+        let map = "https://editions.example/sitemap.xml";
+        let listed = "https://editions.example/manga/tome-07-9782000000013/";
+        let filler = format!(
+            "<url><loc>https://editions.example/bd/{}</loc></url>",
+            "x".repeat(1000)
+        );
+        let site = FakeSite::default()
+            .page(
+                map,
+                &format!(
+                    "<urlset>{}<url><loc>{listed}</loc></url></urlset>",
+                    filler.repeat(3000)
+                ),
+            )
+            .page(listed, &book_page(ISBN, "Le Grand Voyage"));
+        let mut recipes = product("https://editions.example/bd/{slug}-{isbn}");
+        recipes.sitemap = Some(SitemapRecipe { url: map.into() });
+        assert!(matches!(
+            find_book_page(&site, &table(recipes), &query(), &SitemapCache::default()).await,
+            Lookup::Found {
+                kind: RecipeKind::Sitemap,
+                ..
+            }
+        ));
     }
 
     #[tokio::test]

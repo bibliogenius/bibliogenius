@@ -29,6 +29,11 @@ pub const MAX_PAGE_BYTES: usize = 2 * 1024 * 1024;
 /// Longest robots.txt read (Google stops at 500 KiB).
 const MAX_ROBOTS_BYTES: usize = 512 * 1024;
 
+/// Longest part of a site map read, once inflated. A map lists every book of a
+/// site, so it outgrows a page: Glénat's 15,000 books take 5 MB (350 KB on
+/// the wire).
+pub const MAX_SITEMAP_BYTES: usize = 8 * 1024 * 1024;
+
 /// How long a robots.txt read is used: a day, the longest RFC 9309 (2.4)
 /// allows. A fetcher kept for the life of the app reads it again after that.
 const ROBOTS_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
@@ -78,7 +83,7 @@ pub struct Page {
     /// Where the page was found, after redirects.
     pub url: Url,
     pub html: String,
-    /// Cut at [`MAX_PAGE_BYTES`]: what came after is missing.
+    /// Cut at the cap it was read under: what came after is missing.
     pub truncated: bool,
 }
 
@@ -107,6 +112,8 @@ pub enum FetchError {
 #[async_trait]
 pub trait SiteFetcher: Send + Sync {
     async fn get(&self, url: &Url) -> Result<Page, FetchError>;
+    /// A site map: a page read up to [`MAX_SITEMAP_BYTES`].
+    async fn get_sitemap(&self, url: &Url) -> Result<Page, FetchError>;
     async fn post_form(
         &self,
         url: &Url,
@@ -365,16 +372,16 @@ impl PoliteFetcher {
     /// GET `url`, its redirects followed here, one hop at a time, so that
     /// robots.txt and the pause apply to every address (another host
     /// included), not only to the first.
-    async fn follow(&self, url: &Url, cap: BodyCap) -> Result<FetchedBody, FetchError> {
+    async fn follow(&self, url: &Url, cap: BodyCap, gzip: bool) -> Result<FetchedBody, FetchError> {
         let mut next = url.clone();
         for _hop in 0..=MAX_REDIRECTS {
             let (url, turn) = self.prepare(&next).await?;
-            let hop = public_fetch::get_one_hop_with_policy(
-                url.clone(),
-                &|_| cap,
-                FetchPolicy::PublicInternet,
-            )
-            .await;
+            let (to, policy) = (url.clone(), FetchPolicy::PublicInternet);
+            let hop = if gzip {
+                public_fetch::get_one_hop_gzip_with_policy(to, &|_| cap, policy).await
+            } else {
+                public_fetch::get_one_hop_with_policy(to, &|_| cap, policy).await
+            };
             drop(turn);
             let hop = hop.map_err(map_error).and_then(|hop| match hop {
                 HopOutcome::Body(body) if is_rejection_page(&body.bytes) => {
@@ -470,12 +477,18 @@ impl Drop for Turn {
 #[async_trait]
 impl SiteFetcher for PoliteFetcher {
     async fn get(&self, url: &Url) -> Result<Page, FetchError> {
-        into_page(self.follow(url, BodyCap::Truncate(MAX_PAGE_BYTES)).await?)
+        let cap = MAX_PAGE_BYTES;
+        into_page(self.follow(url, BodyCap::Truncate(cap), true).await?, cap)
+    }
+
+    async fn get_sitemap(&self, url: &Url) -> Result<Page, FetchError> {
+        let cap = MAX_SITEMAP_BYTES;
+        into_page(self.follow(url, BodyCap::Truncate(cap), true).await?, cap)
     }
 
     async fn get_image(&self, url: &Url) -> Result<Vec<u8>, FetchError> {
         let body = self
-            .follow(url, BodyCap::Refuse(COVER_MAX_INPUT_BYTES))
+            .follow(url, BodyCap::Refuse(COVER_MAX_INPUT_BYTES), false)
             .await?;
         Ok(body.bytes)
     }
@@ -507,7 +520,7 @@ impl SiteFetcher for PoliteFetcher {
         drop(turn);
         let answer = answer.map_err(map_error).and_then(|hop| match hop {
             HopOutcome::Redirect(to) => Ok(PostAnswer::Redirect(to)),
-            HopOutcome::Body(body) => into_page(body).map(PostAnswer::Page),
+            HopOutcome::Body(body) => into_page(body, MAX_PAGE_BYTES).map(PostAnswer::Page),
         });
         self.noted(&url, answer)
     }
@@ -561,12 +574,12 @@ fn read_robots(bytes: &[u8]) -> Result<Robots, FetchError> {
     Ok(Robots::parse(&String::from_utf8_lossy(bytes)))
 }
 
-fn into_page(body: FetchedBody) -> Result<Page, FetchError> {
+fn into_page(body: FetchedBody, cap: usize) -> Result<Page, FetchError> {
     if is_rejection_page(&body.bytes) {
         return Err(FetchError::Blocked("firewall rejection page".into()));
     }
     Ok(Page {
-        truncated: body.bytes.len() >= MAX_PAGE_BYTES,
+        truncated: body.bytes.len() >= cap,
         html: decode_html(&body.bytes, body.content_type.as_deref()),
         url: body.final_url,
     })

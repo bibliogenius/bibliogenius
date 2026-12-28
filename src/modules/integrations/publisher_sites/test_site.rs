@@ -8,7 +8,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use url::Url;
 
-use super::fetch::{FetchError, Page, PostAnswer, SiteFetcher};
+use super::fetch::{FetchError, MAX_PAGE_BYTES, MAX_SITEMAP_BYTES, Page, PostAnswer, SiteFetcher};
 
 /// Address -> page. Unknown addresses are 404s; every address asked is
 /// logged.
@@ -68,6 +68,30 @@ impl FakeSite {
         Ok(())
     }
 
+    /// The page at `url`, cut at `cap` as the real fetcher cuts it.
+    async fn read(&self, url: &Url, cap: usize) -> Result<Page, FetchError> {
+        tokio::time::sleep(self.latency).await;
+        self.gate(url)?;
+        if let Some(to) = self.redirects.get(url.as_str()) {
+            let to = Url::parse(to).map_err(|_| FetchError::Status(404))?;
+            return Box::pin(self.read(&to, cap)).await;
+        }
+        self.pages
+            .get(url.as_str())
+            .map(|html| {
+                let mut end = html.len().min(cap);
+                while !html.is_char_boundary(end) {
+                    end -= 1;
+                }
+                Page {
+                    url: url.clone(),
+                    html: html[..end].to_owned(),
+                    truncated: html.len() >= cap,
+                }
+            })
+            .ok_or(FetchError::Status(404))
+    }
+
     fn is_forbidden(&self, url: &Url) -> bool {
         self.forbidden
             .iter()
@@ -78,20 +102,11 @@ impl FakeSite {
 #[async_trait]
 impl SiteFetcher for FakeSite {
     async fn get(&self, url: &Url) -> Result<Page, FetchError> {
-        tokio::time::sleep(self.latency).await;
-        self.gate(url)?;
-        if let Some(to) = self.redirects.get(url.as_str()) {
-            let to = Url::parse(to).map_err(|_| FetchError::Status(404))?;
-            return Box::pin(self.get(&to)).await;
-        }
-        self.pages
-            .get(url.as_str())
-            .map(|html| Page {
-                url: url.clone(),
-                html: html.clone(),
-                truncated: html.len() >= super::fetch::MAX_PAGE_BYTES,
-            })
-            .ok_or(FetchError::Status(404))
+        self.read(url, MAX_PAGE_BYTES).await
+    }
+
+    async fn get_sitemap(&self, url: &Url) -> Result<Page, FetchError> {
+        self.read(url, MAX_SITEMAP_BYTES).await
     }
 
     async fn post_form(&self, _: &Url, _: &[(String, String)]) -> Result<PostAnswer, FetchError> {

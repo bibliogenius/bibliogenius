@@ -203,8 +203,10 @@ fn correction_state(
             correction.search.as_ref()?;
             check.and_then(|c| c.tested_search.as_ref()) == correction.search.as_ref()
         }
-        // Never written by hand.
-        RecipeKind::Sitemap => return None,
+        RecipeKind::Sitemap => {
+            correction.sitemap.as_ref()?;
+            check.and_then(|c| c.tested_sitemap.as_ref()) == correction.sitemap.as_ref()
+        }
     };
     Some(if !same_as_tested {
         CorrectionState::Unverified
@@ -223,7 +225,7 @@ pub fn pending_corrections(probe: &ProbeReport, overrides: &Overrides) -> Vec<Pe
         if correction.excluded {
             continue;
         }
-        for kind in [RecipeKind::Product, RecipeKind::Search] {
+        for kind in [RecipeKind::Product, RecipeKind::Search, RecipeKind::Sitemap] {
             match correction_state(probe, key, correction, kind) {
                 None | Some(CorrectionState::Verified) => {}
                 Some(state) => out.push(PendingCorrection {
@@ -315,10 +317,15 @@ fn assemble(
                         sent_token(&r.url, r.post_fields.as_deref().unwrap_or_default()).is_none()
                     })
             });
-        let sitemap = probed
-            .and_then(|p| p.sitemap.as_ref())
-            .filter(|_| SITEMAP_RECIPES)
-            .map(|c| c.recipe.clone());
+        let sitemap = correction
+            .and_then(|o| o.sitemap.clone())
+            .filter(|_| usable(RecipeKind::Sitemap))
+            .or_else(|| {
+                probed
+                    .and_then(|p| p.sitemap.as_ref())
+                    .map(|c| c.recipe.clone())
+            })
+            .filter(|_| SITEMAP_RECIPES);
         if product.is_some() || search.is_some() || sitemap.is_some() {
             sites.insert(
                 key,
@@ -388,6 +395,7 @@ fn assemble(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::modules::integrations::publisher_sites::table::SitemapRecipe;
     use crate::modules::integrations::publisher_sites::table::{
         PrefixPublisherOverride, ProductCheck, ProductRecipe, SiteOverride, SiteProbe,
     };
@@ -449,6 +457,8 @@ mod tests {
             failed,
             tested_product: product,
             tested_search: None,
+            tested_sitemap: None,
+            sitemap_cut: false,
         }
     }
 
@@ -686,6 +696,8 @@ mod tests {
             failed: Vec::new(),
             tested_product: None,
             tested_search: None,
+            tested_sitemap: None,
+            sitemap_cut: false,
         };
         probe
             .checks
@@ -876,5 +888,51 @@ mod tests {
             .map(|p| p.site.as_str())
             .collect();
         assert_eq!(shared, ["gallimard.fr", "verdier.example"]);
+    }
+
+    #[test]
+    fn a_site_map_written_by_hand_ships_once_checked() {
+        let wikidata = vec![publisher(
+            "Q1",
+            "Parent",
+            &["97820"],
+            Some("https://parent.example/"),
+        )];
+        let map = SitemapRecipe {
+            url: "https://parent.example/products.xml".into(),
+        };
+        let overrides = Overrides {
+            sites: BTreeMap::from([(
+                "parent.example".into(),
+                SiteOverride {
+                    sitemap: Some(map.clone()),
+                    ..SiteOverride::default()
+                },
+            )]),
+            ..Overrides::default()
+        };
+        let mut probe = ProbeReport {
+            sites: BTreeMap::from([(
+                "parent.example".into(),
+                ok_probe("https://parent.example/", "https://parent.example/{isbn}"),
+            )]),
+            checks: BTreeMap::new(),
+        };
+        let shipped = |p: &ProbeReport| {
+            build_table(&wikidata, p, &overrides, "d").sites["parent.example"]
+                .sitemap
+                .clone()
+        };
+        assert_eq!(shipped(&probe), None);
+        assert_eq!(
+            pending_corrections(&probe, &overrides)[0].kind,
+            RecipeKind::Sitemap
+        );
+
+        let mut checked = check(None, Vec::new());
+        checked.tested_sitemap = Some(map.clone());
+        probe.checks.insert("parent.example".into(), checked);
+        assert_eq!(shipped(&probe), Some(map));
+        assert!(pending_corrections(&probe, &overrides).is_empty());
     }
 }

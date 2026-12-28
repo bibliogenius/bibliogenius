@@ -315,6 +315,12 @@ pub struct RecipeCheck {
     pub tested_product: Option<ProductRecipe>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tested_search: Option<SearchRecipe>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tested_sitemap: Option<SitemapRecipe>,
+    /// The site map read by the last check that read one was cut at the size
+    /// cap: books listed after the cut cannot be found through it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sitemap_cut: bool,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -430,6 +436,8 @@ pub struct SiteOverride {
     pub product: Option<ProductRecipe>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub search: Option<SearchRecipe>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sitemap: Option<SitemapRecipe>,
     /// Books to test recipes on, added to those of the home page.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub witnesses: Vec<Witness>,

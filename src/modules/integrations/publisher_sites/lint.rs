@@ -34,7 +34,7 @@ pub enum Rule {
     /// outside its placeholders: a fixed section ("/romans-policiers/"),
     /// which only serves that section's books.
     FixedSection,
-    /// A site map recipe whose map was cut at the size cap when probed: the
+    /// A site map recipe whose map was cut at the size cap when probed or checked: the
     /// books listed after the cut cannot be found through it.
     SitemapTruncated,
     /// No conclusive success for a long time: neither a probe that found the
@@ -95,16 +95,30 @@ pub fn lint(table: &PublisherTable, probe: &ProbeReport, today: &str) -> Vec<Fin
     for (key, recipes) in &table.sites {
         lint_recipes(key, recipes, &mut out);
         lint_tokens(key, recipes, &mut out);
-        if let Some(p) = probe.sites.get(key) {
-            if let (Some(map), Some(check)) = (&recipes.sitemap, &p.sitemap)
-                && check.truncated
-            {
+        if let Some(map) = &recipes.sitemap {
+            // The last check that read this very map knows best; the probe's
+            // word stands for a map no check has read.
+            let checked = probe
+                .checks
+                .get(key)
+                .filter(|c| c.tested_sitemap.as_ref() == Some(map));
+            let cut = match checked {
+                Some(check) => check.sitemap_cut,
+                None => probe
+                    .sites
+                    .get(key)
+                    .and_then(|p| p.sitemap.as_ref())
+                    .is_some_and(|c| c.truncated),
+            };
+            if cut {
                 out.push(Finding {
                     site: key.clone(),
                     rule: Rule::SitemapTruncated,
                     detail: format!("{} is cut at the size cap", map.url),
                 });
             }
+        }
+        if let Some(p) = probe.sites.get(key) {
             let home = Url::parse(&p.home).ok();
             for w in &p.witnesses {
                 let folded = fold(&w.title);
@@ -581,6 +595,8 @@ mod tests {
                 failed: Vec::new(),
                 tested_product: None,
                 tested_search: None,
+                tested_sitemap: None,
+                sitemap_cut: false,
             },
         );
         assert_eq!(lint(&t, &probe, "2026-11-14").len(), 1);
@@ -608,6 +624,41 @@ mod tests {
             rules(&lint(&t, &probe, "2026-11-14")),
             [("e.example", Rule::SitemapTruncated)]
         );
+    }
+
+    #[test]
+    fn the_last_check_of_a_site_map_says_whether_it_is_cut() {
+        use crate::modules::integrations::publisher_sites::table::SitemapRecipe;
+        let recipe = SitemapRecipe {
+            url: "https://e.example/sitemap.xml".into(),
+        };
+        let mut shipped = site(None);
+        shipped.sitemap = Some(recipe.clone());
+        let t = table(&[("e.example", shipped)]);
+        // A map written by hand: the probe knows nothing about it.
+        let findings = |cut| {
+            let mut probe = ProbeReport::default();
+            probe.checks.insert(
+                "e.example".into(),
+                RecipeCheck {
+                    checked_at: "2026-11-14".into(),
+                    status: CheckStatus::Works,
+                    unreachable_in_a_row: 0,
+                    note: None,
+                    failed: Vec::new(),
+                    tested_product: None,
+                    tested_search: None,
+                    tested_sitemap: Some(recipe.clone()),
+                    sitemap_cut: cut,
+                },
+            );
+            rules(&lint(&t, &probe, "2026-11-14"))
+                .into_iter()
+                .filter(|(_, rule)| *rule == Rule::SitemapTruncated)
+                .count()
+        };
+        assert_eq!(findings(true), 1);
+        assert_eq!(findings(false), 0);
     }
 
     #[test]

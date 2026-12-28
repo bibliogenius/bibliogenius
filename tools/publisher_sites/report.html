@@ -459,6 +459,8 @@ function readForm(form, previous) {
   const witnesses = text("witnesses").split("\n").map(l => l.split("|").map(x => x.trim())).filter(p => /^97[89]\d{10}$/.test(p[0]))
     .map(([isbn, title, authors, url]) => Object.assign({ isbn, title: title || "", authors: authors || "" }, url ? { url } : {}));
   if (witnesses.length) o.witnesses = witnesses;
+  // No field for a site map in this form: keep the one written by hand.
+  if (previous && previous.sitemap) o.sitemap = previous.sitemap;
   return o;
 }
 

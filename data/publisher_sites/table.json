@@ -1,6 +1,6 @@
 {
   "format": 1,
-  "generated": "2026-12-06",
+  "generated": "2026-12-28",
   "prefixes": [
     {
       "prefix": "978201",
@@ -10146,6 +10146,9 @@
       "product": {
         "template": "https://www.glenat.com/glenat-bd/{slug}-{isbn}/",
         "apostrophe": "drop"
+      },
+      "sitemap": {
+        "url": "https://www.glenat.com/products.xml"
       }
     },
     "gm-editions.com": {

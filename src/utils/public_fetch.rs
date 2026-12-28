@@ -18,9 +18,11 @@
 //! - bounded time, and a body cap chosen by the caller from the content type,
 //!   enforced while streaming rather than trusted from `Content-Length`.
 
+use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
+use flate2::write::MultiGzDecoder;
 use url::{Host, Url};
 
 use crate::modules::integrations::API_USER_AGENT;
@@ -327,20 +329,49 @@ pub(crate) async fn get_one_hop_with_policy(
     body_cap: &(dyn Fn(Option<&str>) -> BodyCap + Sync),
     policy: FetchPolicy,
 ) -> Result<HopOutcome, PublicFetchError> {
+    get_hop(url, body_cap, policy, false).await
+}
+
+/// [`get_one_hop_with_policy`] for a text resource: the server is told we take
+/// gzip, and a compressed answer is inflated here. The cap then bounds the
+/// inflated bytes, so a small answer cannot expand past it. Done by hand
+/// rather than with reqwest's `gzip` feature, which would turn compression on
+/// for every client of the crate.
+pub(crate) async fn get_one_hop_gzip_with_policy(
+    url: Url,
+    body_cap: &(dyn Fn(Option<&str>) -> BodyCap + Sync),
+    policy: FetchPolicy,
+) -> Result<HopOutcome, PublicFetchError> {
+    get_hop(url, body_cap, policy, true).await
+}
+
+async fn get_hop(
+    url: Url,
+    body_cap: &(dyn Fn(Option<&str>) -> BodyCap + Sync),
+    policy: FetchPolicy,
+    gzip: bool,
+) -> Result<HopOutcome, PublicFetchError> {
     policy.check(&url)?;
     let client = pinned_client(&url).await?;
+    let request = || {
+        let request = client.get(url.clone());
+        if gzip {
+            request.header(reqwest::header::ACCEPT_ENCODING, "gzip")
+        } else {
+            request
+        }
+    };
     // Some CDNs close a connection before answering now and then. A GET
     // with no answer yet is safe to send once more; a second failure is
     // reported.
-    let resp = match client.get(url.clone()).send().await {
+    let resp = match request().send().await {
         Ok(resp) => resp,
-        Err(_) => client
-            .get(url.clone())
+        Err(_) => request()
             .send()
             .await
             .map_err(|_| PublicFetchError::Network)?,
     };
-    hop_outcome(resp, url, body_cap, policy).await
+    hop_outcome(resp, url, body_cap, policy, gzip).await
 }
 
 /// Submit an HTML form (`application/x-www-form-urlencoded`) to `url` under
@@ -361,7 +392,7 @@ pub(crate) async fn post_form_with_policy(
         .send()
         .await
         .map_err(|_| PublicFetchError::Network)?;
-    hop_outcome(resp, url, body_cap, policy).await
+    hop_outcome(resp, url, body_cap, policy, false).await
 }
 
 /// What one answer means: a redirect to a target checked against `policy`
@@ -372,6 +403,7 @@ async fn hop_outcome(
     url: Url,
     body_cap: &(dyn Fn(Option<&str>) -> BodyCap + Sync),
     policy: FetchPolicy,
+    gzip: bool,
 ) -> Result<HopOutcome, PublicFetchError> {
     let status = resp.status();
     if status.is_redirection() {
@@ -382,7 +414,9 @@ async fn hop_outcome(
     if !status.is_success() {
         return Err(PublicFetchError::HttpStatus(status.as_u16()));
     }
-    read_body(resp, url, body_cap).await.map(HopOutcome::Body)
+    read_body(resp, url, body_cap, gzip)
+        .await
+        .map(HopOutcome::Body)
 }
 
 /// A client for one request to `url`, whose host is resolved and checked
@@ -409,13 +443,75 @@ fn location_of(resp: &reqwest::Response) -> Option<&str> {
         .and_then(|v| v.to_str().ok())
 }
 
+/// A body kept up to `cap` bytes: a write past it fails.
+struct Capped {
+    bytes: Vec<u8>,
+    cap: usize,
+}
+
+impl Write for Capped {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let taken = buf.len().min(self.cap - self.bytes.len());
+        self.bytes.extend_from_slice(&buf[..taken]);
+        Ok(taken)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Where a body's chunks go: kept as they come, or inflated on the way.
+enum Sink {
+    Plain(Capped),
+    Gzip(MultiGzDecoder<Capped>),
+}
+
+impl Sink {
+    fn push(&mut self, chunk: &[u8]) -> std::io::Result<()> {
+        match self {
+            Sink::Plain(body) => body.write_all(chunk),
+            Sink::Gzip(body) => body.write_all(chunk),
+        }
+    }
+
+    /// The end of the answer: an error for a gzip stream cut short.
+    fn finish(&mut self) -> std::io::Result<()> {
+        match self {
+            Sink::Plain(_) => Ok(()),
+            Sink::Gzip(body) => body.try_finish(),
+        }
+    }
+
+    fn body(&self) -> &Capped {
+        match self {
+            Sink::Plain(body) => body,
+            Sink::Gzip(body) => body.get_ref(),
+        }
+    }
+
+    fn into_bytes(mut self) -> Vec<u8> {
+        match &mut self {
+            Sink::Plain(body) => std::mem::take(&mut body.bytes),
+            Sink::Gzip(body) => std::mem::take(&mut body.get_mut().bytes),
+        }
+    }
+}
+
 /// Read a success response's body under the cap `body_cap` picks for its
 /// content type, streaming rather than trusting `Content-Length`.
 async fn read_body(
     mut resp: reqwest::Response,
     url: Url,
     body_cap: &(dyn Fn(Option<&str>) -> BodyCap + Sync),
+    gzip: bool,
 ) -> Result<FetchedBody, PublicFetchError> {
+    let compressed = gzip
+        && resp
+            .headers()
+            .get(reqwest::header::CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("gzip"));
     let content_type = resp
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
@@ -428,17 +524,39 @@ async fn read_body(
     if !truncate && resp.content_length().is_some_and(|len| len > cap as u64) {
         return Err(PublicFetchError::TooLarge);
     }
-    let mut bytes = Vec::new();
+    let body = Capped {
+        bytes: Vec::new(),
+        cap,
+    };
+    let mut sink = if compressed {
+        Sink::Gzip(MultiGzDecoder::new(body))
+    } else {
+        Sink::Plain(body)
+    };
+    let mut over = false;
+    let mut received = 0;
     while let Some(chunk) = resp.chunk().await.map_err(|_| PublicFetchError::Network)? {
-        if bytes.len() + chunk.len() > cap {
-            if !truncate {
-                return Err(PublicFetchError::TooLarge);
-            }
-            bytes.extend_from_slice(&chunk[..cap - bytes.len()]);
+        // A gzip stream can go on for ever and inflate to nothing: what comes
+        // over the wire is held to the cap too.
+        received += chunk.len();
+        if compressed && received > cap {
+            return Err(PublicFetchError::TooLarge);
+        }
+        if sink.push(&chunk).is_err() {
+            over = true;
             break;
         }
-        bytes.extend_from_slice(&chunk);
     }
+    // A write fails on a full body or on a broken gzip stream.
+    if over || sink.finish().is_err() {
+        if sink.body().bytes.len() < cap {
+            return Err(PublicFetchError::Network);
+        }
+        if !truncate {
+            return Err(PublicFetchError::TooLarge);
+        }
+    }
+    let bytes = sink.into_bytes();
     Ok(FetchedBody {
         final_url: url,
         content_type,
@@ -929,5 +1047,67 @@ mod tests {
                 .await
                 .is_ok()
         );
+    }
+
+    fn gzipped(bytes: &[u8]) -> Vec<u8> {
+        let mut out = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        out.write_all(bytes).unwrap();
+        out.finish().unwrap()
+    }
+
+    /// The body of a gzip answer, `cap` applied, asked for as a text resource.
+    async fn fetch_gzip(body: Vec<u8>, cap: BodyCap) -> Result<Vec<u8>, PublicFetchError> {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/map"))
+            .and(wiremock::matchers::header("accept-encoding", "gzip"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-encoding", "gzip")
+                    .set_body_bytes(body),
+            )
+            .mount(&server)
+            .await;
+        let url = Url::parse(&format!("{}/map", server.uri())).unwrap();
+        match get_one_hop_gzip_with_policy(url, &|_| cap, FetchPolicy::PublicOrLoopbackForTests)
+            .await?
+        {
+            HopOutcome::Body(body) => Ok(body.bytes),
+            HopOutcome::Redirect(to) => panic!("redirected to {to}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_gzip_answer_is_inflated() {
+        let text = b"<urlset>".repeat(1000);
+        let read = fetch_gzip(gzipped(&text), BodyCap::Truncate(1 << 20)).await;
+        assert_eq!(read, Ok(text));
+    }
+
+    #[tokio::test]
+    async fn the_cap_bounds_the_inflated_bytes() {
+        let small = gzipped(&vec![b'a'; 1 << 20]);
+        assert!(small.len() < 4096);
+        let cut = fetch_gzip(small.clone(), BodyCap::Truncate(4096)).await;
+        assert_eq!(cut, Ok(vec![b'a'; 4096]));
+        let refused = fetch_gzip(small, BodyCap::Refuse(4096)).await;
+        assert_eq!(refused, Err(PublicFetchError::TooLarge));
+    }
+
+    #[tokio::test]
+    async fn gzip_that_inflates_to_nothing_is_held_to_the_cap() {
+        let empty = gzipped(b"").repeat(1000);
+        let read = fetch_gzip(empty, BodyCap::Truncate(4096)).await;
+        assert_eq!(read, Err(PublicFetchError::TooLarge));
+    }
+
+    #[tokio::test]
+    async fn a_broken_gzip_stream_is_a_network_error() {
+        let mut cut = gzipped(&b"<urlset>".repeat(1000));
+        cut.truncate(cut.len() / 2);
+        for body in [cut, b"not gzip at all".to_vec()] {
+            let read = fetch_gzip(body, BodyCap::Truncate(1 << 20)).await;
+            assert_eq!(read, Err(PublicFetchError::Network));
+        }
     }
 }

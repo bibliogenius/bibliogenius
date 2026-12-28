@@ -501,6 +501,7 @@ struct CheckOutcome {
     status: CheckStatus,
     note: Option<String>,
     failed: Vec<RecipeKind>,
+    sitemap_cut: Option<bool>,
     witnesses: Option<Vec<Witness>>,
     reprobe: Option<SiteProbe>,
 }
@@ -531,6 +532,7 @@ async fn check_one(
         status,
         note,
         failed: Vec::new(),
+        sitemap_cut: None,
         witnesses: None,
         reprobe: None,
     };
@@ -579,8 +581,10 @@ async fn check_one(
             );
         }
     }
+    let sitemap_cut = result.sitemap_cut;
     if result.all_work() {
         return CheckOutcome {
+            sitemap_cut,
             witnesses: fresh,
             ..outcome(CheckStatus::Works, None)
         };
@@ -589,6 +593,7 @@ async fn check_one(
         return CheckOutcome {
             witnesses: fresh,
             failed: result.failed(),
+            sitemap_cut,
             ..outcome(
                 CheckStatus::Broken,
                 Some(format!(
@@ -619,6 +624,7 @@ async fn check_one(
         status,
         note,
         failed: result.failed(),
+        sitemap_cut,
         witnesses: None,
         reprobe: Some(probe),
     }
@@ -722,6 +728,7 @@ async fn run_checks(
                     outcome.note,
                     outcome.failed,
                     &recipes,
+                    outcome.sitemap_cut,
                 );
                 if let Some(probe) = outcome.reprobe {
                     report.sites.insert(key.clone(), probe);

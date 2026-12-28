@@ -60,7 +60,7 @@ which breaks once the token expires: the probe leaves such fields out of the
 recipes it writes, and `build` does not ship an older probe's recipe that
 has one. Its warnings are templates
 with a fixed section of three words or more, which serve that section only,
-site maps cut at the 2 MB page cap when probed (the books listed after the
+site maps cut at the 8 MB cap when probed or checked (the books listed after the
 cut are out of reach), and sites without a conclusive success for 120 days. Fix an error with a
 correction in `overrides.json`, or probe the site again. `diff` lists the
 sites added and removed, the recipes and the prefixes that changed: read it
@@ -148,8 +148,9 @@ The outcome of each check is kept in `probe.json` (`checks`). `probe
    d'ambiguïté et de diversité" is `/collections/pour-en-finir-avec/vers-un-monde-univoque`
    at L'Échappée); the two best are opened and the ISBN on the page decides. It serves the sites that file each book
    under a section (`/boutique/livres/<section>/<slug>/`) and forbid their
-   search in robots.txt. It costs the download of the map (up to 2 MB, to be
-   kept for the next books of the site), so it is the recipe to try last. A
+   search in robots.txt. It costs the download of the map (up to 8 MB once
+   inflated, a tenth or so on the wire when the server takes gzip), read
+   again at each lookup in the app, so it is the recipe to try last. A
    map split in several files is only known by the file listing the
    witnesses. The witnesses given by hand count in finding that file: on a
    site whose book paths announce nothing (L'Échappée, `/collections/...`),
@@ -170,7 +171,7 @@ Open the report page (`publisher_sites report`, then serve the folder with
 speaks English or French, following the browser's language, with a switch in
 its header. Filter by status, try the recipes
 on the witnesses, and correct a site: home page, product template, search
-address, extra witnesses, exclusion; or send an ISBN prefix to another
+address, site map (by hand in `overrides.json` only), extra witnesses, exclusion; or send an ISBN prefix to another
 publisher. Corrections stay in the browser until exported: replace
 `overrides.json` with the exported file, run `build` (it checks the new or
 changed recipes itself; run `probe --site KEY` first when the site must be

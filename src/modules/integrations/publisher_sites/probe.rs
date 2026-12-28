@@ -400,7 +400,7 @@ async fn site_maps(fetcher: &dyn SiteFetcher, home: &Page) -> Result<Vec<SiteMap
     while read < MAX_SITEMAPS_READ && !queue.is_empty() {
         let url = queue.remove(0);
         read += 1;
-        let map = match fetcher.get(&url).await {
+        let map = match fetcher.get_sitemap(&url).await {
             Ok(p) => p,
             Err(e) if stops(&e) => return Err(e),
             Err(_) => continue,
@@ -1549,12 +1549,21 @@ mod tests {
         assert!(!sitemap.truncated);
         assert_eq!(probe.status, ProbeStatus::Ok);
 
-        // The same map past the size cap: still a recipe, marked as cut.
+        // Past the page cap, a map is still read whole.
         let filler = format!(
             "<!-- {} -->",
             "x".repeat(super::super::fetch::MAX_PAGE_BYTES)
         );
-        let big = site.page(map, &format!("<urlset>{xml}</urlset>{filler}"));
+        let long = site.page(map, &format!("<urlset>{filler}{xml}</urlset>"));
+        let probe = probe_site(&long, &Url::parse(HOME).unwrap(), &[], "2026-11-14").await;
+        assert!(!probe.sitemap.unwrap().truncated);
+
+        // The same map past the size cap: still a recipe, marked as cut.
+        let filler = format!(
+            "<!-- {} -->",
+            "x".repeat(super::super::fetch::MAX_SITEMAP_BYTES)
+        );
+        let big = long.page(map, &format!("<urlset>{xml}</urlset>{filler}"));
         let probe = probe_site(&big, &Url::parse(HOME).unwrap(), &[], "2026-11-14").await;
         assert!(probe.sitemap.unwrap().truncated);
     }

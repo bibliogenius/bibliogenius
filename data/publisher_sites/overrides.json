@@ -102,8 +102,11 @@
       ]
     },
     "glenat.com": {
-      "note": "The bare host serves an expired certificate; the www one works.",
-      "home": "https://www.glenat.com/"
+      "note": "The bare host serves an expired certificate; the www one works. The product template only reaches the BD section, and the search needs JavaScript: the site map lists every section.",
+      "home": "https://www.glenat.com/",
+      "sitemap": {
+        "url": "https://www.glenat.com/products.xml"
+      }
     },
     "hachette.com": {
       "note": "Wikidata gives an address that is not the publisher's catalogue (group site, or a domain since abandoned).",
