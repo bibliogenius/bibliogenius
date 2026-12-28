@@ -37,6 +37,13 @@ fn is_safe_uuid(uuid: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
+/// Held while a received cover is noted and put in place, and while the covers this device
+/// authored are told apart from the received ones. Between the note and the rename the old
+/// file matches no note and reads as the user's own: a peer served at that moment, without
+/// the session lock (ADR-075, phase 2), would get it back as this device's, or have it
+/// redated as such.
+static COVER_ORIGIN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Reads this device's local custom covers and re-encodes them for transport.
 pub struct DbCoverSource {
     db: DatabaseConnection,
@@ -283,6 +290,7 @@ impl DbLanCovers {
 #[async_trait]
 impl LanCovers for DbLanCovers {
     async fn authored(&self) -> Result<Vec<(String, i64)>, SyncError> {
+        let _origins = COVER_ORIGIN.lock().await;
         let mut list: Vec<(String, i64)> = self
             .authored_files()
             .await?
@@ -294,6 +302,8 @@ impl LanCovers for DbLanCovers {
     }
 
     async fn read(&self, book_uuids: &[String], max_bytes: usize) -> Result<CoverBatch, SyncError> {
+        // Held until the bytes are read: they must be those of the file judged authored.
+        let _origins = COVER_ORIGIN.lock().await;
         let mut by_uuid: std::collections::HashMap<String, LocalCover> = self
             .authored_files()
             .await?
@@ -383,6 +393,7 @@ impl CoverSink for FsCoverSink {
         .await
         .map_err(|e| SyncError::State(format!("cover write task: {e}")))?
         .map_err(|e| SyncError::State(format!("write cover {book_uuid}: {e}")))?;
+        let _origins = COVER_ORIGIN.lock().await;
         let before = cover_sync_state::row_of(&self.db, book_uuid)
             .await
             .map_err(|e| SyncError::State(format!("read the cover note {book_uuid}: {e}")))?;
@@ -514,6 +525,7 @@ pub async fn date_covers_after_received(
 ) -> Result<usize, SyncError> {
     use sea_orm::{ConnectionTrait, Statement};
 
+    let _origins = COVER_ORIGIN.lock().await;
     let rows = cover_rows(db).await?;
     let received = cover_sync_state::received_mtimes(db)
         .await
@@ -1177,6 +1189,86 @@ mod tests {
         assert_eq!(batch.covers.len(), 1);
         assert_eq!(batch.covers[0].book_uuid, "b-own");
         assert_eq!(batch.deferred, ask(&["b-replaced"]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A directory holding one book whose cover was received, dated an hour ago.
+    async fn received_cover_from_an_hour_ago(tag: &str) -> (DatabaseConnection, PathBuf) {
+        let db = db().await;
+        let dir = std::env::temp_dir().join(format!("bg_cover_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        add_book(&db, &dir, "received", "received.jpg", true).await;
+        age_as_received(&db, &dir).await;
+        (db, dir)
+    }
+
+    async fn age_as_received(db: &DatabaseConnection, dir: &std::path::Path) {
+        let path = dir.join("received.jpg");
+        let at = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(at)
+            .unwrap();
+        cover_sync_state::mark_received(db, "received", file_mtime(&path).unwrap())
+            .await
+            .unwrap();
+    }
+
+    /// Served without the session lock, the covers are listed while a received one is being
+    /// put in place. The file it replaces must never read as this device's own.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cover_being_replaced_is_never_listed_as_authored() {
+        let (db, dir) = received_cover_from_an_hour_ago("replaced").await;
+        let lan = DbLanCovers::new(db.clone(), dir.clone());
+        let bytes = std::fs::read(dir.join("received.jpg")).unwrap();
+
+        for _ in 0..200 {
+            age_as_received(&db, &dir).await;
+            let writing = {
+                let sink = FsCoverSink::new(db.clone(), dir.clone());
+                let bytes = bytes.clone();
+                tokio::spawn(async move { sink.write_cover("received", &bytes, 1).await })
+            };
+            while !writing.is_finished() {
+                assert_eq!(lan.authored().await.unwrap(), Vec::new());
+            }
+            writing.await.unwrap().unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `reading` must not go on while a received cover is being put in place.
+    async fn waits_for_the_cover_lock<T>(reading: impl std::future::Future<Output = T>) -> T {
+        let placing = COVER_ORIGIN.lock().await;
+        tokio::pin!(reading);
+        let early = tokio::time::timeout(std::time::Duration::from_millis(200), &mut reading).await;
+        assert!(early.is_err(), "went on without the cover lock");
+        drop(placing);
+        reading.await
+    }
+
+    #[tokio::test]
+    async fn every_reader_of_the_origin_waits_for_a_cover_being_put_in_place() {
+        let (db, dir) = received_cover_from_an_hour_ago("waits").await;
+        let lan = DbLanCovers::new(db.clone(), dir.clone());
+        let bundle = crate::crypto::account_keys::AccountKeyBundle::generate();
+
+        waits_for_the_cover_lock(lan.authored()).await.unwrap();
+        waits_for_the_cover_lock(lan.read(&["received".to_string()], 1024))
+            .await
+            .unwrap();
+        waits_for_the_cover_lock(date_covers_after_received(
+            &db, &dir, &bundle, "acct-1", "devA",
+        ))
+        .await
+        .unwrap();
+        let sink = FsCoverSink::new(db.clone(), dir.clone());
+        waits_for_the_cover_lock(sink.write_cover("received", b"JPEGDATA", 1))
+            .await
+            .unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

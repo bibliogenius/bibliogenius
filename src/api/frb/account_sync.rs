@@ -27,8 +27,87 @@ struct AccountSession {
     email: String,
 }
 
-static ACCOUNT_SESSION: tokio::sync::Mutex<Option<AccountSession>> =
-    tokio::sync::Mutex::const_new(None);
+static ACCOUNT_SESSION: AccountSlot = AccountSlot::empty();
+
+/// The session of the process, and the part of it the local exchange serves with.
+///
+/// The session lock is held for the whole of a sync cycle or an exchange. Serving must not
+/// wait for it, nor answer "busy" whenever it is taken, so what it needs is also published
+/// behind a lock of its own (ADR-075, phase 2). A request holds the read side while it is
+/// answered; whoever takes the session away takes the session lock first, then the write
+/// side, and so waits for the answers in progress.
+struct AccountSlot {
+    session: tokio::sync::Mutex<Option<AccountSession>>,
+    serving: tokio::sync::RwLock<Option<ServingAccount>>,
+}
+
+/// What answering a peer needs of an open session.
+#[cfg_attr(not(feature = "account_sync"), allow(dead_code))]
+struct ServingAccount {
+    bundle: std::sync::Arc<crate::crypto::account_keys::AccountKeyBundle>,
+    account_id: String,
+    device_id: String,
+}
+
+impl ServingAccount {
+    fn of(session: &AccountSession) -> Self {
+        Self {
+            bundle: session.bundle.clone(),
+            account_id: session.account_id.clone(),
+            device_id: session.device_id.clone(),
+        }
+    }
+}
+
+impl AccountSlot {
+    const fn empty() -> Self {
+        Self {
+            session: tokio::sync::Mutex::const_new(None),
+            serving: tokio::sync::RwLock::const_new(None),
+        }
+    }
+
+    async fn lock(&self) -> tokio::sync::MutexGuard<'_, Option<AccountSession>> {
+        self.session.lock().await
+    }
+
+    /// Open `session`, in both halves. `guard` is the session lock of this slot.
+    async fn open(&self, guard: &mut Option<AccountSession>, session: AccountSession) {
+        *self.serving.write().await = Some(ServingAccount::of(&session));
+        *guard = Some(session);
+    }
+
+    /// Both locks, for what takes the session away: waits for the exchange in progress and
+    /// for the requests being served, and keeps new ones off until dropped.
+    async fn closing(&self) -> ClosingSession<'_> {
+        let session = self.session.lock().await;
+        let serving = self.serving.write().await;
+        ClosingSession { session, serving }
+    }
+
+    /// A slot with `session` open, as the process has it after an unlock.
+    #[cfg(test)]
+    fn holding(session: AccountSession) -> Self {
+        Self {
+            serving: tokio::sync::RwLock::new(Some(ServingAccount::of(&session))),
+            session: tokio::sync::Mutex::new(Some(session)),
+        }
+    }
+}
+
+/// The session on its way out, see [`AccountSlot::closing`].
+struct ClosingSession<'a> {
+    session: tokio::sync::MutexGuard<'a, Option<AccountSession>>,
+    serving: tokio::sync::RwLockWriteGuard<'a, Option<ServingAccount>>,
+}
+
+impl ClosingSession<'_> {
+    /// Drop the session, in both halves.
+    fn close(&mut self) {
+        *self.session = None;
+        *self.serving = None;
+    }
+}
 
 /// The random `device_id` lane key a NEW device generates when it shows its pairing QR,
 /// kept until the sealed trousseau comes back so it enrolls under the SAME id the
@@ -95,13 +174,15 @@ async fn store_account_session(
     // The hub expires the session token 30 minutes after login and never slides the TTL,
     // while this process can stay up for days: let the client mint itself a new one.
     client.enable_auto_reauth(email.clone(), std::sync::Arc::clone(&bundle));
-    *ACCOUNT_SESSION.lock().await = Some(AccountSession {
+    let session = AccountSession {
         bundle,
         client,
         account_id,
         device_id,
         email,
-    });
+    };
+    let mut guard = ACCOUNT_SESSION.lock().await;
+    ACCOUNT_SESSION.open(&mut guard, session).await;
 }
 
 /// JSON status object for the UI: signed-in flag plus the plaintext metadata.
@@ -252,7 +333,8 @@ async fn ensure_account_session<'a>(
         let lib = account_library_uuid()?;
         let client = crate::services::account_sync_client::AccountSyncClient::new()
             .map_err(|e| e.to_string())?;
-        **guard = Some(restore_account_session(db, &lib, client).await?);
+        let session = restore_account_session(db, &lib, client).await?;
+        ACCOUNT_SESSION.open(guard, session).await;
     }
     Ok(guard.as_mut().expect("session populated above"))
 }
@@ -833,18 +915,19 @@ pub async fn account_logout_ffi() -> Result<String, String> {
     Ok("Signed out".to_string())
 }
 
-/// The sign-out itself, with the session lock, the pending pairing id and the database as
+/// The sign-out itself, with the session slot, the pending pairing id and the database as
 /// parameters so a test can hold the lock the way an exchange in progress does.
 ///
 /// The lock comes first and is held to the end. An exchange in progress holds it while it
 /// writes its cursors, so none can land after the reset below: sign-out waits for the
-/// exchange (up to 15 s per hub call), it never overtakes it.
+/// exchange (up to 15 s per hub call), it never overtakes it. It waits the same way for the
+/// requests being served, which read the tables torn down here.
 async fn sign_out(
     db: &sea_orm::DatabaseConnection,
-    session: &tokio::sync::Mutex<Option<AccountSession>>,
+    slot: &AccountSlot,
     pending_pairing: &tokio::sync::Mutex<Option<String>>,
 ) -> Result<(), String> {
-    let mut session = session.lock().await;
+    let mut account = slot.closing().await;
 
     // Demote the replicated tables from CRRs back to plain tables so the database is
     // no longer locked to cr-sqlite builds (writable by any build), reversing the
@@ -859,7 +942,7 @@ async fn sign_out(
     crate::services::account_session_service::clear(db)
         .await
         .map_err(|e| e.to_string())?;
-    *session = None;
+    account.close();
     *pending_pairing.lock().await = None;
     Ok(())
 }
@@ -869,7 +952,8 @@ pub(crate) enum AccountLan {
     /// The sealed answer, sent with a 200. Only a build with the merge engine produces one.
     #[cfg_attr(not(feature = "account_sync"), allow(dead_code))]
     Answer(Box<crate::crypto::envelope::EncryptedEnvelope>),
-    /// This device is running an exchange of its own and holds the session: the requester
+    /// Too many requests, or this device cannot take a request to pull while it runs an
+    /// exchange of its own, or its session is being taken away: the requester
     /// asks again after a random delay (ADR-075, "Before PR 2", point 2).
     Busy,
     /// Not for this device to serve: the reply of any unknown sender.
@@ -922,11 +1006,11 @@ pub(crate) async fn account_lan_serve<N: crate::services::crypto_service::NonceS
 
 /// Answer an account device that asks for the lanes this device authored (ADR-075 D3).
 ///
-/// The session is taken with `try_lock`, never awaited: two devices that start an exchange
-/// together each hold their own lock while waiting for the other's answer, and would wait
-/// out the timeout. A taken lock is answered `Busy`, and a requester retries after a random
-/// delay. While the lock is held the exchange reads the database alone, so a cursor written
-/// by this device's own exchange cannot interleave with a page.
+/// Lanes are served without the session lock, so a sync cycle or an exchange of this device
+/// does not turn its peers away (phase 2). A page reads `db_version` before it is built: a
+/// row written meanwhile comes back at the next exchange. A request to pull does write
+/// cursors and takes the session lock, with `try_lock`, never awaited: two devices that ask
+/// each other together would wait out the timeout. It is answered `Busy` when taken.
 ///
 /// Phase 1 serves only a device whose session is open in RAM (D5): the trousseau is not
 /// restored from disk for a request, which would let any sender on the network make this
@@ -935,13 +1019,13 @@ pub(crate) async fn account_lan_serve<N: crate::services::crypto_service::NonceS
 #[cfg(all(test, feature = "account_sync"))]
 async fn serve_account_lan<N: crate::services::crypto_service::NonceStore>(
     db: &DatabaseConnection,
-    session: &tokio::sync::Mutex<Option<AccountSession>>,
+    slot: &AccountSlot,
     gate: &crate::services::account_lan_service::RateLimiter,
     covers_dir: Option<&std::path::Path>,
     crypto: &crate::services::crypto_service::CryptoService<N>,
     input: crate::services::account_lan_service::LanInput<'_>,
 ) -> AccountLan {
-    serve_account_lan_on(db, session, gate, covers_dir, crypto, input, None).await
+    serve_account_lan_on(db, slot, gate, covers_dir, crypto, input, None).await
 }
 
 /// What a device needs to pull from a peer when one asks it to: its view of the network and
@@ -959,14 +1043,14 @@ pub(crate) struct LanRoad<'a, 'd> {
 /// (`None`) the device answers that it cannot pull.
 async fn serve_account_lan_on<N: crate::services::crypto_service::NonceStore>(
     db: &DatabaseConnection,
-    session: &tokio::sync::Mutex<Option<AccountSession>>,
+    slot: &AccountSlot,
     gate: &crate::services::account_lan_service::RateLimiter,
     covers_dir: Option<&std::path::Path>,
     crypto: &crate::services::crypto_service::CryptoService<N>,
     input: crate::services::account_lan_service::LanInput<'_>,
     road: Option<&LanRoad<'_, '_>>,
 ) -> AccountLan {
-    // Before the lock and before the registry: naming the sender costs both, and nobody
+    // Before the locks and before the registry: naming the sender costs both, and nobody
     // is authenticated yet.
     if !gate.allow(
         crate::services::account_lan_service::GATE_KEY,
@@ -974,10 +1058,11 @@ async fn serve_account_lan_on<N: crate::services::crypto_service::NonceStore>(
     ) {
         return AccountLan::Busy;
     }
-    let Ok(guard) = session.try_lock() else {
+    // Not awaited: a sign-out or a restore waiting for the write side goes first.
+    let Ok(serving) = slot.serving.try_read() else {
         return AccountLan::Busy;
     };
-    let Some(open) = guard.as_ref() else {
+    let Some(open) = serving.as_ref() else {
         return AccountLan::Refused(crate::crypto::errors::CryptoError::UnknownSender);
     };
 
@@ -1010,7 +1095,7 @@ async fn serve_account_lan_on<N: crate::services::crypto_service::NonceStore>(
         };
         let pull = road.map(|road| PullFromPeer {
             db,
-            session: open,
+            session: &slot.session,
             on_network: road.on_network,
             covers_dir,
             crypto,
@@ -1032,6 +1117,7 @@ async fn serve_account_lan_on<N: crate::services::crypto_service::NonceStore>(
         match handle(&server, crypto, &LAN_RATE, std::time::Instant::now(), input).await {
             LanOutcome::Answer(envelope) => AccountLan::Answer(envelope),
             LanOutcome::Refused(e) => AccountLan::Refused(e),
+            LanOutcome::Busy => AccountLan::Busy,
         }
     }
 
@@ -1094,12 +1180,12 @@ async fn lan_devices_seen(
 /// (ADR-075, D1 to D3). One direction: this device asks, the other answers.
 ///
 /// The session lock is held from the start to the end, as the hub cycle holds it: the
-/// cursors written at the end cannot interleave with a sign-out, and the serving side of
-/// this same device answers `Busy` to anyone who asks meanwhile.
+/// cursors written at the end cannot interleave with a sign-out. Meanwhile this device still
+/// serves its lanes, and turns away a request to pull.
 ///
 /// JSON `{"synced":true,"applied","covers","failed","registry_adopted","restarted"}`, or
 /// `{"synced":false,"reason"}` for `restart_required`, `peer_not_seen`, `peer_busy` (the peer
-/// held its session through every try, as when both devices tap together), `signed_out` and
+/// turned every try away: past its rate limit, or signing out), `signed_out` and
 /// `data_engine_unavailable`: states the UI explains, not failures.
 pub async fn account_lan_sync_ffi(peer_device_id: String) -> Result<String, String> {
     #[cfg(feature = "account_sync")]
@@ -1351,8 +1437,8 @@ async fn lan_sync_report<'a, N: crate::services::crypto_service::NonceStore>(
     .await;
     let stats = match stats {
         Ok(stats) => stats,
-        // Two devices that tap together each hold their session for their own pull and
-        // answer each other "busy". Not a failure: the person taps again.
+        // The peer is past its rate limit or letting go of its session. Not a failure: the
+        // person taps again.
         Err(crate::services::account_sync_engine::SyncError::PeerBusy) => {
             return Ok(LanSync::NotSynced("peer_busy"));
         }
@@ -1408,11 +1494,11 @@ async fn lan_sync<'a, N: crate::services::crypto_service::NonceStore>(
 }
 
 /// What a device does when a peer asks it to pull: the one-direction exchange it would run
-/// if its person had tapped, on the session the serving side already holds.
+/// if its person had tapped, on the session, taken for the time of the pull.
 #[cfg(feature = "account_sync")]
 struct PullFromPeer<'a, 'd, N: crate::services::crypto_service::NonceStore> {
     db: &'a DatabaseConnection,
-    session: &'a AccountSession,
+    session: &'a tokio::sync::Mutex<Option<AccountSession>>,
     on_network: &'a [crate::services::mdns::DiscoveredPeer],
     covers_dir: Option<&'a std::path::Path>,
     crypto: &'a crate::services::crypto_service::CryptoService<N>,
@@ -1424,14 +1510,36 @@ struct PullFromPeer<'a, 'd, N: crate::services::crypto_service::NonceStore> {
 impl<N: crate::services::crypto_service::NonceStore> crate::services::account_lan_service::PullBack
     for PullFromPeer<'_, '_, N>
 {
+    fn begin(&self) -> Option<Box<dyn crate::services::account_lan_service::PendingPull + '_>> {
+        let guard = self.session.try_lock().ok()?;
+        Some(Box::new(PullWithSession { from: self, guard }))
+    }
+}
+
+/// A pull that holds the session it needs.
+#[cfg(feature = "account_sync")]
+struct PullWithSession<'p, 'a, 'd, N: crate::services::crypto_service::NonceStore> {
+    from: &'p PullFromPeer<'a, 'd, N>,
+    guard: tokio::sync::MutexGuard<'a, Option<AccountSession>>,
+}
+
+#[cfg(feature = "account_sync")]
+#[async_trait::async_trait]
+impl<N: crate::services::crypto_service::NonceStore>
+    crate::services::account_lan_service::PendingPull for PullWithSession<'_, '_, '_, N>
+{
     async fn pull_from(&self, peer_device_id: &str) -> Result<(), String> {
+        let Some(session) = self.guard.as_ref() else {
+            return Err("signed_out".to_string());
+        };
+        let from = self.from;
         match lan_sync_report(
-            self.db,
-            self.session,
-            self.on_network,
-            self.covers_dir,
-            self.crypto,
-            self.deliver_to,
+            from.db,
+            session,
+            from.on_network,
+            from.covers_dir,
+            from.crypto,
+            from.deliver_to,
             peer_device_id,
         )
         .await
@@ -1471,15 +1579,16 @@ fn pull_answer(report: &serde_json::Value) -> Result<(), String> {
 
 /// A tap: pull from the peer, then ask it to pull from this device (ADR-075, D5).
 ///
-/// The session lock is held for the pull and let go BEFORE the peer is asked: the peer
-/// pulls from this device, and a device that holds its lock answers it `Busy`. The request
+/// The session lock is held for the pull and let go BEFORE the peer is asked: the answer
+/// comes after the peer's own pull, and a device that holds its lock meanwhile turns away
+/// the peer's request to pull, as when both devices tap together. The request
 /// to the peer is made only once this device's own pull completed, and only for the peer's
 /// confirmation does the app say both are up to date.
 #[cfg(feature = "account_sync")]
 #[allow(clippy::too_many_arguments)]
 async fn lan_sync_both<'a, N: crate::services::crypto_service::NonceStore>(
     db: &DatabaseConnection,
-    lock: &tokio::sync::Mutex<Option<AccountSession>>,
+    slot: &AccountSlot,
     on_network: &[crate::services::mdns::DiscoveredPeer],
     covers_dir: Option<&std::path::Path>,
     crypto: &crate::services::crypto_service::CryptoService<N>,
@@ -1490,7 +1599,7 @@ async fn lan_sync_both<'a, N: crate::services::crypto_service::NonceStore>(
     use crate::services::account_lan_exchange::{PeerPull, ask_to_pull};
 
     let (report, asked) = {
-        let guard = lock.lock().await;
+        let guard = slot.lock().await;
         // The session was opened a moment ago; a sign-out since leaves nothing to tap with.
         let Some(session) = guard.as_ref() else {
             return Ok(LanSync::NotSynced("signed_out").into_json());
@@ -1865,9 +1974,9 @@ mod sign_out_tests {
     #[tokio::test]
     async fn sign_out_waits_for_the_exchange_holding_the_lock() {
         let db = Arc::new(signed_in_db().await);
-        let lock = Arc::new(tokio::sync::Mutex::new(Some(session())));
+        let lock = Arc::new(super::AccountSlot::holding(session()));
 
-        let exchange = lock.clone().lock_owned().await;
+        let exchange = lock.lock().await;
         let waiting = {
             let (db, lock) = (db.clone(), lock.clone());
             tokio::spawn(async move { sign_out(&db, &lock, &no_pairing()).await })
@@ -1881,6 +1990,51 @@ mod sign_out_tests {
         waiting.await.unwrap().unwrap();
         assert!(load(&db, "lib").await.unwrap().is_none());
         assert!(lock.lock().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn opening_serves_the_session_and_closing_stops_serving_it() {
+        let slot = super::AccountSlot::empty();
+        {
+            let mut guard = slot.lock().await;
+            slot.open(&mut guard, session()).await;
+        }
+        assert!(slot.lock().await.is_some());
+        assert_eq!(
+            slot.serving
+                .read()
+                .await
+                .as_ref()
+                .map(|s| s.device_id.clone()),
+            Some("dev-a".to_string())
+        );
+
+        slot.closing().await.close();
+
+        assert!(slot.lock().await.is_none());
+        assert!(slot.serving.read().await.is_none());
+    }
+
+    /// A request being served reads the tables a sign-out tears down: sign-out waits for it,
+    /// and nothing is served once it is over.
+    #[tokio::test]
+    async fn sign_out_waits_for_the_request_being_served() {
+        let db = Arc::new(signed_in_db().await);
+        let slot = Arc::new(super::AccountSlot::holding(session()));
+
+        let request = slot.serving.read().await;
+        let waiting = {
+            let (db, slot) = (db.clone(), slot.clone());
+            tokio::spawn(async move { sign_out(&db, &slot, &no_pairing()).await })
+        };
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!waiting.is_finished(), "sign-out overtook the request");
+        assert!(load(&db, "lib").await.unwrap().is_some());
+
+        drop(request);
+        waiting.await.unwrap().unwrap();
+        assert!(slot.serving.read().await.is_none());
     }
 
     /// The local copy of the registry holds the devices' names and keys, and the peer
@@ -1897,13 +2051,9 @@ mod sign_out_tests {
         };
         store.set_peer_cursor("acct-1", "devB", at_b).await.unwrap();
 
-        sign_out(
-            &db,
-            &tokio::sync::Mutex::new(Some(session())),
-            &no_pairing(),
-        )
-        .await
-        .unwrap();
+        sign_out(&db, &super::AccountSlot::holding(session()), &no_pairing())
+            .await
+            .unwrap();
 
         assert_eq!(store.registry_blob("acct-1").await.unwrap(), None);
         assert_eq!(store.registry_seq("acct-1").await.unwrap(), 6);
@@ -1966,7 +2116,7 @@ mod sign_out_tests {
         let db = signed_in_db().await;
         let pending = tokio::sync::Mutex::new(Some("dev-new".to_string()));
 
-        sign_out(&db, &tokio::sync::Mutex::new(None), &pending)
+        sign_out(&db, &super::AccountSlot::empty(), &pending)
             .await
             .unwrap();
 
@@ -1978,7 +2128,9 @@ mod sign_out_tests {
 /// progress holds it (ADR-075, D3 and D5).
 #[cfg(all(test, feature = "account_sync"))]
 mod account_lan_serving_tests {
-    use super::{AccountLan, AccountSession, LanRoad, serve_account_lan, serve_account_lan_on};
+    use super::{
+        AccountLan, AccountSession, AccountSlot, LanRoad, serve_account_lan, serve_account_lan_on,
+    };
     use crate::crypto::account_keys::AccountKeyBundle;
     use crate::crypto::device_registry::{DeviceEntry, DeviceRegistry};
     use crate::crypto::envelope::ClearMessage;
@@ -1989,7 +2141,9 @@ mod account_lan_serving_tests {
         LanesStatus, RATE_WINDOW, RateLimiter,
     };
     use crate::services::account_sync_client::AccountSyncClient;
-    use crate::services::account_sync_engine::{DbSyncStateStore, MergeEngine, SyncStateStore};
+    use crate::services::account_sync_engine::{
+        DbSyncStateStore, InboundChange, MergeEngine, SyncStateStore,
+    };
     use crate::services::crsqlite_engine::CrSqliteMergeEngine;
     use crate::services::crypto_service::{CryptoService, InMemoryNonceStore, PeerInfo};
     use sea_orm::{ActiveModelTrait, Set};
@@ -2017,7 +2171,7 @@ mod account_lan_serving_tests {
 
     struct Fixture {
         engine: CrSqliteMergeEngine,
-        lock: tokio::sync::Mutex<Option<AccountSession>>,
+        lock: AccountSlot,
         bundle: Arc<AccountKeyBundle>,
         server: NodeIdentity,
         requester: NodeIdentity,
@@ -2062,7 +2216,7 @@ mod account_lan_serving_tests {
         };
         Fixture {
             engine,
-            lock: tokio::sync::Mutex::new(Some(session)),
+            lock: AccountSlot::holding(session),
             bundle,
             server,
             requester,
@@ -2136,16 +2290,17 @@ mod account_lan_serving_tests {
         f.engine.finalize().await.unwrap();
     }
 
-    /// Two devices that start an exchange together each hold their own lock while they wait
-    /// for the other's answer. The serving side must not wait for it.
+    /// A sync cycle or an exchange of this device holds the session lock for as long as it
+    /// lasts. Its peers are served all the same: with exchanges running by themselves on
+    /// both sides, "busy" would be the common answer otherwise.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_device_in_the_middle_of_its_own_exchange_answers_busy_at_once() {
+    async fn a_device_in_the_middle_of_its_own_exchange_still_serves_its_lanes() {
         let f = fixture().await;
         let envelope = lanes_request(&f);
         let exchange = f.lock.lock().await;
 
         let answer = tokio::time::timeout(
-            Duration::from_secs(2),
+            Duration::from_secs(5),
             serve_account_lan(
                 f.engine.db(),
                 &f.lock,
@@ -2158,8 +2313,97 @@ mod account_lan_serving_tests {
         .await
         .expect("the serving side waited for the session lock");
 
-        assert!(matches!(answer, AccountLan::Busy));
+        assert!(matches!(answer, AccountLan::Answer(_)));
         drop(exchange);
+        f.engine.finalize().await.unwrap();
+    }
+
+    /// A sync cycle applies the rows of other devices while a peer is served: every answer
+    /// is complete, and holds this device's own rows alone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rows_applied_during_a_cycle_do_not_disturb_what_is_served() {
+        let f = fixture().await;
+        let other = CrSqliteMergeEngine::open_real_schema_in_memory()
+            .await
+            .unwrap();
+        for i in 0..50 {
+            crate::models::author::ActiveModel {
+                id: Set(format!("b-{i}")),
+                name: Set(format!("Other {i}")),
+                created_at: Set("2026-06-29T00:00:00Z".to_owned()),
+                updated_at: Set("2026-06-29T00:00:00Z".to_owned()),
+            }
+            .insert(other.db())
+            .await
+            .unwrap();
+        }
+        let incoming = other.changes_since(0).await.unwrap();
+        // One request per row: under the rate limit of one sender.
+        assert_eq!(incoming.len(), 50);
+        let requester = CryptoService::new(copy_of(&f.requester), InMemoryNonceStore::new());
+        let server_peer = PeerInfo {
+            verifying_key: f.server.verifying_key(),
+            x25519_public: f.server.x25519_public_key(),
+        };
+
+        let cycle = f.lock.lock().await;
+        // Each request runs together with the apply of one row, so that they do overlap.
+        for change in incoming {
+            let inbound = InboundChange {
+                entity: change.entity,
+                deleted: change.deleted,
+                changeset: change.changeset,
+            };
+            let envelope = lanes_request(&f);
+            let gate = open_gate();
+            let crypto = server_crypto(&f);
+            let (applied, served) = tokio::join!(
+                f.engine.apply(&inbound),
+                serve_account_lan(
+                    f.engine.db(),
+                    &f.lock,
+                    &gate,
+                    None,
+                    &crypto,
+                    LanInput::Envelope(&envelope),
+                )
+            );
+            applied.unwrap();
+            let AccountLan::Answer(sealed) = served else {
+                panic!("served while the cycle runs");
+            };
+            let (message, _) = requester
+                .open(&sealed, std::slice::from_ref(&server_peer))
+                .unwrap();
+            let answer: LanesResponse = serde_json::from_value(message.payload).unwrap();
+            assert_eq!(answer.status, LanesStatus::Ok);
+            assert_eq!(answer.lanes.len(), 3);
+        }
+        drop(cycle);
+        other.finalize().await.unwrap();
+        f.engine.finalize().await.unwrap();
+    }
+
+    /// A sign-out or a restore holds the write side: nothing is served meanwhile, and the
+    /// request is not held up.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn while_the_session_is_being_taken_away_it_answers_busy() {
+        let f = fixture().await;
+        let envelope = lanes_request(&f);
+        let leaving = f.lock.serving.write().await;
+
+        let answer = serve_account_lan(
+            f.engine.db(),
+            &f.lock,
+            &open_gate(),
+            None,
+            &server_crypto(&f),
+            LanInput::Envelope(&envelope),
+        )
+        .await;
+
+        assert!(matches!(answer, AccountLan::Busy));
+        drop(leaving);
         f.engine.finalize().await.unwrap();
     }
 
@@ -2167,9 +2411,9 @@ mod account_lan_serving_tests {
     /// from disk for a request: that costs an Argon2id before it knows who asks.
     #[tokio::test(flavor = "multi_thread")]
     async fn without_an_open_session_it_is_an_unknown_sender() {
-        let f = fixture().await;
+        let mut f = fixture().await;
         let envelope = lanes_request(&f);
-        *f.lock.lock().await = None;
+        f.lock = AccountSlot::empty();
 
         let answer = serve_account_lan(
             f.engine.db(),
@@ -2412,7 +2656,7 @@ mod account_lan_serving_tests {
         };
         Fixture {
             engine,
-            lock: tokio::sync::Mutex::new(Some(session)),
+            lock: AccountSlot::holding(session),
             bundle: server.bundle.clone(),
             server: copy_of(&server.server),
             requester: copy_of(&server.requester),
@@ -2829,9 +3073,9 @@ mod account_lan_serving_tests {
         server.engine.finalize().await.unwrap();
     }
 
-    /// Two devices that tap together each hold their session for their own pull and answer
-    /// the other "busy": neither can pull. The tap says so with a reason the screen can show,
-    /// instead of failing, and asks nobody to pull since its own pull did not happen.
+    /// A peer that turns every try away (here, because it is signing out): the tap says so
+    /// with a reason the screen can show, instead of failing, and asks nobody to pull since
+    /// its own pull did not happen.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_tap_against_a_peer_that_stays_busy_says_so_and_asks_nobody() {
         let server = fixture().await;
@@ -2850,8 +3094,8 @@ mod account_lan_serving_tests {
                 asked: &asked,
             }) as Box<dyn Deliver + '_>)
         };
-        // The peer is in an exchange of its own for as long as this one tries.
-        let peer_busy = server.lock.lock().await;
+        // The peer is signing out for as long as this one tries.
+        let peer_busy = server.lock.serving.write().await;
 
         let out = lan_sync_both(
             me.engine.db(),

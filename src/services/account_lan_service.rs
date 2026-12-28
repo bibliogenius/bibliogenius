@@ -276,25 +276,33 @@ pub struct PullResponse {
 /// What a device does when an account device asks it to pull. The pull is one direction
 /// of the exchange the person would start by hand, and it never asks anyone to pull in
 /// turn: two devices cannot set each other off for ever.
-#[async_trait]
 pub trait PullBack: Send + Sync {
-    /// Pull from the device `peer_device_id`. `Err` carries the reason it could not.
+    /// Take what a pull needs, without waiting for it. `None`: this device is running an
+    /// exchange of its own, the requester asks again.
+    fn begin(&self) -> Option<Box<dyn PendingPull + '_>>;
+}
+
+/// A pull this device is ready to run.
+#[async_trait]
+pub trait PendingPull: Send + Sync {
     async fn pull_from(&self, peer_device_id: &str) -> Result<(), String>;
 }
 
-/// A device that cannot pull (the server binary has no network view): it says so.
+/// A device with no road to its peers.
 pub struct NoPullBack;
 
-#[async_trait]
 impl PullBack for NoPullBack {
-    async fn pull_from(&self, _: &str) -> Result<(), String> {
-        Err("unavailable".to_string())
+    fn begin(&self) -> Option<Box<dyn PendingPull + '_>> {
+        Some(Box::new(NoPullBack))
     }
 }
 
-// ---------------------------------------------------------------------------
-// Who may ask
-// ---------------------------------------------------------------------------
+#[async_trait]
+impl PendingPull for NoPullBack {
+    async fn pull_from(&self, _: &str) -> Result<(), String> {
+        Err("cannot_pull".to_string())
+    }
+}
 
 /// The other devices of the account as the keys an envelope is matched against. This
 /// device is left out, and so is every older enrollment of it (the same keys and name
@@ -484,9 +492,9 @@ pub const SOURCE_MAX_REQUESTS: usize = 300;
 pub const SOURCE_TRACKED_MAX: usize = 1024;
 
 /// Requests the process takes from anyone, in [`GATE_WINDOW`], before it looks at who
-/// asks. Naming the sender takes the session lock and reads and verifies the registry, so
-/// without a cap on this step a flood of envelopes from nobody would keep the lock taken:
-/// the device's own exchange would wait and its real peers would be told "busy". Well
+/// asks. Naming the sender reads and verifies the registry and tries the envelope against
+/// its devices, so without a cap on this step a flood of envelopes from nobody would keep
+/// the processor and the database connection busy at the expense of the app. Well
 /// above what an honest first copy needs (one request per page), well below a flood.
 pub const GATE_MAX_REQUESTS: usize = 600;
 pub const GATE_WINDOW: Duration = Duration::from_secs(60);
@@ -730,6 +738,8 @@ pub enum LanOutcome {
     /// The sender is not a device of this account, or this device cannot serve it: the
     /// reply of any unknown sender, with the error the envelope earned.
     Refused(CryptoError),
+    /// A device of the account asks this one to pull while it cannot: it asks again.
+    Busy,
 }
 
 /// Open, authorize, rate-limit and answer one request. `now` is the clock of the rate
@@ -782,6 +792,11 @@ pub async fn handle<N: NonceStore>(
             (LANES_RESPONSE, serde_json::to_value(&response))
         }
         PULL_REQUEST => {
+            // Before the rate limits: a requester turned away as busy retries, and those
+            // tries must not use up its requests.
+            let Some(pending) = server.pull_back.begin() else {
+                return LanOutcome::Busy;
+            };
             // Nothing the message carries is read: who to pull from is the sender found
             // in the registry, and where it is comes from this device's own view of the
             // network.
@@ -794,7 +809,7 @@ pub async fn handle<N: NonceStore>(
                 }
             } else {
                 match device_id_of(&registry, &sender) {
-                    Some(peer) => match server.pull_back.pull_from(&peer).await {
+                    Some(peer) => match pending.pull_from(&peer).await {
                         Ok(()) => PullResponse {
                             status: PullStatus::Done,
                             reason: None,
@@ -850,7 +865,7 @@ mod tests {
     use base64::Engine;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use sea_orm::{ConnectOptions, ConnectionTrait, Database, Statement};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     const ACCOUNT: &str = "acct-1";
 
@@ -1327,6 +1342,7 @@ mod tests {
     struct RecordingPull {
         pulled: Mutex<Vec<String>>,
         outcome: Result<(), String>,
+        busy: AtomicBool,
     }
 
     impl RecordingPull {
@@ -1334,6 +1350,7 @@ mod tests {
             Self {
                 pulled: Mutex::new(Vec::new()),
                 outcome,
+                busy: AtomicBool::new(false),
             }
         }
         fn pulled(&self) -> Vec<String> {
@@ -1341,8 +1358,14 @@ mod tests {
         }
     }
 
-    #[async_trait]
     impl PullBack for RecordingPull {
+        fn begin(&self) -> Option<Box<dyn PendingPull + '_>> {
+            (!self.busy.load(Ordering::SeqCst)).then(|| Box::new(self) as Box<dyn PendingPull + '_>)
+        }
+    }
+
+    #[async_trait]
+    impl PendingPull for &RecordingPull {
         async fn pull_from(&self, peer_device_id: &str) -> Result<(), String> {
             self.pulled.lock().unwrap().push(peer_device_id.to_string());
             self.outcome.clone()
@@ -1390,6 +1413,31 @@ mod tests {
 
         assert_eq!(answer.status, PullStatus::Done);
         assert_eq!(pull.pulled(), ["dev-requester"]);
+    }
+
+    /// Turned away as busy, a requester retries: those tries must not count against its
+    /// few requests to pull.
+    #[tokio::test]
+    async fn a_request_to_pull_turned_away_as_busy_is_not_counted() {
+        let w = World::new().await;
+        let pull = RecordingPull::new(Ok(()));
+        pull.busy.store(true, Ordering::SeqCst);
+        for _ in 0..=PULL_RATE_MAX_REQUESTS {
+            assert!(
+                ask_pull(&w, &w.requester, &pull, serde_json::json!({}))
+                    .await
+                    .is_none(),
+                "a busy device gives no answer of its own"
+            );
+        }
+        assert!(pull.pulled().is_empty());
+
+        pull.busy.store(false, Ordering::SeqCst);
+        let answer = ask_pull(&w, &w.requester, &pull, serde_json::json!({}))
+            .await
+            .unwrap();
+
+        assert_eq!(answer.status, PullStatus::Done);
     }
 
     #[tokio::test]

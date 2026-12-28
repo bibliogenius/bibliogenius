@@ -77,7 +77,7 @@ pub enum SyncError {
     /// rollback / replay attempt).
     Registry(String),
     /// The peer answered "busy" or "rate limited" to every try of an exchange on the local
-    /// network (it holds its session for an exchange of its own). Nothing is wrong: the
+    /// network (past a rate limit, or letting go of its session). Nothing is wrong: the
     /// person tries again, and the screen says so.
     PeerBusy,
 }

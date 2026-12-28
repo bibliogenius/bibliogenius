@@ -156,9 +156,9 @@ fn account_lan_response(
             Json(*envelope),
         )
             .into_response(),
-        // Plain, not sealed: a device that holds its own session cannot tell who asked
-        // without reading the registry, which the session guards. It tells nothing a
-        // second request would not.
+        // Plain, not sealed: most of these are turned away before the sender is named (a
+        // rate limit, a session being closed). It tells nothing a second request would
+        // not.
         AccountLan::Busy => (
             StatusCode::SERVICE_UNAVAILABLE,
             [(axum::http::header::RETRY_AFTER, "1")],
@@ -3524,7 +3524,7 @@ mod account_lan_response_tests {
     }
 
     #[test]
-    fn a_device_in_the_middle_of_an_exchange_is_busy_and_says_when_to_come_back() {
+    fn a_busy_device_says_when_to_come_back() {
         let response = account_lan_response(AccountLan::Busy, false);
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(response.headers().contains_key(header::RETRY_AFTER));

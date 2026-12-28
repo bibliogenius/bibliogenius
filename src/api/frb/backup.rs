@@ -349,7 +349,8 @@ pub async fn restore_backup_ffi(
     // start, or still be writing, while the file is replaced. An enrollment
     // stores its session row before it takes this lock: the restore's own
     // check of that row is what stops the restore, not this lock.
-    let mut session = ACCOUNT_SESSION.lock().await;
+    // Nor may a peer be served from the file while it is replaced.
+    let mut account = ACCOUNT_SESSION.closing().await;
 
     let restore = || {
         crate::api::backup::restore_backup(
@@ -378,7 +379,7 @@ pub async fn restore_backup_ffi(
 
     // The restore went through, so no session is stored: none may outlive it
     // in memory either.
-    session.take();
+    account.close();
 
     Ok(FrbRestoreSummary::from_summary(summary))
 }

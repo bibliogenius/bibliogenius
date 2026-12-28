@@ -53,7 +53,8 @@ pub const MAX_COVER_ROUNDS: usize = 8;
 pub enum Delivered {
     /// The peer's sealed answer.
     Envelope(EncryptedEnvelope),
-    /// The peer is in an exchange of its own (HTTP 503): ask again after a delay.
+    /// The peer cannot answer for now (HTTP 503): a rate limit, its session being closed,
+    /// or, for a request to pull, an exchange of its own. Ask again after a delay.
     Busy,
 }
 
@@ -166,8 +167,8 @@ pub enum PeerPull {
 ///
 /// The message carries nothing, and the pull it sets off asks nobody to pull in turn.
 /// The answer is read only under the peer's keys, so `Done` is the peer's own word. The
-/// session lock must NOT be held while this waits: the peer pulls from this device, and a
-/// device that holds its lock answers `Busy`.
+/// session lock must NOT be held while this waits: the answer comes after the peer's own
+/// pull, and a device that holds its lock turns away a request to pull.
 pub async fn ask_to_pull<N: NonceStore>(
     crypto: &CryptoService<N>,
     peer: &PeerInfo,
@@ -916,6 +917,7 @@ mod tests {
             {
                 LanOutcome::Answer(sealed) => Ok(Delivered::Envelope(*sealed)),
                 LanOutcome::Refused(e) => Err(SyncError::Transport(format!("refused: {e}"))),
+                LanOutcome::Busy => Ok(Delivered::Busy),
             }
         }
     }
@@ -1588,8 +1590,14 @@ mod tests {
         outcome: Result<(), String>,
     }
 
-    #[async_trait]
     impl crate::services::account_lan_service::PullBack for PullRecorder {
+        fn begin(&self) -> Option<Box<dyn crate::services::account_lan_service::PendingPull + '_>> {
+            Some(Box::new(self))
+        }
+    }
+
+    #[async_trait]
+    impl crate::services::account_lan_service::PendingPull for &PullRecorder {
         async fn pull_from(&self, peer_device_id: &str) -> Result<(), String> {
             self.pulled.lock().unwrap().push(peer_device_id.to_string());
             self.outcome.clone()
