@@ -24,18 +24,21 @@ pub struct AccountLanPulled {
     pub covers: u64,
     /// Lanes the engine could not merge, queued for retry.
     pub failed: u64,
+    /// The exchange that asked for this pull is an automatic one: nothing to announce.
+    pub automatic: bool,
 }
 
 impl AccountLanPulled {
     /// Read the counts of an exchange report (the JSON of `lan_sync`). A count that is
     /// missing reads as zero.
-    pub fn from_report(peer_device_id: &str, report: &serde_json::Value) -> Self {
+    pub fn from_report(peer_device_id: &str, report: &serde_json::Value, automatic: bool) -> Self {
         let count = |key: &str| report[key].as_u64().unwrap_or(0);
         Self {
             peer_device_id: peer_device_id.to_string(),
             applied: count("applied"),
             covers: count("covers"),
             failed: count("failed"),
+            automatic,
         }
     }
 }
@@ -78,7 +81,7 @@ mod tests {
             "synced": true, "applied": 12, "covers": 3, "failed": 1,
         });
 
-        let event = AccountLanPulled::from_report("dev-1", &report);
+        let event = AccountLanPulled::from_report("dev-1", &report, true);
 
         assert_eq!(
             event,
@@ -87,13 +90,15 @@ mod tests {
                 applied: 12,
                 covers: 3,
                 failed: 1,
+                automatic: true,
             }
         );
     }
 
     #[test]
     fn a_missing_count_reads_as_zero() {
-        let event = AccountLanPulled::from_report("dev-1", &serde_json::json!({"synced": true}));
+        let event =
+            AccountLanPulled::from_report("dev-1", &serde_json::json!({"synced": true}), false);
 
         assert_eq!((event.applied, event.covers, event.failed), (0, 0, 0));
     }
@@ -104,12 +109,14 @@ mod tests {
         bus.emit(AccountLanPulled::from_report(
             "orphan",
             &serde_json::json!({}),
+            false,
         ));
         let mut rx = bus.subscribe();
 
         bus.emit(AccountLanPulled::from_report(
             "dev-2",
             &serde_json::json!({"applied": 4}),
+            false,
         ));
 
         let received = rx.recv().await.unwrap();

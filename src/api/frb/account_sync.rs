@@ -71,6 +71,15 @@ impl AccountSlot {
         self.session.lock().await
     }
 
+    /// The session lock if nothing holds it, for what gives way (an automatic exchange).
+    #[cfg_attr(not(feature = "account_sync"), allow(dead_code))]
+    fn try_lock(
+        &self,
+    ) -> Result<tokio::sync::MutexGuard<'_, Option<AccountSession>>, tokio::sync::TryLockError>
+    {
+        self.session.try_lock()
+    }
+
     /// Open `session`, in both halves. `guard` is the session lock of this slot.
     async fn open(&self, guard: &mut Option<AccountSession>, session: AccountSession) {
         *self.serving.write().await = Some(ServingAccount::of(&session));
@@ -988,9 +997,13 @@ pub(crate) async fn account_lan_serve<N: crate::services::crypto_service::NonceS
     let deliver_to = |device: &crate::services::account_lan_http::SeenDevice| {
         Ok(Box::new(HttpDeliver::new(&device.url)?) as Box<dyn Deliver>)
     };
+    let automatic_deliver_to = |device: &crate::services::account_lan_http::SeenDevice| {
+        Ok(Box::new(HttpDeliver::automatic(&device.url)?) as Box<dyn Deliver>)
+    };
     let road = LanRoad {
         on_network: &on_network,
         deliver_to: &deliver_to,
+        automatic_deliver_to: &automatic_deliver_to,
     };
     serve_account_lan_on(
         db,
@@ -1037,6 +1050,8 @@ async fn serve_account_lan<N: crate::services::crypto_service::NonceStore>(
 pub(crate) struct LanRoad<'a, 'd> {
     on_network: &'a [crate::services::mdns::DiscoveredPeer],
     deliver_to: &'a DeliverTo<'d>,
+    /// The carrying of a pull asked by an automatic exchange: short waits.
+    automatic_deliver_to: &'a DeliverTo<'d>,
 }
 
 /// [`serve_account_lan`], with the road to pull back when a peer asks for it. Without one
@@ -1100,6 +1115,7 @@ async fn serve_account_lan_on<N: crate::services::crypto_service::NonceStore>(
             covers_dir,
             crypto,
             deliver_to: road.deliver_to,
+            automatic_deliver_to: road.automatic_deliver_to,
         });
         let pull_back: &dyn PullBack = match &pull {
             Some(pull) => pull,
@@ -1258,6 +1274,7 @@ pub async fn account_lan_sync_both_ffi(peer_device_id: String) -> Result<String,
             &|device| Ok(Box::new(HttpDeliver::new(&device.url)?) as Box<dyn Deliver>),
             &|device| Ok(Box::new(HttpDeliver::for_pull(&device.url)?) as Box<dyn Deliver>),
             &peer_device_id,
+            ExchangeKind::Tap,
         )
         .await
     }
@@ -1265,6 +1282,69 @@ pub async fn account_lan_sync_both_ffi(peer_device_id: String) -> Result<String,
     #[cfg(not(feature = "account_sync"))]
     {
         let _ = peer_device_id;
+        Ok(serde_json::json!({
+            "synced": false,
+            "reason": "data_engine_unavailable",
+        })
+        .to_string())
+    }
+}
+
+/// An exchange the app starts by itself (ADR-075, phase 2): when a device of the account
+/// appears on the network, at launch, on resume, and on a timer. `ask_peer` also asks the
+/// other device to pull, as a tap does; the periodic run leaves it false.
+///
+/// It gives way: skipped when the session is taken, one try per request, short timeouts, so
+/// a silent peer is given up on quickly. The timeouts bound each request, not the whole
+/// exchange: during a large catch-up a tap or a sign-out waits for its end.
+///
+/// JSON as [`account_lan_sync_both_ffi`] with `ask_peer`, as [`account_lan_sync_ffi`]
+/// without, plus the reason `session_busy`: try again a little later. A device that does
+/// not answer is an error: leave it alone until it is announced again or the next run.
+///
+/// An exchange stopped after it wrote something is not an error: `{"synced":false,"reason",
+/// "applied","covers"}`, with `peer_busy` or `interrupted` (leave the device alone, as for
+/// an error). Reload what is on screen.
+pub async fn account_lan_auto_sync_ffi(
+    peer_device_id: String,
+    ask_peer: bool,
+) -> Result<String, String> {
+    #[cfg(feature = "account_sync")]
+    {
+        use crate::services::account_lan_exchange::Deliver;
+        use crate::services::account_lan_http::HttpDeliver;
+
+        let db = db().ok_or("Database not initialized")?;
+        let covers_dir = covers_dir().map(|dir| dir.as_path());
+        let crypto = lan_crypto(db)?;
+        {
+            // Open the session if it is not (restored from disk), then let go of it.
+            let Ok(mut guard) = ACCOUNT_SESSION.try_lock() else {
+                return Ok(LanSync::NotSynced("session_busy").into_json());
+            };
+            ensure_account_session(&mut guard)
+                .await
+                .map_err(log_sync_failure)?;
+        }
+        lan_sync_both(
+            db,
+            &ACCOUNT_SESSION,
+            &crate::services::mdns::peers_on_network(),
+            covers_dir,
+            &crypto,
+            &|device| Ok(Box::new(HttpDeliver::automatic(&device.url)?) as Box<dyn Deliver>),
+            &|device| {
+                Ok(Box::new(HttpDeliver::for_automatic_pull(&device.url)?) as Box<dyn Deliver>)
+            },
+            &peer_device_id,
+            ExchangeKind::Automatic { ask_peer },
+        )
+        .await
+    }
+
+    #[cfg(not(feature = "account_sync"))]
+    {
+        let _ = (peer_device_id, ask_peer);
         Ok(serde_json::json!({
             "synced": false,
             "reason": "data_engine_unavailable",
@@ -1312,12 +1392,44 @@ enum LanSync {
     /// A state the UI explains, not a failure (`restart_required`, `peer_not_seen`,
     /// `peer_busy`).
     NotSynced(&'static str),
+    /// The exchange stopped after it had written something.
+    Cut {
+        /// `peer_busy` or `interrupted`.
+        reason: &'static str,
+        applied: usize,
+        covers: usize,
+        /// The failure that stopped it; `None` for a busy peer.
+        error: Option<String>,
+    },
 }
 
 #[cfg(feature = "account_sync")]
 impl LanSync {
+    /// A cut exchange as the tap has always reported it: a failure is an error. Only an
+    /// automatic exchange, which nobody watches, turns it into counts.
+    fn or_error(self) -> Result<Self, String> {
+        match self {
+            LanSync::Cut {
+                error: Some(error), ..
+            } => Err(error),
+            other => Ok(other),
+        }
+    }
+
     fn into_json(self) -> String {
         match self {
+            LanSync::Cut {
+                reason,
+                applied,
+                covers,
+                ..
+            } => serde_json::json!({
+                "synced": false,
+                "reason": reason,
+                "applied": applied,
+                "covers": covers,
+            })
+            .to_string(),
             LanSync::Synced(report) => report.to_string(),
             LanSync::NotSynced(reason) => {
                 serde_json::json!({ "synced": false, "reason": reason }).to_string()
@@ -1367,6 +1479,7 @@ async fn lan_peer(
 /// This is one direction of the exchange and it never asks the peer for anything in turn:
 /// the pull a peer's request sets off comes through here too.
 #[cfg(feature = "account_sync")]
+#[allow(clippy::too_many_arguments)]
 async fn lan_sync_report<'a, N: crate::services::crypto_service::NonceStore>(
     db: &DatabaseConnection,
     session: &AccountSession,
@@ -1375,8 +1488,9 @@ async fn lan_sync_report<'a, N: crate::services::crypto_service::NonceStore>(
     crypto: &crate::services::crypto_service::CryptoService<N>,
     deliver_to: &DeliverTo<'a>,
     peer_device_id: &str,
+    retry: crate::services::account_lan_exchange::RetryPolicy,
 ) -> Result<LanSync, String> {
-    use crate::services::account_lan_exchange::{LanExchange, RetryPolicy, SealedTransport};
+    use crate::services::account_lan_exchange::{LanExchange, LanExchangeStats, SealedTransport};
     use crate::services::account_lan_service::{LanCovers, NoCovers};
     use crate::services::account_sync_engine::{CoverSink, NoopCovers};
 
@@ -1423,7 +1537,8 @@ async fn lan_sync_report<'a, N: crate::services::crypto_service::NonceStore>(
         None => &NoCovers,
     };
 
-    let stats = LanExchange {
+    let mut stats = LanExchangeStats::default();
+    let outcome = LanExchange {
         engine: &engine,
         state: &state,
         bundle: &session.bundle,
@@ -1431,26 +1546,18 @@ async fn lan_sync_report<'a, N: crate::services::crypto_service::NonceStore>(
         device_id: &session.device_id,
         cover_sink: sink,
         own_covers: own,
-        retry: RetryPolicy::default(),
+        retry,
     }
-    .exchange(&transport, peer_device_id)
+    .exchange_into(&transport, peer_device_id, &mut stats)
     .await;
-    let stats = match stats {
-        Ok(stats) => stats,
-        // The peer is past its rate limit or letting go of its session. Not a failure: the
-        // person taps again.
-        Err(crate::services::account_sync_engine::SyncError::PeerBusy) => {
-            return Ok(LanSync::NotSynced("peer_busy"));
-        }
-        Err(e) => return Err(log_sync_failure(e)),
-    };
 
     let applied = stats.rows_applied + stats.retried_applied;
     tracing::info!(
         applied,
         covers = stats.covers_applied,
         failed = stats.failed,
-        "account_lan_sync: exchange complete"
+        complete = outcome.is_ok(),
+        "account_lan_sync: exchange over"
     );
     // The hub cycle merges a second favorites collection a lane may have brought in; so
     // does this road, with the same idempotent merge.
@@ -1458,6 +1565,26 @@ async fn lan_sync_report<'a, N: crate::services::crypto_service::NonceStore>(
         && let Err(e) = crate::services::favorites_service::resolve_favorites_collection(db).await
     {
         tracing::warn!(error = ?e, "favorites merge after sync failed; next favorites access retries");
+    }
+    if let Err(e) = outcome {
+        // The peer is past its rate limit or letting go of its session. Not a failure: the
+        // person taps again.
+        let (reason, error) = match e {
+            crate::services::account_sync_engine::SyncError::PeerBusy => ("peer_busy", None),
+            e => ("interrupted", Some(log_sync_failure(e))),
+        };
+        if applied == 0 && stats.covers_applied == 0 {
+            return match error {
+                Some(error) => Err(error),
+                None => Ok(LanSync::NotSynced(reason)),
+            };
+        }
+        return Ok(LanSync::Cut {
+            reason,
+            applied,
+            covers: stats.covers_applied,
+            error,
+        });
     }
     Ok(LanSync::Synced(serde_json::json!({
         "synced": true,
@@ -1488,8 +1615,10 @@ async fn lan_sync<'a, N: crate::services::crypto_service::NonceStore>(
         crypto,
         deliver_to,
         peer_device_id,
+        retry_policy(false),
     )
     .await
+    .and_then(LanSync::or_error)
     .map(LanSync::into_json)
 }
 
@@ -1503,6 +1632,7 @@ struct PullFromPeer<'a, 'd, N: crate::services::crypto_service::NonceStore> {
     covers_dir: Option<&'a std::path::Path>,
     crypto: &'a crate::services::crypto_service::CryptoService<N>,
     deliver_to: &'a DeliverTo<'d>,
+    automatic_deliver_to: &'a DeliverTo<'d>,
 }
 
 #[cfg(feature = "account_sync")]
@@ -1528,7 +1658,7 @@ struct PullWithSession<'p, 'a, 'd, N: crate::services::crypto_service::NonceStor
 impl<N: crate::services::crypto_service::NonceStore>
     crate::services::account_lan_service::PendingPull for PullWithSession<'_, '_, '_, N>
 {
-    async fn pull_from(&self, peer_device_id: &str) -> Result<(), String> {
+    async fn pull_from(&self, peer_device_id: &str, automatic: bool) -> Result<(), String> {
         let Some(session) = self.guard.as_ref() else {
             return Err("signed_out".to_string());
         };
@@ -1539,8 +1669,13 @@ impl<N: crate::services::crypto_service::NonceStore>
             from.on_network,
             from.covers_dir,
             from.crypto,
-            from.deliver_to,
+            if automatic {
+                from.automatic_deliver_to
+            } else {
+                from.deliver_to
+            },
             peer_device_id,
+            retry_policy(automatic),
         )
         .await
         {
@@ -1550,11 +1685,28 @@ impl<N: crate::services::crypto_service::NonceStore>
                     crate::services::account_lan_events::AccountLanPulled::from_report(
                         peer_device_id,
                         &report,
+                        automatic,
                     ),
                 );
                 pull_answer(&report)
             }
             Ok(LanSync::NotSynced(reason)) => Err(reason.to_string()),
+            Ok(LanSync::Cut {
+                reason,
+                applied,
+                covers,
+                error,
+            }) => {
+                // Rows were written here: the app reloads, complete or not.
+                crate::services::account_lan_events::bus().emit(
+                    crate::services::account_lan_events::AccountLanPulled::from_report(
+                        peer_device_id,
+                        &serde_json::json!({ "applied": applied, "covers": covers }),
+                        automatic,
+                    ),
+                );
+                Err(if error.is_some() { "failed" } else { reason }.to_string())
+            }
             Err(_) => Err("failed".to_string()),
         }
     }
@@ -1577,6 +1729,29 @@ fn pull_answer(report: &serde_json::Value) -> Result<(), String> {
     }
 }
 
+/// Who set an exchange off, which says how much it may wait.
+#[cfg(feature = "account_sync")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExchangeKind {
+    /// The person tapped: it waits for the session, retries a busy peer and asks the peer
+    /// to pull in turn.
+    Tap,
+    /// The app started it by itself (ADR-075, phase 2): it gives way to whatever holds the
+    /// session and tries once. `ask_peer` is false for the periodic run, which only pulls.
+    Automatic { ask_peer: bool },
+}
+
+/// The tries of one request: the person who tapped is waiting for the result, an automatic
+/// exchange comes back by itself.
+#[cfg(feature = "account_sync")]
+fn retry_policy(automatic: bool) -> crate::services::account_lan_exchange::RetryPolicy {
+    let mut retry = crate::services::account_lan_exchange::RetryPolicy::default();
+    if automatic {
+        retry.attempts = 1;
+    }
+    retry
+}
+
 /// A tap: pull from the peer, then ask it to pull from this device (ADR-075, D5).
 ///
 /// The session lock is held for the pull and let go BEFORE the peer is asked: the answer
@@ -1584,6 +1759,9 @@ fn pull_answer(report: &serde_json::Value) -> Result<(), String> {
 /// the peer's request to pull, as when both devices tap together. The request
 /// to the peer is made only once this device's own pull completed, and only for the peer's
 /// confirmation does the app say both are up to date.
+///
+/// An automatic exchange (`kind`) takes the lock only if it is free (`session_busy`
+/// otherwise), and may stop after its own pull.
 #[cfg(feature = "account_sync")]
 #[allow(clippy::too_many_arguments)]
 async fn lan_sync_both<'a, N: crate::services::crypto_service::NonceStore>(
@@ -1595,11 +1773,20 @@ async fn lan_sync_both<'a, N: crate::services::crypto_service::NonceStore>(
     pull_via: &DeliverTo<'a>,
     ask_via: &DeliverTo<'a>,
     peer_device_id: &str,
+    kind: ExchangeKind,
 ) -> Result<String, String> {
     use crate::services::account_lan_exchange::{PeerPull, ask_to_pull};
 
+    let automatic = kind != ExchangeKind::Tap;
     let (report, asked) = {
-        let guard = slot.lock().await;
+        let guard = if automatic {
+            match slot.try_lock() {
+                Ok(guard) => guard,
+                Err(_) => return Ok(LanSync::NotSynced("session_busy").into_json()),
+            }
+        } else {
+            slot.lock().await
+        };
         // The session was opened a moment ago; a sign-out since leaves nothing to tap with.
         let Some(session) = guard.as_ref() else {
             return Ok(LanSync::NotSynced("signed_out").into_json());
@@ -1612,12 +1799,21 @@ async fn lan_sync_both<'a, N: crate::services::crypto_service::NonceStore>(
             crypto,
             pull_via,
             peer_device_id,
+            retry_policy(automatic),
         )
         .await?;
+        let report = if automatic {
+            report
+        } else {
+            report.or_error()?
+        };
+        if kind == (ExchangeKind::Automatic { ask_peer: false }) {
+            return Ok(report.into_json());
+        }
         // What the second half needs, read while the session is in hand.
         let asked = match report {
             LanSync::Synced(_) => lan_peer(db, session, on_network, peer_device_id).await?,
-            LanSync::NotSynced(_) => None,
+            LanSync::NotSynced(_) | LanSync::Cut { .. } => None,
         };
         (report, asked)
     };
@@ -1633,7 +1829,7 @@ async fn lan_sync_both<'a, N: crate::services::crypto_service::NonceStore>(
         (other, _) => return Ok(other.into_json()),
     };
     let outcome = match ask_via(&device) {
-        Ok(deliver) => ask_to_pull(crypto, &peer, deliver.as_ref()).await,
+        Ok(deliver) => ask_to_pull(crypto, &peer, deliver.as_ref(), automatic).await,
         Err(e) => Err(e),
     };
     let reason = match outcome {
@@ -2831,7 +3027,7 @@ mod account_lan_serving_tests {
 
     // -- the tap: pull, then ask the peer to pull ---------------------------
 
-    use super::lan_sync_both;
+    use super::{ExchangeKind, lan_sync_both};
 
     /// A device of the fixtures reached in the same process, serving as the real endpoint
     /// does, with the road it would pull back on.
@@ -2935,6 +3131,7 @@ mod account_lan_serving_tests {
         let road = LanRoad {
             on_network: &seen_by_server,
             deliver_to: &to_me,
+            automatic_deliver_to: &to_me,
         };
         let to_server = |_: &crate::services::account_lan_http::SeenDevice| {
             Ok(Box::new(ToDevice {
@@ -2955,6 +3152,7 @@ mod account_lan_serving_tests {
             &to_server,
             &to_server,
             "dev-server",
+            ExchangeKind::Tap,
         )
         .await
         .unwrap();
@@ -3014,6 +3212,7 @@ mod account_lan_serving_tests {
                 &to_server,
                 &ask,
                 "dev-server",
+                ExchangeKind::Tap,
             )
             .await
             .unwrap();
@@ -3060,6 +3259,7 @@ mod account_lan_serving_tests {
             &to_server,
             &ask,
             "dev-server",
+            ExchangeKind::Tap,
         )
         .await
         .unwrap();
@@ -3106,6 +3306,7 @@ mod account_lan_serving_tests {
             &to_server,
             &ask,
             "dev-server",
+            ExchangeKind::Tap,
         )
         .await
         .unwrap();
@@ -3145,6 +3346,7 @@ mod account_lan_serving_tests {
             &to_server,
             &to_server,
             "dev-server",
+            ExchangeKind::Tap,
         )
         .await
         .unwrap();
@@ -3152,6 +3354,322 @@ mod account_lan_serving_tests {
         let out: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(out["synced"], false);
         assert_eq!(out["reason"], "signed_out");
+        me.engine.finalize().await.unwrap();
+        server.engine.finalize().await.unwrap();
+    }
+
+    // -- automatic exchanges (phase 2) --------------------------------------
+
+    /// What a test expects of one automatic exchange against stub or real peers.
+    async fn automatic<'a>(
+        me: &Fixture,
+        server: &Fixture,
+        pull_via: &super::DeliverTo<'a>,
+        ask_via: &super::DeliverTo<'a>,
+        ask_peer: bool,
+    ) -> serde_json::Value {
+        let crypto = CryptoService::new(copy_of(&me.requester), InMemoryNonceStore::new());
+        let out = lan_sync_both(
+            me.engine.db(),
+            &me.lock,
+            &[announced(&server.server, "192.168.1.20")],
+            None,
+            &crypto,
+            pull_via,
+            ask_via,
+            "dev-server",
+            ExchangeKind::Automatic { ask_peer },
+        )
+        .await
+        .unwrap();
+        serde_json::from_str(&out).unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_automatic_exchange_is_skipped_while_the_session_is_held() {
+        let server = fixture().await;
+        let me = requester_of(&server).await;
+        let asked = AtomicUsize::new(0);
+        let stub = |_: &crate::services::account_lan_http::SeenDevice| {
+            Ok(Box::new(Stub {
+                reply: || Ok(Delivered::Busy),
+                asked: &asked,
+            }) as Box<dyn Deliver + '_>)
+        };
+        // A tap, a hub cycle or a sign-out of this device.
+        let held = me.lock.lock().await;
+
+        // Not awaited: the lock is still held when this returns.
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            automatic(&me, &server, &stub, &stub, true),
+        )
+        .await
+        .expect("it does not wait for the lock");
+
+        assert_eq!(out["synced"], false);
+        assert_eq!(out["reason"], "session_busy");
+        assert_eq!(asked.load(Ordering::SeqCst), 0);
+        drop(held);
+        me.engine.finalize().await.unwrap();
+        server.engine.finalize().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_automatic_exchange_asks_a_busy_peer_once() {
+        let server = fixture().await;
+        let me = requester_of(&server).await;
+        let asked = AtomicUsize::new(0);
+        let stub = |_: &crate::services::account_lan_http::SeenDevice| {
+            Ok(Box::new(Stub {
+                reply: || Ok(Delivered::Busy),
+                asked: &asked,
+            }) as Box<dyn Deliver + '_>)
+        };
+
+        let out = automatic(&me, &server, &stub, &stub, true).await;
+
+        assert_eq!(out["reason"], "peer_busy");
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        me.engine.finalize().await.unwrap();
+        server.engine.finalize().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_periodic_run_pulls_and_asks_nothing_of_the_peer() {
+        let server = fixture().await;
+        let me = requester_of(&server).await;
+        let (pulled, asked) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let to_server = |_: &crate::services::account_lan_http::SeenDevice| {
+            Ok(Box::new(ToServer {
+                server: &server,
+                asked: &pulled,
+            }) as Box<dyn Deliver + '_>)
+        };
+        let ask = |_: &crate::services::account_lan_http::SeenDevice| {
+            Ok(Box::new(Stub {
+                reply: || Ok(Delivered::Busy),
+                asked: &asked,
+            }) as Box<dyn Deliver + '_>)
+        };
+
+        let out = automatic(&me, &server, &to_server, &ask, false).await;
+
+        assert_eq!(out["synced"], true, "{out}");
+        assert!(out.get("peer").is_none());
+        assert!(out.get("all_up_to_date").is_none());
+        assert_eq!(asked.load(Ordering::SeqCst), 0);
+        assert_eq!(authors_of(&me).await, 3);
+        me.engine.finalize().await.unwrap();
+        server.engine.finalize().await.unwrap();
+    }
+
+    /// The pull set off by an automatic exchange waits as little as the exchange that asked
+    /// for it, and its app is told nobody tapped.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_automatic_arrival_leaves_both_devices_with_everything() {
+        let server = fixture().await;
+        let me = requester_of(&server).await;
+        add_authors(&me, &["m-0"]).await;
+        let (tapped, short) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let tap_road = |_: &crate::services::account_lan_http::SeenDevice| {
+            tapped.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(ToDevice {
+                device: &me,
+                identity: &me.requester,
+                road: None,
+            }) as Box<dyn Deliver + '_>)
+        };
+        let short_road = |_: &crate::services::account_lan_http::SeenDevice| {
+            short.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(ToDevice {
+                device: &me,
+                identity: &me.requester,
+                road: None,
+            }) as Box<dyn Deliver + '_>)
+        };
+        let seen_by_server = [announced(&me.requester, "192.168.1.21")];
+        let road = LanRoad {
+            on_network: &seen_by_server,
+            deliver_to: &tap_road,
+            automatic_deliver_to: &short_road,
+        };
+        let to_server = |_: &crate::services::account_lan_http::SeenDevice| {
+            Ok(Box::new(ToDevice {
+                device: &server,
+                identity: &server.server,
+                road: Some(&road),
+            }) as Box<dyn Deliver + '_>)
+        };
+        let mut pulls = crate::services::account_lan_events::bus().subscribe();
+
+        let out = automatic(&me, &server, &to_server, &to_server, true).await;
+
+        assert_eq!(out["all_up_to_date"], true, "{out}");
+        assert_eq!(authors_of(&server).await, 4);
+        assert_eq!(
+            (tapped.load(Ordering::SeqCst), short.load(Ordering::SeqCst)),
+            (0, 1)
+        );
+        // The bus is shared by every test of the process: only an automatic pull is this one.
+        assert!(
+            std::iter::from_fn(|| pulls.try_recv().ok())
+                .any(|event| event.peer_device_id == "dev-requester" && event.automatic),
+            "the pulled device says the exchange was automatic"
+        );
+        me.engine.finalize().await.unwrap();
+        server.engine.finalize().await.unwrap();
+    }
+
+    // -- an exchange cut after it applied something -------------------------
+
+    /// Carries the first `served` requests to the device behind it, then answers `then`.
+    struct CutAfter<'a> {
+        to: ToDevice<'a>,
+        served: usize,
+        then: Reply,
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl Deliver for CutAfter<'_> {
+        async fn deliver(
+            &self,
+            envelope: &crate::crypto::envelope::EncryptedEnvelope,
+        ) -> Result<Delivered, SyncError> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) < self.served {
+                self.to.deliver(envelope).await
+            } else {
+                (self.then)()
+            }
+        }
+    }
+
+    /// The page of rows gets through, then the peer turns the next request away or stops
+    /// answering: what was applied must be said, or the screens are not reloaded.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_exchange_cut_after_a_page_says_what_it_applied() {
+        let replies: [(Reply, &str); 2] = [
+            (|| Ok(Delivered::Busy), "peer_busy"),
+            (
+                || Err(SyncError::Transport("timed out".to_string())),
+                "interrupted",
+            ),
+        ];
+        for (then, reason) in replies {
+            let server = fixture().await;
+            let me = requester_of(&server).await;
+            let cut = |_: &crate::services::account_lan_http::SeenDevice| {
+                Ok(Box::new(CutAfter {
+                    to: ToDevice {
+                        device: &server,
+                        identity: &server.server,
+                        road: None,
+                    },
+                    served: 1,
+                    then,
+                    calls: AtomicUsize::new(0),
+                }) as Box<dyn Deliver + '_>)
+            };
+
+            let out = automatic(&me, &server, &cut, &cut, true).await;
+
+            assert_eq!(out["synced"], false, "{out}");
+            assert_eq!(out["reason"], reason);
+            assert_eq!(out["applied"], 3);
+            assert_eq!(out["covers"], 0);
+            assert!(out.get("peer").is_none(), "its own pull did not complete");
+            assert_eq!(authors_of(&me).await, 3);
+            me.engine.finalize().await.unwrap();
+            server.engine.finalize().await.unwrap();
+        }
+    }
+
+    /// The tap keeps its error, as before: only an automatic exchange turns it into counts.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tap_cut_after_a_page_is_still_an_error() {
+        let server = fixture().await;
+        let me = requester_of(&server).await;
+        let crypto = CryptoService::new(copy_of(&me.requester), InMemoryNonceStore::new());
+        let cut = |_: &crate::services::account_lan_http::SeenDevice| {
+            Ok(Box::new(CutAfter {
+                to: ToDevice {
+                    device: &server,
+                    identity: &server.server,
+                    road: None,
+                },
+                served: 1,
+                then: || Err(SyncError::Transport("timed out".to_string())),
+                calls: AtomicUsize::new(0),
+            }) as Box<dyn Deliver + '_>)
+        };
+
+        let out = lan_sync_both(
+            me.engine.db(),
+            &me.lock,
+            &[announced(&server.server, "192.168.1.20")],
+            None,
+            &crypto,
+            &cut,
+            &cut,
+            "dev-server",
+            ExchangeKind::Tap,
+        )
+        .await;
+
+        assert!(out.unwrap_err().contains("timed out"));
+        me.engine.finalize().await.unwrap();
+        server.engine.finalize().await.unwrap();
+    }
+
+    /// The device that was asked to pull tells its app even when its pull was cut: rows
+    /// were written there and nobody tapped.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pull_cut_on_the_asked_device_still_tells_its_app() {
+        // More than any other test serves, to tell this event apart on the shared bus.
+        const AUTHORS: [&str; 17] = [
+            "c-00", "c-01", "c-02", "c-03", "c-04", "c-05", "c-06", "c-07", "c-08", "c-09", "c-10",
+            "c-11", "c-12", "c-13", "c-14", "c-15", "c-16",
+        ];
+        let server = fixture().await;
+        let me = requester_of(&server).await;
+        add_authors(&me, &AUTHORS).await;
+        let back = |_: &crate::services::account_lan_http::SeenDevice| {
+            Ok(Box::new(CutAfter {
+                to: ToDevice {
+                    device: &me,
+                    identity: &me.requester,
+                    road: None,
+                },
+                served: 1,
+                then: || Ok(Delivered::Busy),
+                calls: AtomicUsize::new(0),
+            }) as Box<dyn Deliver + '_>)
+        };
+        let seen_by_server = [announced(&me.requester, "192.168.1.21")];
+        let road = LanRoad {
+            on_network: &seen_by_server,
+            deliver_to: &back,
+            automatic_deliver_to: &back,
+        };
+        let to_server = |_: &crate::services::account_lan_http::SeenDevice| {
+            Ok(Box::new(ToDevice {
+                device: &server,
+                identity: &server.server,
+                road: Some(&road),
+            }) as Box<dyn Deliver + '_>)
+        };
+        let mut pulls = crate::services::account_lan_events::bus().subscribe();
+
+        let out = automatic(&me, &server, &to_server, &to_server, true).await;
+
+        assert_eq!(out["peer"]["pulled"], false, "{out}");
+        assert_eq!(out["peer"]["reason"], "peer_busy");
+        assert!(
+            std::iter::from_fn(|| pulls.try_recv().ok())
+                .any(|event| event.applied == AUTHORS.len() as u64),
+            "the asked device says what it applied"
+        );
         me.engine.finalize().await.unwrap();
         server.engine.finalize().await.unwrap();
     }

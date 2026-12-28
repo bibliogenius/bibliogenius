@@ -263,6 +263,16 @@ pub enum PullStatus {
     Unavailable,
 }
 
+/// What a [`PULL_REQUEST`] carries.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct PullRequest {
+    /// The sender's exchange is an automatic one: the pull it sets off waits as little as
+    /// the sender does and shows nothing. Absent (a tap, an older build): a pull as a tap
+    /// makes it.
+    #[serde(default)]
+    pub automatic: bool,
+}
+
 /// The answer to a [`PULL_REQUEST`]. The sender trusts `Done` as the confirmation that the
 /// other device is up to date with what it holds: nothing else vouches for it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -285,7 +295,8 @@ pub trait PullBack: Send + Sync {
 /// A pull this device is ready to run.
 #[async_trait]
 pub trait PendingPull: Send + Sync {
-    async fn pull_from(&self, peer_device_id: &str) -> Result<(), String>;
+    /// `automatic` is [`PullRequest::automatic`].
+    async fn pull_from(&self, peer_device_id: &str, automatic: bool) -> Result<(), String>;
 }
 
 /// A device with no road to its peers.
@@ -299,7 +310,7 @@ impl PullBack for NoPullBack {
 
 #[async_trait]
 impl PendingPull for NoPullBack {
-    async fn pull_from(&self, _: &str) -> Result<(), String> {
+    async fn pull_from(&self, _: &str, _: bool) -> Result<(), String> {
         Err("cannot_pull".to_string())
     }
 }
@@ -797,9 +808,12 @@ pub async fn handle<N: NonceStore>(
             let Some(pending) = server.pull_back.begin() else {
                 return LanOutcome::Busy;
             };
-            // Nothing the message carries is read: who to pull from is the sender found
-            // in the registry, and where it is comes from this device's own view of the
-            // network.
+            // Who to pull from is the sender found in the registry, and where it is comes
+            // from this device's own view of the network. The message only says how long
+            // to wait and whether to tell the person.
+            let automatic = serde_json::from_value::<PullRequest>(message.payload)
+                .unwrap_or_default()
+                .automatic;
             let response = if !limiter.allow(sender.verifying_key.to_bytes(), now)
                 || !LAN_PULL_RATE.allow(sender.verifying_key.to_bytes(), now)
             {
@@ -809,7 +823,7 @@ pub async fn handle<N: NonceStore>(
                 }
             } else {
                 match device_id_of(&registry, &sender) {
-                    Some(peer) => match pending.pull_from(&peer).await {
+                    Some(peer) => match pending.pull_from(&peer, automatic).await {
                         Ok(()) => PullResponse {
                             status: PullStatus::Done,
                             reason: None,
@@ -1343,6 +1357,8 @@ mod tests {
         pulled: Mutex<Vec<String>>,
         outcome: Result<(), String>,
         busy: AtomicBool,
+        /// [`PullRequest::automatic`] of each pull made.
+        automatic: Mutex<Vec<bool>>,
     }
 
     impl RecordingPull {
@@ -1351,6 +1367,7 @@ mod tests {
                 pulled: Mutex::new(Vec::new()),
                 outcome,
                 busy: AtomicBool::new(false),
+                automatic: Mutex::new(Vec::new()),
             }
         }
         fn pulled(&self) -> Vec<String> {
@@ -1366,7 +1383,8 @@ mod tests {
 
     #[async_trait]
     impl PendingPull for &RecordingPull {
-        async fn pull_from(&self, peer_device_id: &str) -> Result<(), String> {
+        async fn pull_from(&self, peer_device_id: &str, automatic: bool) -> Result<(), String> {
+            self.automatic.lock().unwrap().push(automatic);
             self.pulled.lock().unwrap().push(peer_device_id.to_string());
             self.outcome.clone()
         }
@@ -1445,7 +1463,7 @@ mod tests {
         let w = World::new().await;
         let pull = RecordingPull::new(Ok(()));
 
-        // The message says whatever it likes: nothing in it is read.
+        // The message says whatever it likes: it names nobody.
         ask_pull(
             &w,
             &w.requester,
@@ -1456,6 +1474,24 @@ mod tests {
         .unwrap();
 
         assert_eq!(pull.pulled(), ["dev-requester"]);
+    }
+
+    /// A tap and an older build say nothing: the pull is made as a tap makes it.
+    #[tokio::test]
+    async fn the_request_says_whether_the_exchange_is_automatic() {
+        let w = World::new().await;
+        let pull = RecordingPull::new(Ok(()));
+
+        for payload in [
+            serde_json::json!({ "automatic": true }),
+            serde_json::json!({ "automatic": false }),
+            serde_json::json!({}),
+            serde_json::json!({ "automatic": "yes" }),
+        ] {
+            ask_pull(&w, &w.requester, &pull, payload).await.unwrap();
+        }
+
+        assert_eq!(*pull.automatic.lock().unwrap(), [true, false, false, false]);
     }
 
     #[tokio::test]

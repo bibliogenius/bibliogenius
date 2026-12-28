@@ -28,8 +28,8 @@ use crate::crypto::device_registry::DeviceRegistry;
 use crate::crypto::envelope::{ClearMessage, EncryptedEnvelope};
 use crate::services::account_lan_service::{
     LANES_REQUEST, LANES_RESPONSE, LanCovers, LanesPart, LanesRequest, LanesResponse, LanesStatus,
-    MAX_COVERS_PER_REQUEST, PULL_REQUEST, PULL_RESPONSE, PullResponse, PullStatus, WireLane,
-    cursor_is_sane, peer_info_of,
+    MAX_COVERS_PER_REQUEST, PULL_REQUEST, PULL_RESPONSE, PullRequest, PullResponse, PullStatus,
+    WireLane, cursor_is_sane, peer_info_of,
 };
 use crate::services::account_sync_client::{LanePull, decode_blob_standard};
 use crate::services::account_sync_engine::{
@@ -165,18 +165,21 @@ pub enum PeerPull {
 
 /// Ask the peer to pull from this device, and wait for it to say it has (ADR-075, D5).
 ///
-/// The message carries nothing, and the pull it sets off asks nobody to pull in turn.
-/// The answer is read only under the peer's keys, so `Done` is the peer's own word. The
+/// The message only says whether the exchange is `automatic`, and the pull it sets off
+/// asks nobody to pull in turn. The answer is read only under the peer's keys, so `Done` is the peer's own word. The
 /// session lock must NOT be held while this waits: the answer comes after the peer's own
 /// pull, and a device that holds its lock turns away a request to pull.
 pub async fn ask_to_pull<N: NonceStore>(
     crypto: &CryptoService<N>,
     peer: &PeerInfo,
     deliver: &dyn Deliver,
+    automatic: bool,
 ) -> Result<PeerPull, SyncError> {
+    let payload = serde_json::to_value(PullRequest { automatic })
+        .map_err(|e| SyncError::Encoding(format!("pull request: {e}")))?;
     let message = ClearMessage {
         message_type: PULL_REQUEST.to_string(),
-        payload: serde_json::json!({}),
+        payload,
         timestamp: chrono::Utc::now().timestamp(),
         message_id: uuid::Uuid::new_v4().to_string(),
         correlation_id: None,
@@ -287,6 +290,20 @@ impl LanExchange<'_> {
         transport: &dyn LanTransport,
         peer_device_id: &str,
     ) -> Result<LanExchangeStats, SyncError> {
+        let mut out = LanExchangeStats::default();
+        self.exchange_into(transport, peer_device_id, &mut out)
+            .await?;
+        Ok(out)
+    }
+
+    /// [`Self::exchange`] counting into `out` as it goes: after an error, `out` still says
+    /// what was written before it.
+    pub async fn exchange_into(
+        &self,
+        transport: &dyn LanTransport,
+        peer_device_id: &str,
+        out: &mut LanExchangeStats,
+    ) -> Result<(), SyncError> {
         // D2: before the cursor is read. A device that syncs first by the local network
         // after an update would otherwise never replay.
         replay_if_replicated_set_changed(self.engine, self.state, self.account_id).await?;
@@ -311,8 +328,6 @@ impl LanExchange<'_> {
             device_id: self.device_id.to_string(),
             authorized_devices: Some(registry.clone()),
         };
-        let mut out = LanExchangeStats::default();
-
         // The queue of lanes an earlier cycle could not merge is retried here too: a
         // device that only uses the local network would otherwise never retry them.
         let mut retry_stats = SyncStats::default();
@@ -358,19 +373,23 @@ impl LanExchange<'_> {
                 )
                 .await?;
             out.restarted |= response.restarted;
-            self.adopt_registry(&response, &mut registry, &mut ctx, peer_device_id, &mut out)
+            self.adopt_registry(&response, &mut registry, &mut ctx, peer_device_id, out)
                 .await?;
-            self.apply(
-                &ctx,
-                peer_device_id,
-                response.lanes,
-                &mut row_stats,
-                &mut progress,
-                &mut out,
-            )
-            .await?;
+            let applied = self
+                .apply(
+                    &ctx,
+                    peer_device_id,
+                    response.lanes,
+                    &mut row_stats,
+                    &mut progress,
+                    out,
+                )
+                .await;
+            out.rows_applied = row_stats.applied;
+            out.failed = row_stats.failed;
+            applied?;
             // A page with a dropped lane is not received: the position stays before it.
-            self.refuse_dropped_lanes(&out)?;
+            self.refuse_dropped_lanes(out)?;
             match response.next {
                 Some(next) => {
                     // A peer that hands back the position it was given would have this
@@ -411,8 +430,6 @@ impl LanExchange<'_> {
                 },
             )
             .await?;
-        out.rows_applied = row_stats.applied;
-        out.failed = row_stats.failed;
         if progress.skipped_unknown > 0 {
             tracing::info!(
                 skipped = progress.skipped_unknown,
@@ -427,10 +444,9 @@ impl LanExchange<'_> {
             &mut ctx,
             peer_device_id,
             &mut progress,
-            &mut out,
+            out,
         )
-        .await?;
-        Ok(out)
+        .await
     }
 
     /// The covers the peer authored that this device does not hold in a version at least
@@ -518,15 +534,20 @@ impl LanExchange<'_> {
                 }
                 self.adopt_registry(&response, registry, ctx, peer_device_id, out)
                     .await?;
-                self.apply(
-                    ctx,
-                    peer_device_id,
-                    response.lanes,
-                    &mut cover_stats,
-                    progress,
-                    out,
-                )
-                .await?;
+                let failed_before = out.failed - cover_stats.failed;
+                let applied = self
+                    .apply(
+                        ctx,
+                        peer_device_id,
+                        response.lanes,
+                        &mut cover_stats,
+                        progress,
+                        out,
+                    )
+                    .await;
+                out.covers_applied = cover_stats.applied;
+                out.failed = failed_before + cover_stats.failed;
+                applied?;
                 // Ask again only for what was asked and the page had no room for.
                 todo.retain(|uuid| response.deferred_covers.contains(uuid));
                 if todo.is_empty() {
@@ -540,8 +561,6 @@ impl LanExchange<'_> {
                 );
             }
         }
-        out.covers_applied = cover_stats.applied;
-        out.failed += cover_stats.failed;
         self.refuse_dropped_lanes(out)
     }
 
@@ -1598,7 +1617,7 @@ mod tests {
 
     #[async_trait]
     impl crate::services::account_lan_service::PendingPull for &PullRecorder {
-        async fn pull_from(&self, peer_device_id: &str) -> Result<(), String> {
+        async fn pull_from(&self, peer_device_id: &str, _: bool) -> Result<(), String> {
             self.pulled.lock().unwrap().push(peer_device_id.to_string());
             self.outcome.clone()
         }
@@ -1620,7 +1639,7 @@ mod tests {
         server.server.pull_back = &pull;
         let requester = w.requester_crypto();
 
-        let outcome = ask_to_pull(&requester, &w.server_peer(), &server).await;
+        let outcome = ask_to_pull(&requester, &w.server_peer(), &server, false).await;
 
         assert_eq!(outcome.unwrap(), PeerPull::Done);
         assert_eq!(*pull.pulled.lock().unwrap(), [REQUESTER]);
@@ -1644,7 +1663,7 @@ mod tests {
         server.server.pull_back = &pull;
         server.busy.store(1, Ordering::SeqCst);
         assert_eq!(
-            ask_to_pull(&requester, &w.server_peer(), &server)
+            ask_to_pull(&requester, &w.server_peer(), &server, false)
                 .await
                 .unwrap(),
             PeerPull::Busy
@@ -1655,7 +1674,7 @@ mod tests {
         let mut server = w.server(&engine, &NoCovers);
         server.server.pull_back = &pull;
         assert_eq!(
-            ask_to_pull(&requester, &w.server_peer(), &server)
+            ask_to_pull(&requester, &w.server_peer(), &server, false)
                 .await
                 .unwrap(),
             PeerPull::Unavailable("restart_required".to_string())
@@ -1673,7 +1692,7 @@ mod tests {
 
         let mut last = PeerPull::Done;
         for _ in 0..=crate::services::account_lan_service::PULL_RATE_MAX_REQUESTS {
-            last = ask_to_pull(&requester, &w.server_peer(), &server)
+            last = ask_to_pull(&requester, &w.server_peer(), &server, false)
                 .await
                 .unwrap();
         }
@@ -1712,13 +1731,13 @@ mod tests {
         // The answer to another request is no confirmation.
         let wrong_type = Fixed(Mutex::new(Some(to_requester(&w.server_id, LANES_RESPONSE))));
         assert!(matches!(
-            ask_to_pull(&requester, &w.server_peer(), &wrong_type).await,
+            ask_to_pull(&requester, &w.server_peer(), &wrong_type, false).await,
             Err(SyncError::Transport(_))
         ));
         // Neither is one sealed by someone else: a device cannot vouch for another.
         let impostor = Fixed(Mutex::new(Some(to_requester(&w.third, PULL_RESPONSE))));
         assert!(matches!(
-            ask_to_pull(&requester, &w.server_peer(), &impostor).await,
+            ask_to_pull(&requester, &w.server_peer(), &impostor, false).await,
             Err(SyncError::Crypto(_))
         ));
     }
@@ -1764,12 +1783,12 @@ mod tests {
         let requester = w.requester_crypto();
 
         assert_eq!(
-            ask_to_pull(&requester, &w.server_peer(), &holding)
+            ask_to_pull(&requester, &w.server_peer(), &holding, false)
                 .await
                 .unwrap(),
             PeerPull::Busy
         );
-        let replayed = ask_to_pull(&requester, &w.server_peer(), &holding).await;
+        let replayed = ask_to_pull(&requester, &w.server_peer(), &holding, false).await;
 
         assert!(
             matches!(replayed, Err(SyncError::Transport(_))),

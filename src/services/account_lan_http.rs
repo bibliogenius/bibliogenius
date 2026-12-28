@@ -37,6 +37,14 @@ pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// offers the pull.
 pub const PULL_TIMEOUT: Duration = Duration::from_secs(180);
 
+/// Total time of one request of an automatic exchange: the session lock is held meanwhile,
+/// and nobody asked for the exchange, so it does not make a tap or a sign-out wait long.
+pub const AUTOMATIC_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Time an automatic exchange gives a device to accept the connection: a phone whose app
+/// went to the background can stay announced.
+pub const AUTOMATIC_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// The E2EE endpoint every device of the app serves.
 const ENDPOINT: &str = "/api/e2ee/message";
 
@@ -147,15 +155,50 @@ impl HttpDeliver {
         Self::with_limits(base_url, PULL_TIMEOUT, MAX_ANSWER_BYTES)
     }
 
+    /// [`Self::new`] for an exchange nobody asked for: short waits.
+    pub fn automatic(base_url: &str) -> Result<Self, SyncError> {
+        Self::build(
+            base_url,
+            AUTOMATIC_REQUEST_TIMEOUT,
+            Some(AUTOMATIC_CONNECT_TIMEOUT),
+            MAX_ANSWER_BYTES,
+        )
+    }
+
+    /// [`Self::for_pull`] for an automatic exchange: the answer still comes after the peer's
+    /// own exchange, but a device that is gone is given up on at once. Nothing is held while
+    /// it is awaited.
+    pub fn for_automatic_pull(base_url: &str) -> Result<Self, SyncError> {
+        Self::build(
+            base_url,
+            PULL_TIMEOUT,
+            Some(AUTOMATIC_CONNECT_TIMEOUT),
+            MAX_ANSWER_BYTES,
+        )
+    }
+
     fn with_limits(
         base_url: &str,
         timeout: Duration,
         max_answer: usize,
     ) -> Result<Self, SyncError> {
-        let client = reqwest::Client::builder()
+        Self::build(base_url, timeout, None, max_answer)
+    }
+
+    fn build(
+        base_url: &str,
+        timeout: Duration,
+        connect_timeout: Option<Duration>,
+        max_answer: usize,
+    ) -> Result<Self, SyncError> {
+        let mut client = reqwest::Client::builder()
             .timeout(timeout)
             // An address read from a record is not followed anywhere else.
-            .redirect(reqwest::redirect::Policy::none())
+            .redirect(reqwest::redirect::Policy::none());
+        if let Some(connect) = connect_timeout {
+            client = client.connect_timeout(connect);
+        }
+        let client = client
             .build()
             .map_err(|e| SyncError::Transport(format!("http client: {e}")))?;
         Ok(Self {
@@ -535,6 +578,37 @@ mod tests {
             deliver.deliver(&envelope).await,
             Err(SyncError::Transport(_))
         ));
+    }
+
+    /// Real time: the wait is the one an automatic exchange imposes on a tap or a sign-out.
+    #[tokio::test]
+    async fn an_automatic_request_gives_up_on_a_silent_peer_sooner_than_a_tap() {
+        let envelope = some_envelope();
+        let app = Router::new().route(
+            ENDPOINT,
+            post(|| async {
+                tokio::time::sleep(REQUEST_TIMEOUT).await;
+                StatusCode::OK
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let started = std::time::Instant::now();
+
+        let delivered = HttpDeliver::automatic(&url)
+            .unwrap()
+            .deliver(&envelope)
+            .await;
+
+        assert!(matches!(delivered, Err(SyncError::Transport(_))));
+        let waited = started.elapsed();
+        assert!(
+            waited < AUTOMATIC_REQUEST_TIMEOUT + Duration::from_secs(5),
+            "{waited:?}"
+        );
     }
 
     #[tokio::test]

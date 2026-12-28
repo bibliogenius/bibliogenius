@@ -424,6 +424,8 @@ pub struct FrbAccountLanPulledEvent {
     pub covers: u64,
     /// Lanes the engine could not merge, retried on later exchanges.
     pub failed: u64,
+    /// The exchange that asked for this pull is an automatic one: reload, show no message.
+    pub automatic: bool,
 }
 
 /// Subscribe to the pulls other devices of the account ask this one to make (ADR-075).
@@ -444,6 +446,7 @@ pub async fn subscribe_account_lan_pulls(
                         applied: event.applied,
                         covers: event.covers,
                         failed: event.failed,
+                        automatic: event.automatic,
                     };
                     if sink.add(frb_event).is_err() {
                         break;
